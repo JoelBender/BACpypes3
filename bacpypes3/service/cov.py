@@ -360,20 +360,22 @@ class Subscription(DebugContents):
         # break the object reference
         self.obj_ref = None
 
-    def renew_subscription(self, lifetime):
+    def renew_subscription(self, lifetime, confirmed: Optional[bool] = None):
         if _debug:
-            Subscription._debug("renew_subscription %r", lifetime)
+            Subscription._debug("renew_subscription %r %r", lifetime, confirmed)
 
         # if this is scheduled to call later, cancel it
         if self.cancel_handle:
             self.cancel_handle.cancel()
             self.cancel_handle = None
 
-        # save the new lifetime
+        # save the new lifetime and notification mode
         self.lifetime = lifetime
+        if confirmed is not None:
+            self.confirmed = confirmed
 
         # reschedule a cancel if it's not infinite
-        if lifetime > 0:
+        if lifetime and lifetime > 0:
             loop = asyncio.get_running_loop()
             self.cancel_handle = loop.call_later(
                 lifetime, self.obj_ref._app.cancel_subscription, self
@@ -646,7 +648,7 @@ class ChangeOfValueServices:
             else:
                 if _debug:
                     ChangeOfValueServices._debug("    - renew the subscription")
-                cov.renew_subscription(lifetime)
+                cov.renew_subscription(lifetime, confirmed)
         else:
             if cancel_subscription:
                 if _debug:
