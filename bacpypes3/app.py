@@ -37,6 +37,9 @@ from .apdu import (
 from .appservice import ApplicationServiceAccessPoint
 from .basetypes import (
     BDTEntry,
+    DateTime,
+    ErrorType,
+    Health,
     HostNPort,
     IPMode,
     NetworkPortCommand,
@@ -1015,6 +1018,8 @@ class Application(
 
         - writing the operational or issuer certificate File objects sets
           Changes_Pending, activate_changes() checks and uses them,
+        - the port supports the VALIDATE_CHANGES command, which makes the
+          same checks and puts the result in Command_Validation_Result,
         - the port supports the GENERATE_CSR_FILE command when it has a local
           Certificate_Signing_Request_File: a new key pair waits in the key
           file with a '.pending' suffix until its certificate is activated.
@@ -1053,6 +1058,38 @@ class Application(
                 file_object.add_data_monitor(_changes_pending)
         if obj.changesPending is None:
             obj.changesPending = False
+
+        # VALIDATE_CHANGES makes the checks of ACTIVATE_CHANGES and changes
+        # nothing, the result is in Command_Validation_Result, which is
+        # present when the command is supported (Clause 12.56.18)
+        def _health(error: Optional[ExecutionError] = None) -> Health:
+            if error is None:
+                return Health(
+                    timestamp=DateTime.now(),
+                    result=ErrorType(errorClass="object", errorCode="success"),
+                )
+            health = Health(
+                timestamp=DateTime.now(),
+                result=ErrorType(
+                    errorClass=error.errorClass, errorCode=error.errorCode
+                ),
+                property="operationalCertificateFile",
+            )
+            reason = getattr(error, "reason", "")
+            if reason:
+                health.details = reason
+            return health
+
+        async def _validate_changes(_obj=obj) -> None:
+            try:
+                self._sc_prepare_changes(_obj, self.link_layers[_obj.objectIdentifier])
+            except ExecutionError as err:
+                _obj.commandValidationResult = _health(err)
+            else:
+                _obj.commandValidationResult = _health()
+
+        obj.commandValidationResult = _health()
+        obj.set_command_handler(NetworkPortCommand.validateChanges, _validate_changes)
 
         csr_file = self.objectIdentifier.get(obj.certificateSigningRequestFile, None)
         if not isinstance(csr_file, FileObject) or csr_file.record_access:

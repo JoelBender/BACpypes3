@@ -235,7 +235,13 @@ replacing:
    certificates into file,2 and file,3, with AtomicWriteFile. To replace
    the whole file, first write File_Size 0. Writing these File objects sets
    the port's Changes_Pending property.
-4. Device A sends ReinitializeDevice with ACTIVATE_CHANGES
+4. Optionally, device A writes VALIDATE_CHANGES to Command and reads
+   Command_Validation_Result. The device makes the checks of the next step
+   and changes nothing. The result is OBJECT / SUCCESS, or the error with
+   the SECURITY class for the check that failed, with
+   Operational_Certificate_File as the property and the reason as the
+   details (Clause 12.56.18).
+5. Device A sends ReinitializeDevice with ACTIVATE_CHANGES
    (`await app.reinitialize_device(address, "activate-changes")`). The
    device checks the certificate against the pending key, then the current
    key. It must also be directly signed by one of the issuers and valid
@@ -258,13 +264,14 @@ A port that trusts the new CA needs it in an issuer File object before the
 devices switch to certificates from that CA. Do the hubs first, as
 `tests/test_sc/test_certificate_management.py` does.
 
-GENERATE_CSR_FILE is supported when the certificates are in File objects,
-the private key is a file (`sc_private_key`), the port has a CSR File
-object, and the `cryptography` package is installed. Writing any other
-command returns OPTIONAL_FUNCTIONALITY_NOT_SUPPORTED. While Changes_Pending
-is TRUE, the command returns INVALID_VALUE_IN_THIS_STATE (Clause 12.56).
-These File objects can be written by anyone who can reach the device. The
-sample devices don't restrict that.
+GENERATE_CSR_FILE and VALIDATE_CHANGES are supported when the certificates
+are in File objects, the private key is a file (`sc_private_key`), and the
+`cryptography` package is installed. GENERATE_CSR_FILE also needs a CSR File
+object on the port. Writing any other command returns
+OPTIONAL_FUNCTIONALITY_NOT_SUPPORTED. While Changes_Pending is TRUE,
+GENERATE_CSR_FILE returns INVALID_VALUE_IN_THIS_STATE, and VALIDATE_CHANGES
+can still be written (Clause 12.56). These File objects can be written by
+anyone who can reach the device. The sample devices don't restrict that.
 
 ## Running the samples
 

@@ -23,7 +23,12 @@ import pytest
 x509 = pytest.importorskip("cryptography.x509")
 
 from bacpypes3.apdu import ErrorRejectAbortNack
-from bacpypes3.basetypes import NetworkPortCommand
+from bacpypes3.basetypes import (
+    ErrorClass,
+    ErrorCode,
+    NetworkPortCommand,
+    PropertyIdentifier,
+)
 from bacpypes3.primitivedata import ObjectIdentifier
 from bacpypes3.sc.certificate import (
     CertificateError,
@@ -32,6 +37,7 @@ from bacpypes3.sc.certificate import (
     csr_subject,
     generate_private_key,
     identity_uris,
+    load_private_key,
 )
 
 from .test_hub_connector import wait_for
@@ -59,6 +65,16 @@ async def write_file(client, address, objid, data):
     """Replace the file data of a remote stream access File object."""
     await client.write_property(address, objid, "file-size", 0)
     assert await client.write_stream(address, objid, 0, data) == 0
+
+
+async def validate(client, address):
+    """Write VALIDATE_CHANGES and read Command_Validation_Result."""
+    await client.write_property(
+        address, "network-port,1", "command", "validate-changes"
+    )
+    return await client.read_property(
+        address, "network-port,1", "command-validation-result"
+    )
 
 
 async def test_replace_operational_certificate(monkeypatch, samples, copy):
@@ -152,6 +168,16 @@ async def test_replace_operational_certificate(monkeypatch, samples, copy):
         assert node_port.changesPending
         assert node_link_layer.connector.ssl_context is old_context
 
+        # VALIDATE_CHANGES says why, and changes nothing (Clause 12.56.18)
+        result = await validate(hub_app, node)
+        assert result.result.errorClass == ErrorClass.security
+        assert result.result.errorCode == ErrorCode.unknownCertificateKey
+        assert result.property == PropertyIdentifier.operationalCertificateFile
+        assert result.details == "is not for this key"
+        assert node_port.command == NetworkPortCommand.idle
+        assert node_port.changesPending
+        assert node_link_layer.connector.ssl_context is old_context
+
         # a new CSR can't be made with changes pending (Clause 12.56.17)
         with pytest.raises(ErrorRejectAbortNack) as nack:
             await hub_app.write_property(
@@ -159,8 +185,13 @@ async def test_replace_operational_certificate(monkeypatch, samples, copy):
             )
         assert "invalid-value-in-this-state" in str(nack.value)
 
-        # 4. the operational certificate for the new key
+        # 4. the operational certificate for the new key, which validates
         await write_file(hub_app, node, "file,1", certificate)
+        result = await validate(hub_app, node)
+        assert result.result.errorClass == ErrorClass.object
+        assert result.result.errorCode == ErrorCode.success
+        assert result.property is None
+        assert node_port.changesPending
 
         # 5. ReinitializeDevice ACTIVATE_CHANGES, the Result(+) comes back
         # before the node reconnects with the new certificate
@@ -188,5 +219,39 @@ async def test_replace_operational_certificate(monkeypatch, samples, copy):
         assert peer.issuer == ca.subject
 
         (i_am,) = await hub_app.who_is(991, 991)
+    finally:
+        await close_apps(apps)
+
+
+async def test_validate_expired(monkeypatch, samples, copy):
+    """An expired certificate for the key in use fails VALIDATE_CHANGES with
+    CERTIFICATE_EXPIRED, nothing changes and Command is IDLE again."""
+    cari = load_sample_module("cari.py")
+    ca, ca_key = cari.make_ca(30)
+    key = load_private_key((copy / "node-key.pem").read_bytes())
+    csr = x509.load_pem_x509_csr(
+        certificate_signing_request(key, csr_subject(None, "expired"))
+    )
+    expired = certificate_pem(cari.issue(csr, "bacnet://991", ca, ca_key, -1))
+
+    apps = []
+    try:
+        # no hub, the node keeps trying to connect
+        node_app = sample_app(
+            monkeypatch, *load_sample("sc-node.json", samples, directory=copy)
+        )
+        apps.append(node_app)
+        node_port = node_app.get_object_id(ObjectIdentifier("network-port,1"))
+        assert node_port.commandValidationResult.result.errorCode == ErrorCode.success
+
+        node_app.get_object_id(ObjectIdentifier("file,1")).set_data(expired)
+        node_app.get_object_id(ObjectIdentifier("file,3")).set_data(certificate_pem(ca))
+        await node_port.write_property("command", "validate-changes")
+
+        result = node_port.commandValidationResult
+        assert result.result.errorClass == ErrorClass.security
+        assert result.result.errorCode == ErrorCode.certificateExpired
+        assert node_port.command == NetworkPortCommand.idle
+        assert node_port.changesPending
     finally:
         await close_apps(apps)
