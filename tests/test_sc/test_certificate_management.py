@@ -100,6 +100,11 @@ async def test_replace_operational_certificate(monkeypatch, samples, copy):
         node_link_layer = sc_link_layer(node_app)
         node_port = node_app.get_object_id(ObjectIdentifier("network-port,1"))
         old_context = node_link_layer.connector.ssl_context
+        node_files = {
+            name: node_app.get_object_id(ObjectIdentifier(name))
+            for name in ("file,1", "file,2", "file,3")
+        }
+        original = {name: f.data for name, f in node_files.items()}
         await asyncio.wait_for(node_link_layer.connector.connected.wait(), 5)
 
         # the node supports the command, Command is present
@@ -185,8 +190,23 @@ async def test_replace_operational_certificate(monkeypatch, samples, copy):
             )
         assert "invalid-value-in-this-state" in str(nack.value)
 
-        # 4. the operational certificate for the new key, which validates
+        # DISCARD_CHANGES puts back the file data from when Changes_Pending
+        # was last FALSE, without touching the connection or the pending key
+        connection = node_link_layer.connector._conn
+        await hub_app.write_property(
+            node, "network-port,1", "command", "discard-changes"
+        )
+        assert not node_port.changesPending
+        assert node_port.command == NetworkPortCommand.idle
+        assert {name: f.data for name, f in node_files.items()} == original
+        assert node_link_layer.connector._conn is connection
+        assert node_link_layer.connector.ssl_context is old_context
+        assert (copy / "node-key.pem.pending").exists()
+
+        # 4. the operational certificate for the new key, and the new issuer
+        # again, which validates
         await write_file(hub_app, node, "file,1", certificate)
+        await write_file(hub_app, node, "file,3", ca_pem)
         result = await validate(hub_app, node)
         assert result.result.errorClass == ErrorClass.object
         assert result.result.errorCode == ErrorCode.success
@@ -219,6 +239,17 @@ async def test_replace_operational_certificate(monkeypatch, samples, copy):
         assert peer.issuer == ca.subject
 
         (i_am,) = await hub_app.who_is(991, 991)
+        node = i_am.pduSource
+
+        # the activated certificates are what DISCARD_CHANGES puts back now
+        await write_file(hub_app, node, "file,1", b"not a certificate")
+        assert node_port.changesPending
+        await hub_app.write_property(
+            node, "network-port,1", "command", "discard-changes"
+        )
+        assert not node_port.changesPending
+        assert node_files["file,1"].data == certificate
+        assert node_files["file,3"].data == ca_pem
     finally:
         await close_apps(apps)
 

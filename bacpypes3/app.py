@@ -1020,6 +1020,9 @@ class Application(
           Changes_Pending, activate_changes() checks and uses them,
         - the port supports the VALIDATE_CHANGES command, which makes the
           same checks and puts the result in Command_Validation_Result,
+        - the port supports the DISCARD_CHANGES command, which puts back the
+          file data of those File objects from when Changes_Pending was last
+          FALSE,
         - the port supports the GENERATE_CSR_FILE command when it has a local
           Certificate_Signing_Request_File: a new key pair waits in the key
           file with a '.pending' suffix until its certificate is activated.
@@ -1046,9 +1049,15 @@ class Application(
             obj.operationalCertificateFile, "operationalCertificateFile"
         )
 
-        def _changes_pending(old: bytes, new: bytes, _obj=obj) -> None:
-            _obj.changesPending = True
+        # writing the certificate File objects sets Changes_Pending, except
+        # when DISCARD_CHANGES puts back their file data
+        obj._sc_discarding = False
 
+        def _changes_pending(old: bytes, new: bytes, _obj=obj) -> None:
+            if not _obj._sc_discarding:
+                _obj.changesPending = True
+
+        certificate_files: List[FileObject] = []
         for objid in [
             obj.operationalCertificateFile,
             *(obj.issuerCertificateFiles or []),
@@ -1056,8 +1065,32 @@ class Application(
             file_object = self.objectIdentifier.get(objid, None)
             if isinstance(file_object, FileObject):
                 file_object.add_data_monitor(_changes_pending)
+                certificate_files.append(file_object)
         if obj.changesPending is None:
             obj.changesPending = False
+
+        # the file data when Changes_Pending was last FALSE, at startup and
+        # after each activation
+        obj._sc_baseline = {
+            file_object.objectIdentifier: file_object.data
+            for file_object in certificate_files
+        }
+
+        async def _discard_changes(_obj=obj) -> None:
+            """Put back the file data from when Changes_Pending was last
+            FALSE (Clause 12.56.17).  The pending key and the CSR of
+            GENERATE_CSR_FILE are not changes, they stay."""
+            _obj._sc_discarding = True
+            try:
+                for file_object in certificate_files:
+                    baseline = _obj._sc_baseline.get(file_object.objectIdentifier)
+                    if baseline is not None:
+                        file_object.set_data(baseline)
+            finally:
+                _obj._sc_discarding = False
+            _obj.changesPending = False
+
+        obj.set_command_handler(NetworkPortCommand.discardChanges, _discard_changes)
 
         # VALIDATE_CHANGES makes the checks of ACTIVATE_CHANGES and changes
         # nothing, the result is in Command_Validation_Result, which is
@@ -1172,6 +1205,10 @@ class Application(
             Application._warning("%s: %s", obj.objectIdentifier, err)
             raise ExecutionError("property", "invalidConfigurationData") from err
 
+        # what DISCARD_CHANGES puts back once these are activated
+        baseline = {obj.operationalCertificateFile: certificate}
+        baseline.update(zip(obj.issuerCertificateFiles or [], issuers))
+
         # the new key from GENERATE_CSR_FILE, if there is one, then the one
         # in use
         private_key = obj._sc_private_key
@@ -1209,6 +1246,7 @@ class Application(
             if index == 0:
                 os.replace(key_path, private_key)
             obj._sc_active_certificate = certificate
+            obj._sc_baseline = baseline
             obj.changesPending = False
             await link_layer.restart(ssl_context, server_ssl_context)
 

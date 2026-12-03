@@ -240,7 +240,11 @@ replacing:
    and changes nothing. The result is OBJECT / SUCCESS, or the error with
    the SECURITY class for the check that failed, with
    Operational_Certificate_File as the property and the reason as the
-   details (Clause 12.56.18).
+   details (Clause 12.56.18). To back out instead, device A writes
+   DISCARD_CHANGES. That puts back the certificate File objects as they
+   were when Changes_Pending was last FALSE and sets it to FALSE. It
+   doesn't restart any connection. The pending key and the CSR stay, so the
+   CA's certificate for them can still be written later.
 5. Device A sends ReinitializeDevice with ACTIVATE_CHANGES
    (`await app.reinitialize_device(address, "activate-changes")`). The
    device checks the certificate against the pending key, then the current
@@ -264,13 +268,13 @@ A port that trusts the new CA needs it in an issuer File object before the
 devices switch to certificates from that CA. Do the hubs first, as
 `tests/test_sc/test_certificate_management.py` does.
 
-GENERATE_CSR_FILE and VALIDATE_CHANGES are supported when the certificates
-are in File objects, the private key is a file (`sc_private_key`), and the
+GENERATE_CSR_FILE, VALIDATE_CHANGES and DISCARD_CHANGES are supported when
+the certificates are in File objects, the private key is a file (`sc_private_key`), and the
 `cryptography` package is installed. GENERATE_CSR_FILE also needs a CSR File
 object on the port. Writing any other command returns
 OPTIONAL_FUNCTIONALITY_NOT_SUPPORTED. While Changes_Pending is TRUE,
 GENERATE_CSR_FILE returns INVALID_VALUE_IN_THIS_STATE, and VALIDATE_CHANGES
-can still be written (Clause 12.56). These File objects can be written by
+and DISCARD_CHANGES can still be written (Clause 12.56). These File objects can be written by
 anyone who can reach the device. The sample devices don't restrict that.
 
 ## Running the samples
