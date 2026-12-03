@@ -13,6 +13,11 @@ The hub function is not part of the protocol stack of the device that hosts
 it: it doesn't use a VMAC, nothing it receives goes up to the network layer,
 and the local node connects to it with its own hub connector in the same
 manner as a remote node (Clause AB.5.3).
+
+The accepting side is shared with the node switch, which accepts direct
+connections (Clause AB.4): SCConnectionAcceptor is the WebSocket server with
+the accepting peer rules for Connect-Request messages, and AcceptedConnection
+is the accepting peer state machine of one connection.
 """
 
 from __future__ import annotations
@@ -94,12 +99,12 @@ def host_n_port(remote_address: Any) -> HostNPort:
 
 
 def parse_binding(binding: Optional[str]) -> Tuple[Optional[str], int]:
-    """Interpret SC_Hub_Function_Binding, a local matter (Clause 12.56): a
-    port number, ":port", "host:port" or "[IPv6 address]:port".  No host
-    means every interface."""
+    """Interpret SC_Hub_Function_Binding or SC_Direct_Connect_Binding, a local
+    matter (Clause 12.56): a port number, ":port", "host:port" or "[IPv6
+    address]:port".  No host means every interface."""
     binding = (binding or "").strip()
     if not binding:
-        raise ValueError("hub function binding required")
+        raise ValueError("binding required")
     if binding.startswith("["):
         host, _, port = binding[1:].partition("]:")
     elif ":" in binding:
@@ -119,17 +124,19 @@ class HubConnectionState(enum.Enum):
 
 
 @bacpypes_debugging
-class HubConnection(BVLCPeer):
+class AcceptedConnection(BVLCPeer):
     """
-    One hub connection accepted by the hub function, the accepting peer of a
-    BACnet/SC connection (Clause AB.6.2.3).
+    One accepted WebSocket connection, the accepting peer of a BACnet/SC
+    connection (Clause AB.6.2.3).  The acceptor decides whether a
+    Connect-Request is accepted, a subclass handles the messages of the
+    CONNECTED state that are not about the connection itself.
     """
 
     _debug: Callable[..., None]
     _warning: Callable[..., None]
     _exception: Callable[..., None]
 
-    hub: SCHubFunction
+    acceptor: SCConnectionAcceptor
     ws: ServerConnection
     state: HubConnectionState
 
@@ -141,10 +148,10 @@ class HubConnection(BVLCPeer):
     # the most recent error, None when the connection ended normally
     error: Optional[Tuple[int, int, str]]
 
-    def __init__(self, hub: SCHubFunction, ws: ServerConnection) -> None:
+    def __init__(self, acceptor: SCConnectionAcceptor, ws: ServerConnection) -> None:
         if _debug:
-            HubConnection._debug("__init__ %r", ws.remote_address)
-        self.hub = hub
+            AcceptedConnection._debug("__init__ %r", ws.remote_address)
+        self.acceptor = acceptor
         self.ws = ws
         self.state = HubConnectionState.IDLE
         self.vmac = None
@@ -156,7 +163,10 @@ class HubConnection(BVLCPeer):
 
     def __repr__(self) -> str:
         vmac = self.vmac.hex() if self.vmac else "?"
-        return f"<HubConnection {vmac} {self.state.value}>"
+        return f"<{self.__class__.__name__} {vmac} {self.state.value}>"
+
+    def is_connected(self) -> bool:
+        return self.state == HubConnectionState.CONNECTED
 
     #
     #   sending
@@ -171,7 +181,7 @@ class HubConnection(BVLCPeer):
             await self.ws.send(data)
         except websockets.exceptions.ConnectionClosed:
             if _debug:
-                HubConnection._debug("    - connection closed, not sent")
+                AcceptedConnection._debug("    - connection closed, not sent")
 
     #
     #   timers
@@ -203,13 +213,15 @@ class HubConnection(BVLCPeer):
         """Run the connection until it ends (Clause AB.6.2.3)."""
         self.state = HubConnectionState.AWAITING_REQUEST
         self._start_timer(
-            "connect_wait", self.hub.connect_wait_timeout, self._connect_wait_timeout
+            "connect_wait",
+            self.acceptor.connect_wait_timeout,
+            self._connect_wait_timeout,
         )
         try:
             async for message in self.ws:
                 # only binary frames carry BVLC messages (Clause AB.7.5.3)
                 if isinstance(message, str):
-                    HubConnection._warning("text frame received, closing")
+                    AcceptedConnection._warning("text frame received, closing")
                     self._set_error(ErrorCode.websocketDataNotAccepted, "text frame")
                     await self.ws.close(code=WEBSOCKET_CLOSE_DATA_NOT_ACCEPTED)
                     break
@@ -221,7 +233,7 @@ class HubConnection(BVLCPeer):
         except websockets.exceptions.ConnectionClosed:
             pass
         except Exception as err:
-            HubConnection._exception("hub connection failed: %r", err)
+            AcceptedConnection._exception("connection failed: %r", err)
             self._set_error(ErrorCode.websocketError, str(err))
         finally:
             # an unintended disconnection (Clause AB.6.2.3)
@@ -243,40 +255,40 @@ class HubConnection(BVLCPeer):
             return
         self._closed = True
         if _debug:
-            HubConnection._debug("close %r", self)
+            AcceptedConnection._debug("close %r", self)
         self._cancel_all_timers()
         was_accepted = self.state in (
             HubConnectionState.CONNECTED,
             HubConnectionState.DISCONNECTING,
         )
         self.state = HubConnectionState.IDLE
-        self.hub._connection_closed(self, was_accepted)
+        self.acceptor._connection_closed(self, was_accepted)
         try:
             await self.ws.close()
         except Exception:
             pass
 
     async def _connect_wait_timeout(self) -> None:
-        HubConnection._warning("no Connect-Request from %s", self.peer_address)
-        self.hub._failed_request(self, ErrorCode.timeout, "no Connect-Request")
+        AcceptedConnection._warning("no Connect-Request from %s", self.peer_address)
+        self.acceptor._failed_request(self, ErrorCode.timeout, "no Connect-Request")
         await self.close()
 
     async def local_disconnect(self) -> None:
         """The 'Local disconnection' procedure (Clause AB.6.2.3)."""
         if _debug:
-            HubConnection._debug("local_disconnect %r", self)
+            AcceptedConnection._debug("local_disconnect %r", self)
         if self.state != HubConnectionState.CONNECTED:
             await self.close()
             return
 
         request = DisconnectRequest()
-        request.bvlcMessageID = self.hub._next_message_id()
+        request.bvlcMessageID = self.acceptor._next_message_id()
         self.state = HubConnectionState.DISCONNECTING
         self._cancel_timer("inactivity")
         self._cancel_timer("heartbeat_ack")
         self._start_timer(
             "disconnect_wait",
-            self.hub.disconnect_wait_timeout,
+            self.acceptor.disconnect_wait_timeout,
             self._disconnect_wait_timeout,
         )
         await self._send(request)
@@ -290,25 +302,31 @@ class HubConnection(BVLCPeer):
     #
 
     def _restart_inactivity(self) -> None:
-        if (self.state == HubConnectionState.CONNECTED) and self.hub.inactivity_timeout:
+        if (
+            self.state == HubConnectionState.CONNECTED
+        ) and self.acceptor.inactivity_timeout:
             self._start_timer(
-                "inactivity", self.hub.inactivity_timeout, self._inactivity_timeout
+                "inactivity",
+                self.acceptor.inactivity_timeout,
+                self._inactivity_timeout,
             )
 
     async def _inactivity_timeout(self) -> None:
         """Nothing has been received for a while, test the connection with a
         Heartbeat-Request before it is terminated (Clause AB.5.3.1)."""
         if _debug:
-            HubConnection._debug("_inactivity_timeout %r", self)
+            AcceptedConnection._debug("_inactivity_timeout %r", self)
         request = HeartbeatRequest()
-        request.bvlcMessageID = self.hub._next_message_id()
+        request.bvlcMessageID = self.acceptor._next_message_id()
         self._start_timer(
-            "heartbeat_ack", self.hub.heartbeat_ack_timeout, self._heartbeat_ack_timeout
+            "heartbeat_ack",
+            self.acceptor.heartbeat_ack_timeout,
+            self._heartbeat_ack_timeout,
         )
         await self._send(request)
 
     async def _heartbeat_ack_timeout(self) -> None:
-        HubConnection._warning("no Heartbeat-ACK from %r", self)
+        AcceptedConnection._warning("no Heartbeat-ACK from %r", self)
         self._set_error(ErrorCode.timeout, "no Heartbeat-ACK")
         await self.local_disconnect()
 
@@ -318,26 +336,25 @@ class HubConnection(BVLCPeer):
 
     async def message(self, data: bytes) -> None:
         """A BVLC message was received from the connection peer."""
-        # longer than the hub accepts (Clause AB.7.5.3)
-        if len(data) > self.hub.maximum_bvlc_length:
-            HubConnection._warning(
+        # longer than this end accepts (Clause AB.7.5.3)
+        if len(data) > self.acceptor.maximum_bvlc_length:
+            AcceptedConnection._warning(
                 "BVLC message of %d octets from %r discarded", len(data), self
             )
             return
 
         # without a Message ID there is nothing to answer (Clause AB.3.1.5)
         if len(data) < 4:
-            HubConnection._warning("BVLC message without a Message ID discarded")
+            AcceptedConnection._warning("BVLC message without a Message ID discarded")
             return
 
         self._restart_inactivity()
         header = RawHeader(data)
 
-        # messages with a destination are for other nodes (Clause AB.5.3)
-        if (self.state == HubConnectionState.CONNECTED) and (
-            header.control_flags & DESTINATION_VMAC_FLAG
+        # a subclass can deal with the message as it is, e.g. forwarding
+        if (self.state == HubConnectionState.CONNECTED) and await self._connected_raw(
+            header, data
         ):
-            await self.hub._forward(self, header, data)
             return
 
         decoded = await self._decode_message(data, header)
@@ -345,21 +362,28 @@ class HubConnection(BVLCPeer):
             return
         lpdu, leftover = decoded
         if _debug:
-            HubConnection._debug("message %r %r", self, lpdu)
+            AcceptedConnection._debug("message %r %r", self, lpdu)
         if not await self._validate(lpdu, header, leftover):
             return
 
         if self.state == HubConnectionState.AWAITING_REQUEST:
             if isinstance(lpdu, ConnectRequest):
-                await self.hub._connect_request(self, lpdu, header)
+                await self.acceptor._connect_request(self, lpdu, header)
             elif _debug:
-                HubConnection._debug("    - not connected, dropped")
+                AcceptedConnection._debug("    - not connected, dropped")
         elif self.state == HubConnectionState.CONNECTED:
-            await self._connected_message(lpdu, header)
+            await self._connected_message(lpdu, header, data)
         elif self.state == HubConnectionState.DISCONNECTING:
             await self._disconnecting_message(lpdu)
 
-    async def _connected_message(self, lpdu: LPDU, header: RawHeader) -> None:
+    async def _connected_raw(self, header: RawHeader, data: bytes) -> bool:
+        """Return True if a message received in the CONNECTED state has been
+        dealt with before it is decoded."""
+        return False
+
+    async def _connected_message(
+        self, lpdu: LPDU, header: RawHeader, data: bytes
+    ) -> None:
         if isinstance(lpdu, HeartbeatRequest):
             ack = HeartbeatACK()
             ack.bvlcMessageID = lpdu.bvlcMessageID
@@ -372,8 +396,52 @@ class HubConnection(BVLCPeer):
             await self._send(ack)
             await self.close()
         elif isinstance(lpdu, ConnectRequest):
-            HubConnection._warning("Connect-Request from %r ignored", self)
-        elif isinstance(lpdu, EncapsulatedNPDU):
+            AcceptedConnection._warning("Connect-Request from %r ignored", self)
+        else:
+            await self._connected_other(lpdu, header, data)
+
+    async def _connected_other(
+        self, lpdu: LPDU, header: RawHeader, data: bytes
+    ) -> None:
+        """Any other message in the CONNECTED state."""
+        if _debug:
+            AcceptedConnection._debug("    - ignored")
+
+    async def _disconnecting_message(self, lpdu: LPDU) -> None:
+        if isinstance(lpdu, DisconnectACK) or (
+            isinstance(lpdu, Result)
+            and (lpdu.result_function == LPCI.disconnectRequest)
+        ):
+            await self.close()
+        elif isinstance(lpdu, HeartbeatRequest):
+            ack = HeartbeatACK()
+            ack.bvlcMessageID = lpdu.bvlcMessageID
+            await self._send(ack)
+
+
+@bacpypes_debugging
+class HubConnection(AcceptedConnection):
+    """
+    One hub connection accepted by the hub function.
+    """
+
+    _debug: Callable[..., None]
+
+    @property
+    def hub(self) -> SCHubFunction:
+        return self.acceptor  # type: ignore[return-value]
+
+    async def _connected_raw(self, header: RawHeader, data: bytes) -> bool:
+        # messages with a destination are for other nodes (Clause AB.5.3)
+        if header.control_flags & DESTINATION_VMAC_FLAG:
+            await self.hub._forward(self, header, data)
+            return True
+        return False
+
+    async def _connected_other(
+        self, lpdu: LPDU, header: RawHeader, data: bytes
+    ) -> None:
+        if isinstance(lpdu, EncapsulatedNPDU):
             # the hub function has no network entity
             if _debug:
                 HubConnection._debug("    - NPDU for the hub function dropped")
@@ -384,35 +452,27 @@ class HubConnection(BVLCPeer):
         elif _debug:
             HubConnection._debug("    - ignored")
 
-    async def _disconnecting_message(self, lpdu: LPDU) -> None:
-        if isinstance(lpdu, DisconnectACK):
-            await self.close()
-        elif isinstance(lpdu, Result) and (
-            lpdu.result_function == LPCI.disconnectRequest
-        ):
-            await self.close()
-        elif isinstance(lpdu, HeartbeatRequest):
-            ack = HeartbeatACK()
-            ack.bvlcMessageID = lpdu.bvlcMessageID
-            await self._send(ack)
-
 
 @bacpypes_debugging
-class SCHubFunction:
+class SCConnectionAcceptor:
     """
-    BACnet/SC hub function (Clauses AB.5.1 and AB.5.3).
-
-    Accepts secure WebSocket connections using the hub subprotocol on the
-    binding, keeps a table of the connected nodes by VMAC and Device UUID, and
-    forwards BVLC messages between them without changing the Message ID or
-    any header options.  The status of the connections is passed to
-    on_status_change, for the SC_Hub_Function_Connection_Status and
-    SC_Failed_Connection_Requests properties of the Network Port.
+    The accepting side of BACnet/SC connections: a secure WebSocket server for
+    one subprotocol on a binding, and the accepting peer rules for
+    Connect-Request messages (Clause AB.6.2.3).  The Connect-Accept carries the
+    VMAC of the local node and the Device UUID of the device.  A subclass
+    keeps the connection status.
     """
 
     _debug: Callable[..., None]
     _warning: Callable[..., None]
+    _info: Callable[..., None]
     _exception: Callable[..., None]
+
+    # the only subprotocol accepted (Clause AB.7.1)
+    subprotocol: str = HUB_SUBPROTOCOL
+
+    # the class of the accepted connections
+    connection_class: type = AcceptedConnection
 
     def __init__(
         self,
@@ -421,21 +481,17 @@ class SCHubFunction:
         device_uuid: uuid.UUID,
         local_vmac: Callable[[], SecureConnectAddress],
         *,
-        maximum_bvlc_length: int = HUB_MINIMUM_BVLC_LENGTH,
-        maximum_npdu_length: int = HUB_MINIMUM_NPDU_LENGTH,
+        maximum_bvlc_length: int = 1497,
+        maximum_npdu_length: int = 1476,
         connect_wait_timeout: float = 10.0,
         disconnect_wait_timeout: float = 10.0,
         inactivity_timeout: Optional[float] = 600.0,
         heartbeat_ack_timeout: float = 10.0,
         failed_requests_size: int = 16,
-        on_status_change: Optional[
-            Callable[
-                [List[SCHubFunctionConnection], List[SCFailedConnectionRequest]], None
-            ]
-        ] = None,
+        on_status_change: Optional[Callable[[List[Any], List[Any]], None]] = None,
     ) -> None:
         if _debug:
-            SCHubFunction._debug("__init__ %r %r", binding, device_uuid)
+            SCConnectionAcceptor._debug("__init__ %r %r", binding, device_uuid)
         if ssl_context is None:
             raise ValueError("BACnet/SC requires an SSL context with credentials")
 
@@ -444,10 +500,8 @@ class SCHubFunction:
         self.device_uuid = device_uuid
         self.local_vmac = local_vmac
 
-        # the hub forwards at least the minimum sizes (Clause AB.5.1)
-        self.maximum_bvlc_length = max(maximum_bvlc_length, HUB_MINIMUM_BVLC_LENGTH)
-        self.maximum_npdu_length = max(maximum_npdu_length, HUB_MINIMUM_NPDU_LENGTH)
-
+        self.maximum_bvlc_length = maximum_bvlc_length
+        self.maximum_npdu_length = maximum_npdu_length
         self.connect_wait_timeout = connect_wait_timeout
         self.disconnect_wait_timeout = disconnect_wait_timeout
         self.inactivity_timeout = inactivity_timeout
@@ -460,12 +514,11 @@ class SCHubFunction:
         self.listening = asyncio.Event()
 
         # every WebSocket connection, and the CONNECTED ones by node
-        self.connections: List[HubConnection] = []
-        self.by_vmac: Dict[bytes, HubConnection] = {}
-        self.by_uuid: Dict[bytes, HubConnection] = {}
+        self.connections: List[AcceptedConnection] = []
+        self.by_vmac: Dict[bytes, AcceptedConnection] = {}
+        self.by_uuid: Dict[bytes, AcceptedConnection] = {}
 
-        # status for the Network Port properties, by Device UUID
-        self.connection_status: Dict[bytes, SCHubFunctionConnection] = {}
+        # for the SC_Failed_Connection_Requests property
         self.failed_requests: List[SCFailedConnectionRequest] = []
 
     def _next_message_id(self) -> int:
@@ -478,9 +531,9 @@ class SCHubFunction:
     #
 
     async def start(self) -> None:
-        """Start accepting hub connections."""
+        """Start accepting connections."""
         if _debug:
-            SCHubFunction._debug("start %r %r", self.host, self.port)
+            SCConnectionAcceptor._debug("start %r %r", self.host, self.port)
         self._server = await serve(
             self._accept,
             self.host,
@@ -495,29 +548,32 @@ class SCHubFunction:
         )
         self.listening.set()
 
-    @staticmethod
-    def _select_subprotocol(connection: ServerConnection, subprotocols: Any) -> Any:
-        """Only the hub subprotocol is accepted (Clause AB.5.3.1)."""
-        if HUB_SUBPROTOCOL in subprotocols:
-            return websockets.Subprotocol(HUB_SUBPROTOCOL)
+    def _select_subprotocol(
+        self, connection: ServerConnection, subprotocols: Any
+    ) -> Any:
+        """Only the one subprotocol is accepted (Clauses AB.4, AB.5.3.1)."""
+        if self.subprotocol in subprotocols:
+            return websockets.Subprotocol(self.subprotocol)
         raise websockets.exceptions.NegotiationError(
-            f"the {HUB_SUBPROTOCOL!r} subprotocol is required"
+            f"the {self.subprotocol!r} subprotocol is required"
         )
 
     async def _accept(self, ws: ServerConnection) -> None:
         """A WebSocket connection was accepted."""
         if _debug:
-            SCHubFunction._debug("_accept %r", ws.remote_address)
-        connection = HubConnection(self, ws)
+            SCConnectionAcceptor._debug("_accept %r", ws.remote_address)
+        connection = self.connection_class(self, ws)
 
-        # the node certificate must be directly signed by a configured issuer
+        # the peer certificate must be directly signed by a configured issuer
         # (Clause AB.7.4 (d))
         try:
             check_directly_signed(
                 ws.transport.get_extra_info("ssl_object"), self.ssl_context
             )
         except Exception as err:
-            SCHubFunction._warning("%s rejected: %s", connection.peer_address, err)
+            SCConnectionAcceptor._warning(
+                "%s rejected: %s", connection.peer_address, err
+            )
             self._failed_request(
                 connection, ErrorCode.tlsClientAuthenticationFailed, str(err)
             )
@@ -532,14 +588,14 @@ class SCHubFunction:
                 self.connections.remove(connection)
 
     async def close(self) -> None:
-        """Disconnect the nodes and stop accepting connections."""
+        """Disconnect the peers and stop accepting connections."""
         if _debug:
-            SCHubFunction._debug("close")
+            SCConnectionAcceptor._debug("close")
         connections = list(self.connections)
         for connection in connections:
             await connection.local_disconnect()
 
-        # give the nodes a chance to answer the Disconnect-Request
+        # give the peers a chance to answer the Disconnect-Request
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.disconnect_wait_timeout
         while any(c.state != HubConnectionState.IDLE for c in connections):
@@ -560,13 +616,33 @@ class SCHubFunction:
     #   connection establishment (Clause AB.6.2.3)
     #
 
+    def _existing_connection(self, device_uuid: bytes) -> Any:
+        """The existing connection to the device with this Device UUID."""
+        return self.by_uuid.get(device_uuid)
+
+    def _vmac_collision(self, vmac: bytes, device_uuid: bytes) -> Optional[str]:
+        """Describe the peer already using this VMAC, None if no peer does."""
+        other = self.by_vmac.get(vmac)
+        if other is None:
+            return None
+        return str(uuid.UUID(bytes=other.device_uuid or bytes(16)))
+
+    async def _replace_connection(self, existing: Any) -> None:
+        """Disconnect the existing connection of a device that connected
+        again."""
+        if isinstance(existing, AcceptedConnection):
+            self._unregister(existing)
+        asyncio.ensure_future(existing.local_disconnect())
+
     async def _connect_request(
-        self, connection: HubConnection, lpdu: ConnectRequest, header: RawHeader
+        self, connection: AcceptedConnection, lpdu: ConnectRequest, header: RawHeader
     ) -> None:
         vmac = bytes(lpdu.vmac_address.addrAddr)
         device_uuid = lpdu.device_uuid.bytes
         if _debug:
-            SCHubFunction._debug("_connect_request %s %s", vmac.hex(), lpdu.device_uuid)
+            SCConnectionAcceptor._debug(
+                "_connect_request %s %s", vmac.hex(), lpdu.device_uuid
+            )
         connection.vmac = vmac
         connection.device_uuid = device_uuid
 
@@ -578,29 +654,27 @@ class SCHubFunction:
             return
 
         # a known Device UUID replaces the existing connection; a VMAC in use
-        # by another device is a collision.  The node of the hosting network
-        # port is only a connection peer while it is connected, like any other
-        # node (Clause AB.6.2.1)
-        existing = self.by_uuid.get(device_uuid)
+        # by another device is a collision (Clauses AB.6.2.1, AB.6.2.3)
+        existing = self._existing_connection(device_uuid)
         if existing is None:
-            other = self.by_vmac.get(vmac)
+            other = self._vmac_collision(vmac, device_uuid)
             if other is not None:
-                SCHubFunction._warning(
+                SCConnectionAcceptor._warning(
                     "VMAC %s of %s already in use by %s",
                     vmac.hex(),
                     lpdu.device_uuid,
-                    uuid.UUID(bytes=other.device_uuid or bytes(16)),
+                    other,
                 )
                 await self._reject_request(
                     connection, lpdu, ErrorCode.nodeDuplicateVmac, "duplicate VMAC"
                 )
                 return
         else:
-            SCHubFunction._warning(
-                "%s reconnected, closing the previous connection", lpdu.device_uuid
+            SCConnectionAcceptor._warning(
+                "%s connected again, closing the previous connection",
+                lpdu.device_uuid,
             )
-            self._unregister(existing)
-            asyncio.ensure_future(existing.local_disconnect())
+            await self._replace_connection(existing)
 
         # accepted
         connection._cancel_timer("connect_wait")
@@ -608,8 +682,8 @@ class SCHubFunction:
         self.by_vmac[vmac] = connection
         self.by_uuid[device_uuid] = connection
 
-        # the VMAC and Device UUID of the hosting network port and device
-        # (Clause AB.5.3.1), with this hub's capabilities (Clause AB.2.3.1.2)
+        # the VMAC of the local node and the Device UUID of the device
+        # (Clauses AB.2.11, AB.5.3.1), with the capabilities (AB.2.3.1.2)
         accept = ConnectAccept(
             vmac_address=VirtualAddress(self.local_vmac().addrAddr),
             device_uuid=self.device_uuid,
@@ -621,20 +695,15 @@ class SCHubFunction:
         await connection._send(accept)
         connection._restart_inactivity()
 
-        SCHubFunction._info("%s connected as %s", lpdu.device_uuid, vmac.hex())
-        self.connection_status[device_uuid] = SCHubFunctionConnection(
-            connectionState=SCConnectionState.connected,
-            connectTimestamp=DateTime.now(),
-            disconnectTimestamp=unspecified_datetime(),
-            peerAddress=connection.peer_address,
-            peerVMAC=vmac,
-            peerUUID=device_uuid,
-        )
-        self._status_changed()
+        SCConnectionAcceptor._info("%s connected as %s", lpdu.device_uuid, vmac.hex())
+        self._connection_accepted(connection)
+
+    def _connection_accepted(self, connection: AcceptedConnection) -> None:
+        """A Connect-Request was accepted."""
 
     async def _reject_request(
         self,
-        connection: HubConnection,
+        connection: AcceptedConnection,
         lpdu: ConnectRequest,
         error_code: int,
         details: str,
@@ -651,7 +720,7 @@ class SCHubFunction:
         self._failed_request(connection, error_code, details)
         await connection.close()
 
-    def _unregister(self, connection: HubConnection) -> None:
+    def _unregister(self, connection: AcceptedConnection) -> None:
         if connection.vmac and (self.by_vmac.get(connection.vmac) is connection):
             del self.by_vmac[connection.vmac]
         if connection.device_uuid and (
@@ -659,31 +728,14 @@ class SCHubFunction:
         ):
             del self.by_uuid[connection.device_uuid]
 
-    def _connection_closed(self, connection: HubConnection, was_accepted: bool) -> None:
+    def _connection_closed(
+        self, connection: AcceptedConnection, was_accepted: bool
+    ) -> None:
         """A connection entered the IDLE state."""
-        replaced = (connection.device_uuid is not None) and (
-            self.by_uuid.get(connection.device_uuid) not in (None, connection)
-        )
         self._unregister(connection)
-        if (not was_accepted) or replaced or (connection.device_uuid is None):
-            return
-
-        status = self.connection_status.get(connection.device_uuid)
-        if status is None:
-            return
-        status.disconnectTimestamp = DateTime.now()
-        if connection.error is None:
-            status.connectionState = SCConnectionState.notConnected
-        else:
-            error_class, error_code, details = connection.error
-            status.connectionState = SCConnectionState.disconnectedWithErrors
-            status.error = ErrorType(errorClass=error_class, errorCode=error_code)
-            status.errorDetails = details
-        SCHubFunction._info("%s disconnected", uuid.UUID(bytes=connection.device_uuid))
-        self._status_changed()
 
     def _failed_request(
-        self, connection: HubConnection, error_code: int, details: str
+        self, connection: AcceptedConnection, error_code: int, details: str
     ) -> None:
         """Record a failed connection request, one entry per peer IP address
         and the oldest is replaced when the list is full (Clause 12.56)."""
@@ -709,21 +761,118 @@ class SCHubFunction:
         self.failed_requests.append(entry)
         self._status_changed()
 
+    def _status(self) -> List[Any]:
+        """The connection status entries, for the Network Port."""
+        return []
+
     def _status_changed(self) -> None:
         if self.on_status_change is not None:
             try:
-                self.on_status_change(
-                    list(self.connection_status.values()), list(self.failed_requests)
-                )
+                self.on_status_change(self._status(), list(self.failed_requests))
             except Exception as err:
-                SCHubFunction._exception("status change callback failed: %r", err)
+                SCConnectionAcceptor._exception(
+                    "status change callback failed: %r", err
+                )
+
+
+@bacpypes_debugging
+class SCHubFunction(SCConnectionAcceptor):
+    """
+    BACnet/SC hub function (Clauses AB.5.1 and AB.5.3).
+
+    Accepts secure WebSocket connections using the hub subprotocol on the
+    binding, keeps a table of the connected nodes by VMAC and Device UUID, and
+    forwards BVLC messages between them without changing the Message ID or
+    any header options.  The status of the connections is passed to
+    on_status_change, for the SC_Hub_Function_Connection_Status and
+    SC_Failed_Connection_Requests properties of the Network Port.
+    """
+
+    _debug: Callable[..., None]
+    _info: Callable[..., None]
+
+    subprotocol = HUB_SUBPROTOCOL
+    connection_class = HubConnection
+
+    def __init__(
+        self,
+        ssl_context: Any,
+        binding: str,
+        device_uuid: uuid.UUID,
+        local_vmac: Callable[[], SecureConnectAddress],
+        *,
+        maximum_bvlc_length: int = HUB_MINIMUM_BVLC_LENGTH,
+        maximum_npdu_length: int = HUB_MINIMUM_NPDU_LENGTH,
+        on_status_change: Optional[
+            Callable[
+                [List[SCHubFunctionConnection], List[SCFailedConnectionRequest]], None
+            ]
+        ] = None,
+        **kwargs: Any,
+    ) -> None:
+        if _debug:
+            SCHubFunction._debug("__init__ %r %r", binding, device_uuid)
+        # the hub forwards at least the minimum sizes (Clause AB.5.1)
+        super().__init__(
+            ssl_context,
+            binding,
+            device_uuid,
+            local_vmac,
+            maximum_bvlc_length=max(maximum_bvlc_length, HUB_MINIMUM_BVLC_LENGTH),
+            maximum_npdu_length=max(maximum_npdu_length, HUB_MINIMUM_NPDU_LENGTH),
+            on_status_change=on_status_change,
+            **kwargs,
+        )
+
+        # status for the Network Port properties, by Device UUID
+        self.connection_status: Dict[bytes, SCHubFunctionConnection] = {}
+
+    def _connection_accepted(self, connection: AcceptedConnection) -> None:
+        assert connection.device_uuid is not None
+        self.connection_status[connection.device_uuid] = SCHubFunctionConnection(
+            connectionState=SCConnectionState.connected,
+            connectTimestamp=DateTime.now(),
+            disconnectTimestamp=unspecified_datetime(),
+            peerAddress=connection.peer_address,
+            peerVMAC=connection.vmac,
+            peerUUID=connection.device_uuid,
+        )
+        self._status_changed()
+
+    def _connection_closed(
+        self, connection: AcceptedConnection, was_accepted: bool
+    ) -> None:
+        """A connection entered the IDLE state."""
+        replaced = (connection.device_uuid is not None) and (
+            self.by_uuid.get(connection.device_uuid) not in (None, connection)
+        )
+        self._unregister(connection)
+        if (not was_accepted) or replaced or (connection.device_uuid is None):
+            return
+
+        status = self.connection_status.get(connection.device_uuid)
+        if status is None:
+            return
+        status.disconnectTimestamp = DateTime.now()
+        if connection.error is None:
+            status.connectionState = SCConnectionState.notConnected
+        else:
+            error_class, error_code, details = connection.error
+            status.connectionState = SCConnectionState.disconnectedWithErrors
+            status.error = ErrorType(errorClass=error_class, errorCode=error_code)
+            status.errorDetails = details
+        SCHubFunction._info("%s disconnected", uuid.UUID(bytes=connection.device_uuid))
+        self._status_changed()
+
+    def _status(self) -> List[Any]:
+        return list(self.connection_status.values())
 
     #
     #   forwarding (Clauses AB.5.3.2 and AB.5.3.3)
     #
 
     async def _forward(
-        self, source: HubConnection, header: RawHeader, data: bytes
+        self, source: AcceptedConnection, header: RawHeader, data: bytes
     ) -> None:
         """Forward a message with a 'Destination Virtual Address'.  The
         'Originating Virtual Address' becomes the VMAC of the source node, a

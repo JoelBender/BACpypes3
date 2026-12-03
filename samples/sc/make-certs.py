@@ -13,6 +13,8 @@ the File objects of the device's JSON file:
     node.pem, node-key.pem          sc-node.json, the node device
     router-1.pem, router-1-key.pem  sc-router-1.json, the first router
     router-2.pem, router-2-key.pem  sc-router-2.json, the second router
+    direct-a.pem, direct-a-key.pem  sc-direct-a.json, accepts direct connections
+    direct-b.pem, direct-b-key.pem  sc-direct-b.json, initiates direct connections
 
 These are for testing only, the private keys are not protected.  The CA's
 private key is not kept, running this again replaces every certificate.
@@ -45,6 +47,8 @@ DEVICES = (
     ("sc-node.json", "node"),
     ("sc-router-1.json", "router-1"),
     ("sc-router-2.json", "router-2"),
+    ("sc-direct-a.json", "direct-a"),
+    ("sc-direct-b.json", "direct-b"),
 )
 
 

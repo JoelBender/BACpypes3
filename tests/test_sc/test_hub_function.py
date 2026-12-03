@@ -27,6 +27,7 @@ from bacpypes3.basetypes import ErrorCode, SCConnectionState
 from bacpypes3.comm import bind
 from bacpypes3.debugging import ModuleLogger, xtob
 from bacpypes3.pdu import PDU, Address, SecureConnectAddress, VirtualAddress
+from bacpypes3.primitivedata import ObjectIdentifier
 from bacpypes3.sc.bvll import (
     LPCI,
     AddressResolution,
@@ -624,5 +625,63 @@ async def test_sample_routers(monkeypatch, samples):
             "device,992",
             "device,993",
         ]
+    finally:
+        await close_apps(apps)
+
+
+async def test_sample_direct(monkeypatch, samples, capsys):
+    sc_direct = load_sample_module("sc-direct.py")
+    direct_port = free_port()
+    apps = []
+    try:
+        hub_app = sample_app(monkeypatch, *load_sample("sc-hub.json", samples))
+        apps.append(hub_app)
+        await asyncio.wait_for(sc_link_layer(hub_app).hub_function.listening.wait(), 5)
+
+        # the accepting device listens on a free port instead of 4444
+        objects, key = load_sample("sc-direct-a.json", samples)
+        (port,) = [o for o in objects if o.get("network-type") == "secure-connect"]
+        port["sc-direct-connect-binding"] = f"127.0.0.1:{direct_port}"
+        port["sc-direct-connect-accept-uris"] = [f"wss://127.0.0.1:{direct_port}/"]
+        app_a = sample_app(monkeypatch, objects, key)
+        apps.append(app_a)
+        app_b = sample_app(monkeypatch, *load_sample("sc-direct-b.json", samples))
+        apps.append(app_b)
+        for app in apps:
+            await asyncio.wait_for(sc_link_layer(app).connector.connected.wait(), 5)
+        switch_a, switch_b = sc_link_layer(app_a).switch, sc_link_layer(app_b).switch
+        await asyncio.wait_for(switch_a.acceptor.listening.wait(), 5)
+
+        # count the unicasts the hub forwards
+        hub_function = sc_link_layer(hub_app).hub_function
+        forwarded = []
+        original = hub_function._forward
+
+        async def _forward(source, header, data):
+            forwarded.append(header.is_broadcast)
+            await original(source, header, data)
+
+        hub_function._forward = _forward
+
+        await sc_direct.direct_to_peer(app_b, switch_b, 995)
+        output = capsys.readouterr().out
+        assert "through the hub: device,995 'SC-Direct-A'" in output
+        assert "direct: device,995 'SC-Direct-A'" in output
+
+        # Who-Is, I-Am, ReadProperty and its ACK, Address-Resolution and its
+        # ACK, and nothing for the second ReadProperty
+        assert forwarded == [True] + [False] * 5
+        vmac_a = sc_link_layer(app_a).local_vmac.addrAddr
+        assert switch_b.peer(SecureConnectAddress(vmac_a)) is not None
+
+        # the network port properties on both sides
+        port_b = app_b.get_object_id(ObjectIdentifier("network-port,1"))
+        (entry,) = port_b.scDirectConnectConnectionStatus
+        assert entry.uri == f"wss://127.0.0.1:{direct_port}/"
+        assert entry.connectionState == SCConnectionState.connected
+        port_a = app_a.get_object_id(ObjectIdentifier("network-port,1"))
+        (entry,) = port_a.scDirectConnectConnectionStatus
+        assert entry.uri == ""
+        assert entry.peerVMAC == sc_link_layer(app_b).local_vmac.addrAddr
     finally:
         await close_apps(apps)

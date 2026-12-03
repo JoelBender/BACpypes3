@@ -797,15 +797,22 @@ class Application(
                 # BACnet/SC requires mutual TLS (Clause AB.7.4)
                 ssl_context = self._sc_ssl_context(obj, server_side=False)
 
-                # timeouts and message lengths configured on the port
-                link_layer = SCNodeLinkLayer(
-                    link_address,
-                    device_uuid,
-                    primary_hub_uri,
-                    failover_hub_uri,
-                    ssl_context=ssl_context,
-                    **connector_options(obj),
-                )
+                # timeouts and message lengths configured on the port, and
+                # the node switch for direct connections (Clause AB.4)
+                try:
+                    link_layer = SCNodeLinkLayer(
+                        link_address,
+                        device_uuid,
+                        primary_hub_uri,
+                        failover_hub_uri,
+                        ssl_context=ssl_context,
+                        **self._sc_direct_connect_options(obj),
+                        **connector_options(obj),
+                    )
+                except ValueError as err:
+                    raise RuntimeError(
+                        f"{obj.objectIdentifier} direct connections: {err}"
+                    ) from err
                 if _debug:
                     Application._debug("     - link_layer: %r", link_layer)
 
@@ -839,6 +846,10 @@ class Application(
                     link_layer.hub_function = self._sc_hub_function(
                         obj, link_layer, device_uuid
                     )
+
+                # and keep the direct connection properties up to date
+                if link_layer.switch is not None:
+                    self._sc_direct_connect_status(obj, link_layer)
 
                 self.link_layers[obj.objectIdentifier] = link_layer
 
@@ -1011,10 +1022,65 @@ class Application(
 
         def _update_status(connection_status, failed_requests, _obj=obj):
             _obj.scHubFunctionConnectionStatus = connection_status
-            _obj.scFailedConnectionRequests = failed_requests
+            _obj.scFailedConnectionRequests = self._sc_failed_requests(link_layer)
 
         hub_function.on_status_change = _update_status
         return hub_function
+
+    def _sc_direct_connect_options(self, obj: NetworkPortObject) -> Dict[str, _Any]:
+        """The SCNodeLinkLayer keyword arguments for direct connections, and
+        the properties of a port that supports them (Clause 12.56, Table
+        12-71.8)."""
+        initiate = obj.scDirectConnectInitiateEnable
+        accept = obj.scDirectConnectAcceptEnable
+        if (initiate is None) and (accept is None):
+            return {}
+
+        # required if the port supports direct connections
+        obj.scDirectConnectInitiateEnable = bool(initiate)
+        obj.scDirectConnectAcceptEnable = bool(accept)
+        if obj.scDirectConnectAcceptUris is None:
+            obj.scDirectConnectAcceptUris = []
+        obj.scDirectConnectConnectionStatus = []
+        if not (initiate or accept):
+            return {}
+
+        options: Dict[str, _Any] = {
+            "direct_connect_initiate": bool(initiate),
+            "direct_connect_accept": bool(accept),
+        }
+        if accept:
+            if obj.scFailedConnectionRequests is None:
+                obj.scFailedConnectionRequests = []
+            options["direct_connect_binding"] = str(obj.scDirectConnectBinding or "")
+            options["direct_connect_accept_uris"] = [
+                str(uri) for uri in obj.scDirectConnectAcceptUris
+            ]
+            options["server_ssl_context"] = self._sc_ssl_context(obj, server_side=True)
+        return options
+
+    def _sc_direct_connect_status(
+        self, obj: NetworkPortObject, link_layer: _Any
+    ) -> None:
+        """Keep SC_Direct_Connect_Connection_Status and the failed connection
+        requests of the port up to date (Clause 12.56)."""
+
+        def _update_status(connection_status, failed_requests, _obj=obj):
+            _obj.scDirectConnectConnectionStatus = connection_status
+            if link_layer.switch.accept_enabled:
+                _obj.scFailedConnectionRequests = self._sc_failed_requests(link_layer)
+
+        link_layer.switch.on_status_change = _update_status
+
+    def _sc_failed_requests(self, link_layer: _Any) -> List[_Any]:
+        """SC_Failed_Connection_Requests has the failed requests of both the
+        hub function and the accepted direct connections of the port."""
+        failed: List[_Any] = []
+        if link_layer.hub_function is not None:
+            failed.extend(link_layer.hub_function.failed_requests)
+        if link_layer.switch is not None:
+            failed.extend(link_layer.switch.failed_requests)
+        return failed
 
     def _close_link_layer(self, link_layer) -> None:
         """Close a link layer.  Some link layers (e.g. BACnet/SC) close

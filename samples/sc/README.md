@@ -12,6 +12,9 @@ internetwork from JSON files with `Application.from_json()`:
   connected to the hub, the other is on a BACnet/IPv4 network. Run one router
   on each of two IPv4 networks and the networks are joined through the
   BACnet/SC network.
+- **sc-direct.py**: a device whose node switch makes *direct connections*. One
+  device accepts them, the other finds it through the hub, connects to it
+  directly, and from then on sends its unicast messages to it without the hub.
 
 ```
    BACnet/IPv4 network 101         BACnet/SC network 100          BACnet/IPv4 network 102
@@ -30,10 +33,14 @@ internetwork from JSON files with `Application.from_json()`:
                                    +--------------+
 ```
 
-On BACnet/SC there are no direct connections between the nodes. Every node,
-including the hub device's own node, opens a TLS-secured WebSocket to the hub
-function, and the hub function forwards each message to its destination VMAC,
-or to every other node for a broadcast.
+Every node, including the hub device's own node, opens a TLS-secured
+WebSocket to the hub function, and the hub function forwards each message to
+its destination VMAC, or to every other node for a broadcast. A node can also
+have a *node switch* (Clause AB.4), which keeps *direct connections* to other
+nodes next to its hub connection. A unicast to a node with a direct
+connection goes through that connection, and everything else, including every
+broadcast, still goes through the hub. `sc-direct.py` shows this, the other
+samples use only the hub.
 
 ## The files
 
@@ -43,11 +50,15 @@ or to every other node for a broadcast.
 | `sc-node.json` | `sc-node.py` | device,991 and a secure-connect port |
 | `sc-router-1.json` | `sc-router.py` (default) | device,992, a secure-connect port on network 100 and an IPv4 port on network 101 |
 | `sc-router-2.json` | `sc-router.py --json sc-router-2.json` | device,993, the same with the IPv4 port on network 102 |
+| `sc-direct-a.json` | `sc-direct.py` (default) | device,995 and a secure-connect port that accepts direct connections |
+| `sc-direct-b.json` | `sc-direct.py --json sc-direct-b.json` | device,996 and a secure-connect port that initiates direct connections |
 | `ca.pem` | every device | the signing CA, the issuer certificate of every operational certificate |
 | `hub.pem`, `hub-key.pem` | `sc-hub.json` | the hub device's operational certificate and private key |
 | `node.pem`, `node-key.pem` | `sc-node.json` | the node device's operational certificate and private key |
 | `router-1.pem`, `router-1-key.pem` | `sc-router-1.json` | the first router's certificate and key |
 | `router-2.pem`, `router-2-key.pem` | `sc-router-2.json` | the second router's certificate and key |
+| `direct-a.pem`, `direct-a-key.pem` | `sc-direct-a.json` | the accepting device's certificate and key |
+| `direct-b.pem`, `direct-b-key.pem` | `sc-direct-b.json` | the initiating device's certificate and key |
 | `make-certs.py` | | generates all of the PEM files and copies the certificates into the JSON files |
 
 ### How a JSON file describes a device
@@ -79,6 +90,12 @@ Each JSON file has an `"application"` list with the objects of one device, and
   `wss://localhost:4443/`, the same as any other node.
 - A router has a second network port, `"network-type": "ipv4"`, and both of its
   ports have a configured `network-number`.
+- In `sc-direct-a.json` and `sc-direct-b.json` the port has
+  `sc-direct-connect-initiate-enable` and `sc-direct-connect-accept-enable`,
+  which give the link layer an `SCNodeSwitch`. The accepting port also has
+  `sc-direct-connect-binding` (where the node switch listens,
+  `localhost:4444`) and `sc-direct-connect-accept-uris`, the URIs it gives
+  other nodes in an Address-Resolution-ACK (`wss://localhost:4444/`).
 
 The private key is not a BACnet object. Each JSON file's `"BACpypes"` section
 names it, relative to the JSON file:
@@ -98,6 +115,8 @@ The applications read that name themselves. `--sc-key` or the
 | SC-Node | 991 | `12c96f460a7e` | 100 (not configured) |
 | SC-Router-1 | 992 | `524eb1cc9092` | 100, 101 |
 | SC-Router-2 | 993 | `32b478429342` | 100, 102 |
+| SC-Direct-A | 995 | `0203e6c09567` | 100 (not configured) |
+| SC-Direct-B | 996 | `b2114d005c64` | 100 (not configured) |
 
 Only the routers need to know network numbers. Every router on the BACnet/SC
 network has to use the same number for it (100), and every network in the
@@ -156,6 +175,79 @@ connected as 0x12c96f460a7e
 
 When the node stops with Ctrl-C its entry becomes `not-connected`. If the
 process is killed instead, the entry becomes `disconnected-with-errors`.
+
+### A direct connection between two nodes
+
+```bash
+python sc-hub.py
+python sc-direct.py
+python sc-direct.py --json sc-direct-b.json --peer 995
+```
+
+The first `sc-direct.py` is SC-Direct-A. It connects to the hub like any node,
+and its node switch also listens for direct connections:
+
+```
+SC-Direct-A (device,995)
+accepts direct connections at ['wss://localhost:4444/']
+connecting to wss://localhost:4443/
+connected as 0x0203e6c09567
+```
+
+The second is SC-Direct-B. With `--peer 995` it:
+
+1. finds device 995 with Who-Is, and reads its name through the hub,
+2. asks A for the URIs where it accepts direct connections. The
+   Address-Resolution message goes to A's VMAC through the hub, and A answers
+   with an Address-Resolution-ACK carrying its
+   `sc-direct-connect-accept-uris` (Clause AB.4.1),
+3. opens a WebSocket to that URI with the direct connection subprotocol,
+   `dc.bsc.bacnet.org`, and exchanges Connect-Request and Connect-Accept with
+   A, as a node does with the hub,
+4. reads the name again, and this time the request and the answer go through
+   the direct connection.
+
+```
+SC-Direct-B (device,996)
+initiates direct connections
+connecting to wss://localhost:4443/
+connected as 0xb2114d005c64
+through the hub: device,995 'SC-Direct-A'
+0x0203e6c09567 accepts direct connections at ['wss://localhost:4444/']
+direct connections:
+    wss://localhost:4444/ not-connected peer ?
+direct connections:
+    wss://localhost:4444/ connected peer 0203e6c09567
+direct connection to 0x0203e6c09567 established
+direct: device,995 'SC-Direct-A'
+```
+
+Each `direct connections:` list is the port's
+`SC_Direct_Connect_Connection_Status` property, printed when it changes. On
+A the entry for an accepted connection has no URI:
+
+```
+direct connections:
+    (accepted) connected peer b2114d005c64
+```
+
+The connection stays up until one of the devices stops. Then the entry on
+both sides becomes `not-connected`, and unicast messages between them go
+through the hub again. The node switch doesn't reconnect by itself, run B
+again to make a new direct connection. If A isn't running, B prints
+`device 995 not found`. If the peer doesn't accept direct connections, the
+Address-Resolution is answered with a NAK, and B prints that the address
+resolution failed.
+
+To run the two devices on different machines, give the accepting device a
+binding on every interface and a URI the other machine can reach:
+
+```bash
+python sc-direct.py --hub wss://hub.example.org:4443/ \
+    --binding :4444 --accept-uri wss://a.example.org:4444/
+python sc-direct.py --json sc-direct-b.json --peer 995 \
+    --hub wss://hub.example.org:4443/
+```
 
 ### Routers between two IPv4 networks
 
@@ -276,15 +368,28 @@ The layers of a BACnet/SC node, top to bottom:
 | Network | `NetworkServiceAccessPoint`, a `NetworkAdapter` per port | `bacpypes3.netservice.NetworkServiceAccessPoint` |
 | BVLC service | `SCNodeLinkLayer` (an `SCBVLLServiceAccessPoint`) | `bacpypes3.sc.service.SCBVLLServiceAccessPoint` |
 | BVLC encoding | `BVLLCodec` | `bacpypes3.sc.bvll.BVLLCodec` |
+| Node switch (only with direct connections) | `SCNodeSwitch` | `bacpypes3.sc.switch.SCNodeSwitch` |
 | Hub connection | `SCHubConnector` (the WebSocket) | `bacpypes3.sc.service.SCHubConnector` |
 
 The hub function is not in the stack. It is a WebSocket server next to it,
-with one `HubConnection` per node:
+with one `HubConnection` per node. Its accepting side is shared with the node
+switch, so a few of the lines come from the base classes:
 
 | Object | Logger |
 |---|---|
-| `SCHubFunction` | `bacpypes3.sc.hub.SCHubFunction` |
+| `SCHubFunction` | `bacpypes3.sc.hub.SCHubFunction` (forwarding) |
+| `SCConnectionAcceptor`, its base class | `bacpypes3.sc.hub.SCConnectionAcceptor` (accepting connections, Connect-Request) |
 | `HubConnection` | `bacpypes3.sc.hub.HubConnection` |
+| `AcceptedConnection`, its base class | `bacpypes3.sc.hub.AcceptedConnection` (each message received) |
+
+The node switch's direct connections are also next to the stack, below
+`SCNodeSwitch`:
+
+| Object | Logger |
+|---|---|
+| `DirectConnector`, an initiated connection (an `SCHubConnector`) | `bacpypes3.sc.switch.DirectConnector` and `bacpypes3.sc.service.SCHubConnector` |
+| `SCDirectConnectAcceptor`, accepts connections | `bacpypes3.sc.hub.SCConnectionAcceptor` |
+| `DirectConnection`, an accepted connection | `bacpypes3.sc.hub.AcceptedConnection` |
 
 A router's BACnet/IPv4 port, top to bottom below the network layer:
 
@@ -383,16 +488,18 @@ DEBUG:bacpypes3.appservice.ApplicationServiceAccessPoint:    - apdu: <bacpypes3.
 ### The hub function forwarding
 
 ```bash
-python sc-hub.py --debug bacpypes3.sc.hub.SCHubFunction bacpypes3.sc.hub.HubConnection
+python sc-hub.py --debug bacpypes3.sc.hub.SCHubFunction \
+    bacpypes3.sc.hub.SCConnectionAcceptor bacpypes3.sc.hub.AcceptedConnection
 ```
 
-`HubConnection` shows each node's Connect-Request and Disconnect-Request.
-`SCHubFunction` shows each forwarded message. A broadcast goes to every
-connection except the one it came from, and a unicast goes to one:
+`AcceptedConnection` and `SCConnectionAcceptor` show each node's
+Connect-Request and Disconnect-Request. `SCHubFunction` shows each forwarded
+message. A broadcast goes to every connection except the one it came from,
+and a unicast goes to one:
 
 ```
-DEBUG:bacpypes3.sc.hub.HubConnection:message <HubConnection ? awaiting-request> <bacpypes3.sc.bvll.ConnectRequest object at ...>
-DEBUG:bacpypes3.sc.hub.SCHubFunction:_connect_request 12c96f460a7e 3af64b3d-d37a-47c2-ac2f-337dfbeecdb6
+DEBUG:bacpypes3.sc.hub.AcceptedConnection:message <HubConnection ? awaiting-request> <bacpypes3.sc.bvll.ConnectRequest object at ...>
+DEBUG:bacpypes3.sc.hub.SCConnectionAcceptor:_connect_request 12c96f460a7e 3af64b3d-d37a-47c2-ac2f-337dfbeecdb6
 DEBUG:bacpypes3.sc.hub.SCHubFunction:    - broadcast from 12c96f460a7e to 3
 DEBUG:bacpypes3.sc.hub.SCHubFunction:    - unicast from 02a0b0c0d0e0 to 12c96f460a7e
 DEBUG:bacpypes3.sc.hub.SCHubFunction:    - unicast from 32b478429342 to 12c96f460a7e
@@ -401,6 +508,102 @@ DEBUG:bacpypes3.sc.hub.SCHubFunction:    - unicast from 524eb1cc9092 to 12c96f46
 
 That's the node's Who-Is going to the hub's node and both routers, then their
 I-Am messages coming back.
+
+### A direct connection
+
+Run the hub with its forwarding turned on, and the two direct connection
+devices with their node switches and the layers around them:
+
+```bash
+python sc-hub.py --debug bacpypes3.sc.hub.SCHubFunction
+python sc-direct.py --debug bacpypes3.sc.switch.SCNodeSwitch \
+    bacpypes3.sc.hub.SCConnectionAcceptor bacpypes3.sc.hub.AcceptedConnection
+python sc-direct.py --json sc-direct-b.json --peer 995 --debug \
+    bacpypes3.sc.bvll.BVLLCodec bacpypes3.sc.switch.SCNodeSwitch \
+    bacpypes3.sc.switch.DirectConnector bacpypes3.sc.service.SCHubConnector
+```
+
+The hub forwards B's Who-Is, A's I-Am, the first ReadProperty request and
+its answer, and the Address-Resolution and its ACK. Nothing after that: the
+second ReadProperty doesn't go through the hub.
+
+```
+DEBUG:bacpypes3.sc.hub.SCHubFunction:    - broadcast from b2114d005c64 to 2
+DEBUG:bacpypes3.sc.hub.SCHubFunction:    - unicast from 0203e6c09567 to b2114d005c64
+DEBUG:bacpypes3.sc.hub.SCHubFunction:    - unicast from b2114d005c64 to 0203e6c09567
+DEBUG:bacpypes3.sc.hub.SCHubFunction:    - unicast from 0203e6c09567 to b2114d005c64
+DEBUG:bacpypes3.sc.hub.SCHubFunction:    - unicast from b2114d005c64 to 0203e6c09567
+DEBUG:bacpypes3.sc.hub.SCHubFunction:    - unicast from 0203e6c09567 to b2114d005c64
+```
+
+On B, the Address-Resolution-ACK comes back from A through the hub, with A's
+VMAC as the originating VMAC and its URIs as the payload:
+
+```
+DEBUG:bacpypes3.sc.service.SCHubConnector:address_resolution <SecureConnectAddress 0x0203e6c09567>
+DEBUG:bacpypes3.sc.service.SCHubConnector:_fsm_message <bacpypes3.sc.bvll.AddressResolutionACK object at ...>
+        bvlcFunction = 3
+        bvlcControlFlags = 8
+        bvlcOriginatingVirtualAddress = <VirtualAddress 0x0203e6c09567>
+        websocket_uris = 'wss://localhost:4444/'
+```
+
+The direct connection is a `DirectConnector`, which is an `SCHubConnector`
+for one URI, so its lines come from both loggers. It connects the same way
+B connected to the hub, and the Connect-Accept has A's VMAC:
+
+```
+DEBUG:bacpypes3.sc.switch.DirectConnector:run 'wss://localhost:4444/'
+DEBUG:bacpypes3.sc.service.SCHubConnector:_connect 'wss://localhost:4444/'
+DEBUG:bacpypes3.sc.service.SCHubConnector:_fsm_message <bacpypes3.sc.bvll.ConnectAccept object at ...>
+        bvlcFunction = 7
+        vmac_address = <VirtualAddress 0x0203e6c09567>
+INFO:bacpypes3.sc.switch.SCNodeSwitch:direct connection to 0203e6c09567 at wss://localhost:4444/
+```
+
+The second ReadProperty goes down the stack as before. The codec encodes an
+Encapsulated-NPDU for A's VMAC, `01 04 00 05 02 03 e6 c0 95 67 ...`, the
+destination VMAC present. The node switch finds a direct connection to that
+VMAC and sends the message to it instead of to the hub connector. A direct
+connection has only one node at the other end, so the switch takes out the
+VMAC (Clause AB.4.2), and the message on the wire is
+`01 00 00 05 01 04 02 45 ...`, control flags 0:
+
+```
+DEBUG:bacpypes3.sc.bvll.BVLLCodec:indication <bacpypes3.sc.bvll.EncapsulatedNPDU object at ...>
+        bvlcDestinationVirtualAddress = <SecureConnectAddress 0x0203e6c09567>
+DEBUG:bacpypes3.sc.bvll.BVLLCodec:    - pdu: <bacpypes3.pdu.PDU object at ...>
+        pduData = x'01.04.00.05.02.03.e6.c0.95.67.01.04.02.45.01.0c.0c.02.00.03...'
+DEBUG:bacpypes3.sc.switch.SCNodeSwitch:indication: direct to 0203e6c09567
+```
+
+On A, the message arrives on the accepted `DirectConnection` without any
+VMACs, so the node switch passes it up as coming from the connection's peer,
+B. A's answer goes back down through the same connection:
+
+```
+DEBUG:bacpypes3.sc.hub.AcceptedConnection:message <DirectConnection b2114d005c64 connected> <bacpypes3.sc.bvll.EncapsulatedNPDU object at ...>
+        bvlcControlFlags = 0
+        pduData = x'01.04.02.45.01.0c.0c.02.00.03.e3.19.4d'
+DEBUG:bacpypes3.sc.switch.SCNodeSwitch:_deliver: direct from b2114d005c64
+DEBUG:bacpypes3.sc.switch.SCNodeSwitch:indication: direct to b2114d005c64
+```
+
+Back on B, the answer also arrives without VMACs (control flags 0). The node
+switch adds A's VMAC as the originating VMAC (control flags 8) before the
+codec decodes it, so the layers above can't tell it from a message that came
+through the hub:
+
+```
+DEBUG:bacpypes3.sc.service.SCHubConnector:_fsm_message <bacpypes3.sc.bvll.EncapsulatedNPDU object at ...>
+        bvlcControlFlags = 0
+DEBUG:bacpypes3.sc.switch.SCNodeSwitch:_deliver: direct from 0203e6c09567
+DEBUG:bacpypes3.sc.bvll.BVLLCodec:confirmation <bacpypes3.pdu.PDU object at ...>
+        pduData = x'01.08.00.03.02.03.e6.c0.95.67.01.00.30.01.0c.0c.02.00.03.e3...'
+DEBUG:bacpypes3.sc.bvll.BVLLCodec:    - lpdu: <bacpypes3.sc.bvll.EncapsulatedNPDU object at ...>
+        bvlcControlFlags = 8
+        bvlcOriginatingVirtualAddress = <VirtualAddress 0x0203e6c09567>
+```
 
 ### A router between BACnet/SC and BACnet/IP
 

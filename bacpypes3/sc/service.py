@@ -5,47 +5,45 @@ Secure Connect
 """
 
 import asyncio
-from asyncio.tasks import Task
 import enum
 import uuid
+from asyncio.tasks import Task
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
 import websockets
 
-from typing import Any, Callable, Dict, Optional, Tuple
-
-from ..debugging import ModuleLogger, bacpypes_debugging
-
+from ..basetypes import ErrorClass, ErrorCode
 from ..comm import Client, Server, ServiceAccessPoint
+from ..debugging import ModuleLogger, bacpypes_debugging
 from ..errors import DecodingError
 from ..pdu import (
+    PDU,
     Address,
     LocalBroadcast,
-    PDU,
     SecureConnectAddress,
     VirtualAddress,
 )
-from ..basetypes import ErrorClass, ErrorCode
-
 from .bvll import (
     LPCI,
     LPDU,
-    BVLCDecodingError,
-    HeaderOption,
-    HelloHeaderOption,
-    pdu_types,
     AddressResolution,
+    AddressResolutionACK,
     Advertisement,
     AdvertisementSolicitation,
-    ConnectRequest,
+    BVLCDecodingError,
     ConnectAccept,
-    DisconnectRequest,
+    ConnectRequest,
     DisconnectACK,
-    HeartbeatRequest,
-    HeartbeatACK,
-    Result,
+    DisconnectRequest,
     EncapsulatedNPDU,
+    HeaderOption,
+    HeartbeatACK,
+    HeartbeatRequest,
+    HelloHeaderOption,
+    Result,
+    pdu_types,
 )
 from .tls import check_directly_signed, require_wss
-
 
 # some debugging
 _debug = 0
@@ -528,6 +526,17 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
     _warning: Callable[..., None]
     _exception: Callable[..., None]
 
+    # the WebSocket subprotocol of the connection (Clause AB.7.1)
+    subprotocol: str = HUB_SUBPROTOCOL
+
+    # the WebSocket URIs where this node accepts direct connections, returned
+    # in an Address-Resolution-ACK, or None when direct connections are not
+    # accepted (Clauses AB.3.3, AB.4.1)
+    direct_connect_accept_uris: Optional[List[str]] = None
+
+    # or a function that returns them, e.g. the node switch's
+    accept_uris_source: Optional[Callable[[], Optional[List[str]]]] = None
+
     def __init__(
         self,
         vmac: SecureConnectAddress,
@@ -601,6 +610,10 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
 
         # set when the hub acknowledges a Disconnect-Request
         self._disconnect_ack: Optional[asyncio.Event] = None
+
+        # outstanding Address-Resolution requests by Message ID, with the
+        # VMAC of the node that is expected to answer
+        self._resolutions: Dict[int, Tuple[bytes, asyncio.Future]] = {}
 
         # while connected to the failover hub the primary hub is retried, a
         # WebSocket connection to it is handed over to the run loop
@@ -753,16 +766,7 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
         if _debug:
             SCHubConnector._debug("_fsm_message %r", lpdu)
 
-        # broadcasts of other messages and unicasts for another node are
-        # dropped (Clauses AB.3.1.2 and AB.5.4)
-        if header.is_broadcast:
-            if lpdu.bvlcFunction not in BROADCAST_FUNCTIONS:
-                if _debug:
-                    SCHubConnector._debug("    - unexpected broadcast, dropped")
-                return
-        elif lpdu.bvlcDestinationVirtualAddress is not None:
-            if _debug:
-                SCHubConnector._debug("    - not for this node, dropped")
+        if not self._accept_destination(header, lpdu):
             return
 
         if not await self._validate(lpdu, header, leftover):
@@ -787,29 +791,48 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
         elif isinstance(lpdu, Advertisement):
             self._handle_advertisement(lpdu)
         elif isinstance(lpdu, AddressResolution):
-            # direct connections are not accepted (Clause AB.3.3)
-            await self._nak(header, ErrorCode.optionalFunctionalityNotSupported)
+            await self._handle_address_resolution(lpdu, header)
+        elif isinstance(lpdu, AddressResolutionACK):
+            self._handle_address_resolution_ack(lpdu)
         else:
-            # Connect-Request, Address-Resolution-ACK and proprietary messages
-            # are not expected, dropping them is a local matter (AB.2.16)
+            # Connect-Request and proprietary messages are not expected,
+            # dropping them is a local matter (AB.2.16)
             if _debug:
                 SCHubConnector._debug("    - unhandled: %r", lpdu)
+
+    def _accept_destination(self, header: RawHeader, lpdu: LPDU) -> bool:
+        """Broadcasts of other messages and unicasts for another node are
+        dropped (Clauses AB.3.1.2 and AB.5.4)."""
+        if header.is_broadcast:
+            if lpdu.bvlcFunction not in BROADCAST_FUNCTIONS:
+                if _debug:
+                    SCHubConnector._debug("    - unexpected broadcast, dropped")
+                return False
+        elif lpdu.bvlcDestinationVirtualAddress is not None:
+            if _debug:
+                SCHubConnector._debug("    - not for this node, dropped")
+            return False
+        return True
 
     async def _forward_npdu(self, data: bytes) -> None:
         """Pass a valid Encapsulated-NPDU up the stack once the connection is
         established.  A failure above this layer is reported and does not end
-        the hub connection."""
+        the connection."""
         if self._state != HubConnectorState.CONNECTED:
             if _debug:
                 SCHubConnector._debug("    - not connected, NPDU dropped")
             return
 
         try:
-            await self.response(PDU(bytes(data)))
+            await self._deliver_npdu(bytes(data))
         except DecodingError as err:
             SCHubConnector._warning("NPDU discarded: %r", err)
         except Exception:
             SCHubConnector._exception("NPDU processing failed")
+
+    async def _deliver_npdu(self, data: bytes) -> None:
+        """Send a received Encapsulated-NPDU up the stack."""
+        await self.response(PDU(data))
 
     async def _handle_connect_accept(self, lpdu: ConnectAccept) -> None:
         if self._state != HubConnectorState.AWAITING_ACCEPT:
@@ -861,10 +884,7 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
             # a duplicate VMAC was detected: choose a new Random-48 VMAC and
             # reconnect
             if lpdu.error_code == ErrorCode.nodeDuplicateVmac:
-                self.vmac = SecureConnectAddress.random()
-                SCHubConnector._warning("duplicate VMAC, regenerated %r", self.vmac)
-                if self.on_vmac_change is not None:
-                    self.on_vmac_change(self.vmac)
+                self._new_vmac()
             else:
                 SCHubConnector._warning(
                     "Connect-Request rejected: %s", ErrorCode(lpdu.error_code)
@@ -876,6 +896,9 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
                 self._disconnect_ack.set()
             await self._close_connection()
 
+        elif self._resolution_failed(lpdu):
+            pass
+
         else:
             origin = lpdu.bvlcOriginatingVirtualAddress
             SCHubConnector._warning(
@@ -886,6 +909,21 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
                 ErrorCode(lpdu.error_code),
                 lpdu.error_details,
             )
+
+    def _new_vmac(self) -> None:
+        """Choose a new Random-48 VMAC after a collision (Clause AB.6.2.2)."""
+        self.vmac = SecureConnectAddress.random()
+        SCHubConnector._warning("duplicate VMAC, regenerated %r", self.vmac)
+        if self.on_vmac_change is not None:
+            self.on_vmac_change(self.vmac)
+
+    async def vmac_collision(self) -> None:
+        """Another connection reported a collision of this node's VMAC,
+        choose a new one and connect to the hub again with it."""
+        if _debug:
+            SCHubConnector._debug("vmac_collision")
+        self._new_vmac()
+        await self._disconnect()
 
     async def _handle_heartbeat_request(self, lpdu: HeartbeatRequest) -> None:
         # the hub function tests a connection with a Heartbeat-Request before
@@ -918,8 +956,8 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
             return
 
         advertisement = Advertisement(
-            hub_connection_status=self._connector_state_code,
-            accept_direct_connections=0,
+            hub_connection_status=self._hub_connection_status(),
+            accept_direct_connections=int(self._accept_uris() is not None),
             maximum_bvlc_length=self.maximum_bvlc_length,
             maximum_npdu_length=self.maximum_npdu_length,
         )
@@ -934,6 +972,99 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
         origin = lpdu.bvlcOriginatingVirtualAddress
         key = None if origin is None else SecureConnectAddress(origin.addrAddr)
         self.peer_advertisements[key] = lpdu
+
+    def _hub_connection_status(self) -> int:
+        """The 'Hub Connection Status' of an Advertisement (Clause AB.2.8)."""
+        return self._connector_state_code
+
+    #
+    #   address resolution (Clauses AB.3.3 and AB.4.1)
+    #
+
+    def _accept_uris(self) -> Optional[List[str]]:
+        """The URIs where direct connections are accepted, None if they are
+        not accepted."""
+        if self.accept_uris_source is not None:
+            return self.accept_uris_source()
+        return self.direct_connect_accept_uris
+
+    async def _handle_address_resolution(
+        self, lpdu: AddressResolution, header: RawHeader
+    ) -> None:
+        """Answer with the WebSocket URIs where this node accepts direct
+        connections, an empty list if none are known, or a NAK if direct
+        connections are not accepted (Clause AB.3.3)."""
+        uris = self._accept_uris()
+        if uris is None:
+            await self._nak(header, ErrorCode.optionalFunctionalityNotSupported)
+            return
+
+        ack = AddressResolutionACK(" ".join(uris))
+        ack.bvlcMessageID = lpdu.bvlcMessageID
+        ack.bvlcDestinationVirtualAddress = lpdu.bvlcOriginatingVirtualAddress
+        if _debug:
+            SCHubConnector._debug("    - ack: %r", ack)
+        await self._send(ack)
+
+    async def address_resolution(
+        self, vmac: SecureConnectAddress, timeout: Optional[float] = None
+    ) -> List[str]:
+        """Send an Address-Resolution to a node through the hub and return
+        the WebSocket URIs where it accepts direct connections (Clause
+        AB.4.1).  Raises RuntimeError when the node does not accept direct
+        connections, and asyncio.TimeoutError when there is no answer."""
+        if _debug:
+            SCHubConnector._debug("address_resolution %r", vmac)
+        if self._state != HubConnectorState.CONNECTED:
+            raise RuntimeError("no hub connection")
+
+        request = AddressResolution()
+        request.bvlcMessageID = self._next_message_id()
+        request.bvlcDestinationVirtualAddress = VirtualAddress(vmac.addrAddr)
+
+        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._resolutions[request.bvlcMessageID] = (vmac.addrAddr, future)
+        try:
+            await self._send(request)
+            return await asyncio.wait_for(
+                future,
+                self.connect_wait_timeout if timeout is None else timeout,
+            )
+        finally:
+            self._resolutions.pop(request.bvlcMessageID, None)
+
+    def _resolution(self, lpdu: LPDU) -> Optional[asyncio.Future]:
+        """The pending Address-Resolution this response is for."""
+        pending = self._resolutions.get(lpdu.bvlcMessageID)
+        if pending is None:
+            return None
+        vmac, future = pending
+        origin = lpdu.bvlcOriginatingVirtualAddress
+        if (origin is not None) and (origin.addrAddr != vmac):
+            return None
+        if future.done():
+            return None
+        return future
+
+    def _handle_address_resolution_ack(self, lpdu: AddressResolutionACK) -> None:
+        future = self._resolution(lpdu)
+        if future is None:
+            if _debug:
+                SCHubConnector._debug("    - unexpected Address-Resolution-ACK")
+            return
+        future.set_result(lpdu.websocket_uris.split())
+
+    def _resolution_failed(self, lpdu: Result) -> bool:
+        """A NAK of an Address-Resolution, return True if it was pending."""
+        if lpdu.result_function != LPCI.addressResolution:
+            return False
+        future = self._resolution(lpdu)
+        if future is None:
+            return False
+        future.set_exception(
+            RuntimeError(f"address resolution failed: {ErrorCode(lpdu.error_code)}")
+        )
+        return True
 
     #
     #   heartbeats (Clause AB.6.3)
@@ -1067,6 +1198,9 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
         self._cancel_all_timers()
         self._state = HubConnectorState.IDLE
         self.connected.clear()
+        for _, future in self._resolutions.values():
+            if not future.done():
+                future.set_exception(RuntimeError("connection closed"))
         self.peer_vmac = None
         self.peer_uuid = None
         self.peer_capabilities = None
@@ -1099,7 +1233,7 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
 
         conn = await websockets.connect(
             uri,
-            subprotocols=[websockets.Subprotocol(HUB_SUBPROTOCOL)],
+            subprotocols=[websockets.Subprotocol(self.subprotocol)],
             ssl=self.ssl_context,
             # the BACnet heartbeat keeps the connection alive, Ping and Pong
             # are optional and not relied on (Clauses AB.6.3, AB.7.1)
@@ -1110,14 +1244,14 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
         )
 
         # websockets rejects a different subprotocol but not a missing one,
-        # the hub must have selected it (Clauses AB.5.4, AB.7.1)
-        if conn.subprotocol != HUB_SUBPROTOCOL:
+        # the peer must have selected it (Clauses AB.4, AB.5.4, AB.7.1)
+        if conn.subprotocol != self.subprotocol:
             await conn.close(code=WEBSOCKET_CLOSE_PROTOCOL_ERROR)
             raise websockets.exceptions.NegotiationError(
-                f"hub did not select the {HUB_SUBPROTOCOL!r} subprotocol"
+                f"peer did not select the {self.subprotocol!r} subprotocol"
             )
 
-        # the hub certificate must be directly signed by a configured
+        # the peer certificate must be directly signed by a configured
         # issuer (Clause AB.7.4 (d))
         try:
             check_directly_signed(

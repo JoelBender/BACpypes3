@@ -567,3 +567,87 @@ async def test_hub_function_needs_binding(pki, sc_settings):
     sc_settings.sc_private_key = pki["node-key.pem"]
     with pytest.raises(RuntimeError, match="binding"):
         Application.from_json(sc_json(pki, **{"sc-hub-function-enable": True}))
+
+
+#
+#   Direct connections (Clause 12.56, Table 12-71.8)
+#
+
+
+async def test_no_direct_connections(pki, sc_settings):
+    sc_settings.sc_private_key = pki["node-key.pem"]
+    app = Application.from_json(sc_json(pki))
+    port = app.get_object_id(ObjectIdentifier("network-port,1"))
+    assert app.link_layers[port.objectIdentifier].switch is None
+
+    # absent if the port does not support direct connections
+    assert port.scDirectConnectInitiateEnable is None
+    assert port.scDirectConnectAcceptEnable is None
+    assert port.scDirectConnectConnectionStatus is None
+    app.close()
+
+
+async def test_direct_connect_initiate(pki, sc_settings):
+    sc_settings.sc_private_key = pki["node-key.pem"]
+    app = Application.from_json(
+        sc_json(pki, **{"sc-direct-connect-initiate-enable": True})
+    )
+    port = app.get_object_id(ObjectIdentifier("network-port,1"))
+    switch = app.link_layers[port.objectIdentifier].switch
+    assert switch is not None
+    assert switch.initiate_enabled and not switch.accept_enabled
+    assert switch.acceptor is None
+
+    # present if the port supports direct connections
+    assert port.scDirectConnectAcceptEnable is not None
+    assert not port.scDirectConnectAcceptEnable
+    assert list(port.scDirectConnectAcceptUris) == []
+    assert list(port.scDirectConnectConnectionStatus) == []
+    app.close()
+
+
+async def test_direct_connect_accept(pki, sc_settings):
+    from bacpypes3.basetypes import SCConnectionState, SCDirectConnection
+
+    sc_settings.sc_private_key = pki["node-key.pem"]
+    app = Application.from_json(
+        sc_json(
+            pki,
+            **{
+                "sc-direct-connect-initiate-enable": False,
+                "sc-direct-connect-accept-enable": True,
+                "sc-direct-connect-binding": "localhost:4444",
+                "sc-direct-connect-accept-uris": ["wss://localhost:4444/"],
+            },
+        )
+    )
+    port = app.get_object_id(ObjectIdentifier("network-port,1"))
+    link_layer = app.link_layers[port.objectIdentifier]
+    switch = link_layer.switch
+    assert switch.accept_enabled and not switch.initiate_enabled
+    assert (switch.acceptor.host, switch.acceptor.port) == ("localhost", 4444)
+
+    # the hub connector advertises the URIs for Address-Resolution
+    assert link_layer.connector._accept_uris() == ["wss://localhost:4444/"]
+    assert list(port.scFailedConnectionRequests) == []
+
+    # status changes reach the properties
+    switch.on_status_change(
+        [
+            SCDirectConnection(
+                uri="",
+                connectionState=SCConnectionState.connected,
+                peerVMAC=b"\x02" * 6,
+                peerUUID=b"\x01" * 16,
+            )
+        ],
+        [],
+    )
+    assert len(port.scDirectConnectConnectionStatus) == 1
+    app.close()
+
+
+async def test_direct_connect_accept_needs_binding(pki, sc_settings):
+    sc_settings.sc_private_key = pki["node-key.pem"]
+    with pytest.raises(RuntimeError, match="direct connections"):
+        Application.from_json(sc_json(pki, **{"sc-direct-connect-accept-enable": True}))
