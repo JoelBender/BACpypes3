@@ -197,8 +197,10 @@ python cari.py install cari-response.zip
   needs `--new-ca`. That writes `ca.pem` and `ca-key.pem`, which later runs
   use. With a new CA, request and install every device, because the devices
   only trust the CA in their issuer File objects.
-- **install** checks that each certificate is for the new private key and is
-  directly signed by one of the issuers (Clause AB.7.4.1). Then it copies the
+- **install** makes the same checks as a device does when it activates a new
+  certificate (see below): the certificate is for the new private key, is
+  directly signed by one of the issuers (Clause AB.7.4.1), and is valid now.
+  Then it copies the
   certificate into the operational certificate File object (file,1),
   `iss-1.pem` and `iss-2.pem` into the issuer File objects (file,2 and
   file,3), and empties the CSR. It replaces the private key and the device's
@@ -211,6 +213,50 @@ intermediate CA between them (Clause AB.7.4.1). If they have an extended key
 usage, it needs both serverAuth and clientAuth, because OpenSSL checks it. A
 device initiates connections, and a port with a hub function or a node switch
 also accepts them.
+
+The file format is in the library, `bacpypes3.sc.cari`, and the key, CSR and
+certificate checks are in `bacpypes3.sc.certificate`, which needs the
+`cryptography` extra (`pip install bacpypes3[cryptography]`). `cari.py` uses
+both.
+
+#### Replacing a certificate on a running device
+
+`cari.py` edits the JSON files while the devices are stopped. A running
+device can also have its certificate replaced over the network, the way
+Clause 19.8.3.2 describes it. Here "device A" is the workstation doing the
+replacing:
+
+1. Device A writes GENERATE_CSR_FILE to the port's Command property. The
+   device generates a new key pair, keeps the new key as
+   `<key file>.pending`, and writes a CSR with the subject of its current
+   certificate into the CSR File object (file,4).
+2. Device A reads file,4 with AtomicReadFile and has the CSR signed.
+3. Device A writes the new certificate into file,1, and any new issuer
+   certificates into file,2 and file,3, with AtomicWriteFile. To replace
+   the whole file, first write File_Size 0. Writing these File objects sets
+   the port's Changes_Pending property.
+4. The device activates the changes, see below. It checks the certificate
+   against the pending key, then the current key. It must also be directly
+   signed by one of the issuers and valid now. If a check fails, nothing
+   changes, and an error with the SECURITY class names the check that
+   failed. Otherwise the new key replaces the one in use, and every
+   connection of the port is re-established with the new certificate
+   (Clause AB.7.4.1.3).
+
+The spec activates changes with ReinitializeDevice (ACTIVATE_CHANGES or
+WARMSTART), which bacpypes3 doesn't connect to this yet. For now, the
+application calls `await app.activate_changes()`. A port that trusts the new
+CA needs it in an issuer File object before the devices switch to
+certificates from that CA. Do the hubs first, as
+`tests/test_sc/test_certificate_management.py` does.
+
+GENERATE_CSR_FILE is supported when the certificates are in File objects,
+the private key is a file (`sc_private_key`), the port has a CSR File
+object, and the `cryptography` package is installed. Writing any other
+command returns OPTIONAL_FUNCTIONALITY_NOT_SUPPORTED. While Changes_Pending
+is TRUE, the command returns INVALID_VALUE_IN_THIS_STATE (Clause 12.56).
+These File objects can be written by anyone who can reach the device. The
+sample devices don't restrict that.
 
 ## Running the samples
 

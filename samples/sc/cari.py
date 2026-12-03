@@ -45,18 +45,37 @@ Needs the 'cryptography' package.
 
 import argparse
 import datetime
-import io
 import json
 import os
 import sys
-import zipfile
-from typing import Dict, List, Optional, Set, Tuple
+from typing import List, Optional, Tuple
 
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+from bacpypes3.sc.cari import (
+    NOTES_LIMIT,
+    ROOT,
+    CARIError,
+    CARIFile,
+    bacnet_uri,
+)
+from bacpypes3.sc.certificate import (
+    PENDING_KEY_SUFFIX,
+    CertificateError,
+    certificate_pem,
+    certificate_signing_request,
+    check_operational_certificate,
+    csr_subject,
+    generate_private_key,
+    identity_uris,
+    load_certificate,
+    load_private_key,
+    private_key_pem,
+    write_private_key,
+)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -71,77 +90,9 @@ SAMPLE_JSON = (
     "sc-direct-b.json",
 )
 
-# the root folder of a CARI file (Clause AA.2.1.1)
-ROOT = "cert1/"
-
-# characters that are not allowed in a '<id>' or a '<string>'
-FORBIDDEN = set('<>:"/\\|?*')
-
-# size limits of the optional files
-VENDOR_DATA_LIMIT = 1024 * 1024
-NOTES_LIMIT = 10 * 1024
-
-# the largest device instance
-MAX_INSTANCE = 4194302
-
-# a new private key waits here until its certificate is installed
-PENDING = ".pending"
-
-
-class CARIError(ValueError):
-    """The file is not a valid CARI file."""
-
-
-def valid_name(text: str) -> bool:
-    """A '<id>' or '<string>' of the file format (Clause AA.2.1.1)."""
-    return bool(text) and text.isprintable() and not (set(text) & FORBIDDEN)
-
-
-def bacnet_uri(instance: int, router: bool, hub: bool) -> str:
-    """The device identity URI of the Subject Alternative Name, with the
-    permission to relay identities (Clause 17.3)."""
-    parameters = [name for name, flag in (("router", router), ("hub", hub)) if flag]
-    if parameters:
-        return f"bacnet://{instance}?" + "&".join(parameters)
-    return f"bacnet://{instance}"
-
-
-def identity_uris(certificate: x509.Certificate) -> List[str]:
-    """The URIs of the Subject Alternative Name, e.g. 'bacnet://992?router'."""
-    try:
-        extension = certificate.extensions.get_extension_for_class(
-            x509.SubjectAlternativeName
-        )
-    except x509.ExtensionNotFound:
-        return []
-    return extension.value.get_values_for_type(x509.UniformResourceIdentifier)
-
-
-def certificate_pem(certificate: x509.Certificate) -> bytes:
-    return certificate.public_bytes(serialization.Encoding.PEM)
-
-
-def key_pem(key) -> bytes:
-    return key.private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
-    )
-
-
-def public_key_bytes(key) -> bytes:
-    return key.public_bytes(
-        serialization.Encoding.DER,
-        serialization.PublicFormat.SubjectPublicKeyInfo,
-    )
-
-
-def write_private(path: str, data: bytes) -> None:
-    """Write a private key readable only by its owner."""
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "wb") as file:
-        file.write(data)
-    os.chmod(path, 0o600)
+# a new private key waits here until its certificate is installed, the same
+# file a running device uses for GENERATE_CSR_FILE
+PENDING = PENDING_KEY_SUFFIX
 
 
 #
@@ -186,14 +137,6 @@ class Device:
         key_name = self.config["BACpypes"]["sc_private_key"]
         self.key_path = os.path.join(os.path.dirname(os.path.abspath(path)), key_name)
 
-    @property
-    def device_folder(self) -> str:
-        return f"{ROOT}device-{self.instance}/"
-
-    @property
-    def port_folder(self) -> str:
-        return f"{self.device_folder}port-{self.port_id}/"
-
     def file_object(self, objid: str) -> dict:
         obj = self.objects.get(objid)
         if (obj is None) or (not objid.startswith("file,")):
@@ -208,12 +151,7 @@ class Device:
         lines = self.file_object(self.port["operational-certificate-file"]).get(
             "file-data", []
         )
-        if not lines:
-            return None
-        try:
-            return x509.load_pem_x509_certificate("\n".join(lines).encode("ascii"))
-        except ValueError:
-            return None
+        return load_certificate("\n".join(lines))
 
     def save(self) -> None:
         with open(self.path, "w") as file:
@@ -224,212 +162,12 @@ class Device:
 def subject_name(device: Device) -> x509.Name:
     """The subject of the CSR, the one in the active operational certificate,
     otherwise a globally unique one (Clause 12.56)."""
-    certificate = device.operational_certificate()
-    if (certificate is not None) and len(certificate.subject):
-        return certificate.subject
     unique = device.device_uuid or device.name
-    return x509.Name(
-        [
-            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "BACpypes3 samples"),
-            x509.NameAttribute(
-                NameOID.COMMON_NAME,
-                f"BACnet/SC sample device {device.instance} {unique} (test only)",
-            ),
-        ]
+    return csr_subject(
+        device.operational_certificate(),
+        f"BACnet/SC sample device {device.instance} {unique} (test only)",
+        organization="BACpypes3 samples",
     )
-
-
-#
-#   reading and writing CARI files (Clause AA.2.1)
-#
-
-
-class CARIFile:
-    """The folders and files of a CARI file, by their path in the zip file,
-    every path starting with 'cert1/' and every folder ending with '/'."""
-
-    def __init__(self) -> None:
-        self.folders: Set[str] = set()
-        self.files: Dict[str, bytes] = {}
-
-    def add_folder(self, path: str) -> None:
-        # the parent folders too
-        parts = path.rstrip("/").split("/")
-        for i in range(1, len(parts) + 1):
-            self.folders.add("/".join(parts[:i]) + "/")
-
-    def add_file(self, path: str, data: bytes) -> None:
-        self.add_folder(path.rsplit("/", 1)[0] + "/")
-        self.files[path] = data
-
-    def remove(self, path: str) -> None:
-        """Remove a file, or a folder and everything in it."""
-        for name in [name for name in self.files if name.startswith(path)]:
-            del self.files[name]
-        for name in [name for name in self.folders if name.startswith(path)]:
-            self.folders.discard(name)
-
-    def text(self, path: str) -> Optional[str]:
-        data = self.files.get(path)
-        if data is None:
-            return None
-        try:
-            return data.decode("utf-8")
-        except UnicodeDecodeError:
-            raise CARIError(f"{path} is not UTF-8") from None
-
-    def to_bytes(self) -> bytes:
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-            for path in sorted(self.folders | set(self.files)):
-                if path in self.folders:
-                    info = zipfile.ZipInfo(path)
-                    info.external_attr = (0o40755 << 16) | 0x10
-                    archive.writestr(info, b"")
-                else:
-                    archive.writestr(path, self.files[path])
-        return buffer.getvalue()
-
-    @classmethod
-    def from_bytes(cls, data: bytes) -> "CARIFile":
-        cari = cls()
-        try:
-            archive = zipfile.ZipFile(io.BytesIO(data))
-        except zipfile.BadZipFile as err:
-            raise CARIError(f"not a zip file: {err}") from None
-        with archive:
-            for info in archive.infolist():
-                path = info.filename
-                if not path.startswith(ROOT) or ("\\" in path) or ("/../" in path):
-                    raise CARIError(f"{path!r} is not in the {ROOT!r} folder")
-                if info.is_dir():
-                    cari.add_folder(path)
-                else:
-                    cari.add_file(path, archive.read(info))
-        if ROOT not in cari.folders:
-            raise CARIError(f"no {ROOT!r} folder")
-        return cari
-
-    def ports(self) -> List["Port"]:
-        """The port folders, after checking that the file contains only the
-        folders and files of the format (Clause AA.2.1)."""
-        root_files = {
-            "vendor-data",
-            "request-notes.txt",
-            "response-notes.txt",
-            "errors.txt",
-        }
-        ports: List[Port] = []
-        for path in sorted(self.folders | set(self.files)):
-            parts = path[len(ROOT) :].rstrip("/").split("/")
-            is_folder = path in self.folders
-            if path == ROOT:
-                continue
-
-            if len(parts) == 1:
-                (name,) = parts
-                if not is_folder:
-                    if name not in root_files:
-                        raise CARIError(f"unexpected file {path}")
-                elif name == "issuer":
-                    continue
-                elif not name.startswith("device-") or not name[7:].isdigit():
-                    raise CARIError(f"unexpected folder {path}")
-                elif int(name[7:]) > MAX_INSTANCE:
-                    raise CARIError(f"device instance out of range: {path}")
-
-            elif parts[0] == "issuer":
-                if (
-                    (len(parts) != 2)
-                    or is_folder
-                    or (parts[1] not in ("iss-1.pem", "iss-2.pem"))
-                ):
-                    raise CARIError(f"unexpected issuer entry {path}")
-
-            elif len(parts) == 2:
-                name = parts[1]
-                if not is_folder:
-                    raise CARIError(f"unexpected file {path}")
-                if name == "router":
-                    continue
-                if not name.startswith("port-") or not valid_name(name[5:]):
-                    raise CARIError(f"unexpected folder {path}")
-                device_folder = f"{ROOT}{parts[0]}/"
-                ports.append(
-                    Port(
-                        int(parts[0][7:]),
-                        name[5:],
-                        path,
-                        router=f"{device_folder}router/" in self.folders,
-                        hub=f"{path}hub/" in self.folders,
-                    )
-                )
-
-            elif len(parts) == 3:
-                name = parts[2]
-                if parts[1] == "router":
-                    raise CARIError(f"the router folder is not empty: {path}")
-                if is_folder:
-                    if name != "hub":
-                        raise CARIError(f"unexpected folder {path}")
-                elif not any(
-                    name.startswith(prefix)
-                    and name.endswith(".pem")
-                    and valid_name(name[4:-4])
-                    for prefix in ("csr-", "key-", "opr-")
-                ):
-                    raise CARIError(f"unexpected file {path}")
-
-            else:
-                raise CARIError(f"unexpected entry {path}")
-
-        # one or more device folders, each with one or more port folders
-        devices = {
-            path
-            for path in self.folders
-            if path.startswith(f"{ROOT}device-") and (path.count("/") == 2)
-        }
-        if not devices:
-            raise CARIError("no device folders")
-        for path in sorted(devices):
-            if not any(port.path.startswith(path) for port in ports):
-                raise CARIError(f"no port folders in {path}")
-
-        vendor_data = self.files.get(f"{ROOT}vendor-data")
-        if (vendor_data is not None) and (len(vendor_data) > VENDOR_DATA_LIMIT):
-            raise CARIError("vendor-data is larger than 1 megabyte")
-        for name in ("request-notes.txt", "response-notes.txt"):
-            data = self.files.get(f"{ROOT}{name}")
-            if (data is not None) and (len(data) > NOTES_LIMIT):
-                raise CARIError(f"{name} is larger than 10 kilobytes")
-        return ports
-
-    def port_files(self, port: "Port", prefix: str) -> Dict[str, bytes]:
-        """The '<prefix>-<string>.pem' files of a port, by their string."""
-        found = {}
-        for path, data in self.files.items():
-            if path.startswith(port.path) and "/" not in path[len(port.path) :]:
-                name = path[len(port.path) :]
-                if name.startswith(prefix + "-"):
-                    found[name[len(prefix) + 1 : -4]] = data
-        return found
-
-
-class Port:
-    """A 'device-<instance>/port-<id>/' folder."""
-
-    def __init__(
-        self, instance: int, port_id: str, path: str, *, router: bool, hub: bool
-    ):
-        self.instance = instance
-        self.port_id = port_id
-        self.path = path
-        self.router = router
-        self.hub = hub
-
-    @property
-    def label(self) -> str:
-        return f"device-{self.instance}\tport-{self.port_id}"
 
 
 #
@@ -447,31 +185,25 @@ def make_request(
         raise RuntimeError("two JSON files have the same device instance")
 
     cari = CARIFile()
-    cari.add_folder(ROOT)
-    if notes:
-        if len(notes.encode("utf-8")) > NOTES_LIMIT:
-            raise RuntimeError("the request notes are limited to 10 kilobytes")
-        cari.add_file(f"{ROOT}request-notes.txt", notes.encode("utf-8"))
+    try:
+        cari.set_notes("request-notes.txt", notes)
+    except ValueError as err:
+        raise RuntimeError(str(err)) from None
 
     for device in devices:
-        key = ec.generate_private_key(ec.SECP256R1())
-        csr = (
-            x509.CertificateSigningRequestBuilder()
-            .subject_name(subject_name(device))
-            .sign(key, hashes.SHA256())
+        key = generate_private_key()
+        csr_pem = certificate_signing_request(key, subject_name(device))
+        cari.add_request(
+            device.instance,
+            device.port_id,
+            device.name,
+            csr_pem,
+            router=device.router,
+            hub=device.hub,
+            private_key=private_key_pem(key) if include_keys else None,
         )
-        csr_pem = csr.public_bytes(serialization.Encoding.PEM)
 
-        cari.add_folder(device.port_folder)
-        if device.router:
-            cari.add_folder(f"{device.device_folder}router/")
-        if device.hub:
-            cari.add_folder(f"{device.port_folder}hub/")
-        cari.add_file(f"{device.port_folder}csr-{device.name}.pem", csr_pem)
-        if include_keys:
-            cari.add_file(f"{device.port_folder}key-{device.name}.pem", key_pem(key))
-
-        write_private(device.key_path + PENDING, key_pem(key))
+        write_private_key(device.key_path + PENDING, private_key_pem(key))
         device.set_file(device.port["certificate-signing-request-file"], csr_pem)
         device.save()
         print(
@@ -665,17 +397,12 @@ def install_response(response: bytes, devices: List[Device]) -> List[str]:
         print("error:", line.replace("\t", " "), flush=True)
 
     # at least one and at most two issuer certificates (Clause AA.2.1.2)
-    issuers = []
-    for name in ("iss-1.pem", "iss-2.pem"):
-        data = cari.files.get(f"{ROOT}issuer/{name}")
-        if data is None:
-            continue
-        try:
-            issuers.append((data, x509.load_pem_x509_certificate(data)))
-        except ValueError as err:
-            raise CARIError(f"issuer/{name} is not a PEM certificate: {err}") from None
     if f"{ROOT}issuer/iss-1.pem" not in cari.files:
         raise CARIError("no issuer/iss-1.pem")
+    issuers = cari.issuers
+    for name, data in zip(("iss-1.pem", "iss-2.pem"), issuers):
+        if load_certificate(data) is None:
+            raise CARIError(f"issuer/{name} is not a PEM certificate")
 
     updated = []
     for device in devices:
@@ -688,7 +415,6 @@ def install_response(response: bytes, devices: List[Device]) -> List[str]:
             print(f"{device.name}: no certificate", flush=True)
             continue
         ((string, data),) = certificates.items()
-        certificate = x509.load_pem_x509_certificate(data)
 
         # the new private key, from the response file or kept by request
         keys = cari.port_files(port, "key")
@@ -700,37 +426,27 @@ def install_response(response: bytes, devices: List[Device]) -> List[str]:
         else:
             print(f"{device.name}: no private key for opr-{string}.pem", flush=True)
             continue
-        key = serialization.load_pem_private_key(key_data, password=None)
-        if public_key_bytes(key.public_key()) != public_key_bytes(
-            certificate.public_key()
-        ):
-            print(f"{device.name}: opr-{string}.pem is not for this key", flush=True)
+        # the checks of a new Operational_Certificate_File, the same as a
+        # device makes: for the key, directly signed by one of the issuers,
+        # and valid now (Clauses 12.56 and AB.7.4.1)
+        try:
+            check_operational_certificate(data, [key_data], issuers)
+        except CertificateError as err:
+            print(f"{device.name}: opr-{string}.pem {err.reason}", flush=True)
             continue
-
-        # directly signed by one of the issuers (Clause AB.7.4.1)
-        for _, issuer in issuers:
-            try:
-                certificate.verify_directly_issued_by(issuer)
-                break
-            except (ValueError, TypeError, InvalidSignature):
-                pass
-        else:
-            print(
-                f"{device.name}: opr-{string}.pem is not signed by an issuer",
-                flush=True,
-            )
-            continue
+        certificate = load_certificate(data)
+        key = load_private_key(key_data)
 
         device.set_file(device.port["operational-certificate-file"], data)
         issuer_files = device.port["issuer-certificate-files"]
         for i, objid in enumerate(issuer_files):
-            device.set_file(objid, issuers[i][0] if i < len(issuers) else None)
+            device.set_file(objid, issuers[i] if i < len(issuers) else None)
         if len(issuers) > len(issuer_files):
             print(f"{device.name}: no File object for issuer/iss-2.pem", flush=True)
         device.set_file(device.port["certificate-signing-request-file"], None)
         device.save()
 
-        write_private(device.key_path, key_pem(key))
+        write_private_key(device.key_path, private_key_pem(key))
         if os.path.exists(device.key_path + PENDING):
             os.remove(device.key_path + PENDING)
         if device.key_path.endswith("-key.pem"):
@@ -747,7 +463,7 @@ def install_response(response: bytes, devices: List[Device]) -> List[str]:
     if updated:
         directory = os.path.dirname(os.path.abspath(devices[0].path))
         with open(os.path.join(directory, "ca.pem"), "wb") as file:
-            file.write(b"".join(data for data, _ in issuers))
+            file.write(b"".join(issuers))
 
     return updated
 
@@ -829,7 +545,7 @@ def main() -> None:
                 ca_certificate, ca_key = make_ca(args.days)
                 with open(args.ca, "wb") as file:
                     file.write(certificate_pem(ca_certificate))
-                write_private(args.ca_key, key_pem(ca_key))
+                write_private_key(args.ca_key, private_key_pem(ca_key))
                 print("wrote", args.ca, args.ca_key)
             else:
                 if not os.path.exists(args.ca_key):
@@ -840,9 +556,7 @@ def main() -> None:
                 with open(args.ca, "rb") as file:
                     ca_certificate = x509.load_pem_x509_certificate(file.read())
                 with open(args.ca_key, "rb") as file:
-                    ca_key = serialization.load_pem_private_key(
-                        file.read(), password=None
-                    )
+                    ca_key = load_private_key(file.read())
 
             with open(args.request, "rb") as file:
                 request_data = file.read()

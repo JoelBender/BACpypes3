@@ -658,6 +658,15 @@ async def main() -> None:
             print(f"bacpypes3 {bacpypes3.__version__} {bacpypes3.__file__}")
 
             try:
+                import cryptography
+
+                print(
+                    f"cryptography {cryptography.__version__} {cryptography.__file__}"
+                )
+            except ImportError:
+                print("cryptography not installed")
+
+            try:
                 import ifaddr
 
                 print(f"ifaddr {ifaddr.__file__}")

@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import dataclasses
+import os
 import re
 import uuid
 
@@ -38,6 +39,7 @@ from .basetypes import (
     BDTEntry,
     HostNPort,
     IPMode,
+    NetworkPortCommand,
     NetworkType,
     ObjectPropertyReference,
     PropertyReference,
@@ -55,6 +57,9 @@ from .ipv4.link import NormalLinkLayer as NormalLinkLayer_ipv4
 
 # for serialized parameter initialization
 from .json import json_to_sequence
+
+# certificate File objects of a secure-connect network port
+from .local.file import FileObject
 
 # network port interpretation
 from .local.networkport import NetworkPortObject
@@ -873,6 +878,10 @@ class Application(
 
                 link_layer.on_vmac_change = _update_vmac
 
+                # a new key pair and CSR, and new certificates waiting for
+                # activate_changes() (Clause 12.56)
+                self._sc_certificate_management(obj, device_uuid)
+
                 # start maintaining the hub connection
                 link_layer.start()
 
@@ -918,7 +927,12 @@ class Application(
                 self._close_link_layer(link_layer)
                 del self.link_layers[obj.objectIdentifier]
 
-    def _sc_ssl_context(self, obj: NetworkPortObject, server_side: bool) -> _Any:
+    def _sc_ssl_context(
+        self,
+        obj: NetworkPortObject,
+        server_side: bool,
+        private_key: Optional[str] = None,
+    ) -> _Any:
         """
         The SSL context for a secure-connect network port, for initiating
         connections or, with server_side, accepting them for the hub function.
@@ -929,7 +943,7 @@ class Application(
           outside the property system),
         - the File objects referenced by Operational_Certificate_File and
           Issuer_Certificate_Files (Clause 12.56), with the private key file
-          from the settings, the key is not a BACnet object,
+          from the settings, or `private_key`, the key is not a BACnet object,
         - the PEM files in the settings.
         """
         from .sc.tls import create_ssl_context, create_ssl_context_from_pem
@@ -948,7 +962,8 @@ class Application(
                 self._sc_file_data(objid, "issuerCertificateFiles")
                 for objid in (obj.issuerCertificateFiles or [])
             ]
-            if not settings.sc_private_key:
+            private_key = private_key or settings.sc_private_key
+            if not private_key:
                 raise RuntimeError(
                     "BACnet/SC requires the private key for the operational"
                     " certificate, use --sc-key or BACPYPES_SC_PRIVATE_KEY"
@@ -956,14 +971,14 @@ class Application(
             try:
                 return create_ssl_context_from_pem(
                     certificate,
-                    settings.sc_private_key,
+                    private_key,
                     issuers,
                     server_side=server_side,
                 )
             except (OSError, ValueError) as err:
                 raise RuntimeError(
                     f"BACnet/SC credentials of {obj.objectIdentifier} (private"
-                    f" key {settings.sc_private_key!r}): {err}"
+                    f" key {private_key!r}): {err}"
                 ) from err
 
         credentials = (
@@ -985,6 +1000,152 @@ class Application(
                 "BACnet/SC credentials (certificate %r, key %r, issuer"
                 " certificates %r): %s" % (*credentials, err)
             ) from err
+
+    def _sc_certificate_management(
+        self, obj: NetworkPortObject, device_uuid: uuid.UUID
+    ) -> None:
+        """
+        For a secure-connect port with its certificates in File objects and
+        its private key in a file, with the 'cryptography' package:
+
+        - writing the operational or issuer certificate File objects sets
+          Changes_Pending, activate_changes() checks and uses them,
+        - the port supports the GENERATE_CSR_FILE command when it has a local
+          Certificate_Signing_Request_File: a new key pair waits in the key
+          file with a '.pending' suffix until its certificate is activated.
+
+        Clause 12.56.
+        """
+        if (
+            (not obj.operationalCertificateFile)
+            or (not settings.sc_private_key)
+            or (getattr(obj, "_ssl_context", None) is not None)
+        ):
+            return
+        try:
+            from .sc import certificate as sc_certificate
+        except ImportError:
+            if _debug:
+                Application._debug("    - no certificate management")
+            return
+
+        # the private key file in use, and the operational certificate, the
+        # subject of a new CSR
+        obj._sc_private_key = settings.sc_private_key
+        obj._sc_active_certificate = self._sc_file_data(
+            obj.operationalCertificateFile, "operationalCertificateFile"
+        )
+
+        def _changes_pending(old: bytes, new: bytes, _obj=obj) -> None:
+            _obj.changesPending = True
+
+        for objid in [
+            obj.operationalCertificateFile,
+            *(obj.issuerCertificateFiles or []),
+        ]:
+            file_object = self.objectIdentifier.get(objid, None)
+            if isinstance(file_object, FileObject):
+                file_object.add_data_monitor(_changes_pending)
+        if obj.changesPending is None:
+            obj.changesPending = False
+
+        csr_file = self.objectIdentifier.get(obj.certificateSigningRequestFile, None)
+        if not isinstance(csr_file, FileObject) or csr_file.record_access:
+            return
+        instance = self.device_object.objectIdentifier[1]
+
+        async def _generate_csr_file(_obj=obj, _csr_file=csr_file) -> None:
+            """A new key pair and a CSR for it, with the subject of the active
+            certificate (Clause 12.56.100)."""
+            key = sc_certificate.generate_private_key()
+            subject = sc_certificate.csr_subject(
+                _obj._sc_active_certificate,
+                f"BACnet/SC device {instance} {device_uuid}",
+            )
+            csr = sc_certificate.certificate_signing_request(key, subject)
+            sc_certificate.write_private_key(
+                _obj._sc_private_key + sc_certificate.PENDING_KEY_SUFFIX,
+                sc_certificate.private_key_pem(key),
+            )
+            _csr_file.set_data(csr)
+
+        obj.set_command_handler(NetworkPortCommand.generateCsrFile, _generate_csr_file)
+
+    async def activate_changes(self) -> None:
+        """
+        Activate the pending changes of the network ports, the ones with
+        Changes_Pending TRUE, as ReinitializeDevice ACTIVATE_CHANGES does
+        (Clause 16.4).  For a secure-connect port that is a new operational
+        certificate or new issuer certificates: the operational certificate
+        is checked against the new private key from GENERATE_CSR_FILE, if
+        there is one, and the one in use (Clause 12.56), a failed check
+        raises an ExecutionError with the SECURITY error class and nothing
+        changes.  Otherwise the new key replaces the one in use, and the
+        connections are re-established with the new credentials (Clause
+        AB.7.4.1.3).
+        """
+        if _debug:
+            Application._debug("activate_changes")
+
+        for objid, link_layer in list(self.link_layers.items()):
+            obj = self.objectIdentifier.get(objid, None)
+            if (obj is None) or (not obj.changesPending):
+                continue
+            if (obj.networkType == NetworkType.secureConnect) and getattr(
+                obj, "_sc_private_key", None
+            ):
+                await self._sc_activate_changes(obj, link_layer)
+
+    async def _sc_activate_changes(
+        self, obj: NetworkPortObject, link_layer: _Any
+    ) -> None:
+        from .sc import certificate as sc_certificate
+
+        certificate = self._sc_file_data(
+            obj.operationalCertificateFile, "operationalCertificateFile"
+        )
+        issuers = [
+            self._sc_file_data(objid, "issuerCertificateFiles")
+            for objid in (obj.issuerCertificateFiles or [])
+        ]
+
+        # the new key from GENERATE_CSR_FILE, if there is one, then the one
+        # in use
+        private_key = obj._sc_private_key
+        key_paths = [private_key + sc_certificate.PENDING_KEY_SUFFIX, private_key]
+        keys = []
+        for path in key_paths:
+            try:
+                with open(path, "rb") as key_file:
+                    keys.append(key_file.read())
+            except FileNotFoundError:
+                keys.append(b"")
+        index = sc_certificate.check_operational_certificate(certificate, keys, issuers)
+        key_path = key_paths[index]
+        if _debug:
+            Application._debug("    - key_path: %r", key_path)
+
+        # the new contexts, before anything changes
+        try:
+            ssl_context = self._sc_ssl_context(obj, False, private_key=key_path)
+            server_ssl_context = None
+            if (link_layer.hub_function is not None) or (
+                (link_layer.switch is not None)
+                and (link_layer.switch.acceptor is not None)
+            ):
+                server_ssl_context = self._sc_ssl_context(
+                    obj, True, private_key=key_path
+                )
+        except RuntimeError as err:
+            Application._warning("%s: %s", obj.objectIdentifier, err)
+            raise ExecutionError("security", "certificateInvalid") from err
+
+        if index == 0:
+            os.replace(key_path, private_key)
+        obj._sc_active_certificate = certificate
+        obj.changesPending = False
+
+        await link_layer.restart(ssl_context, server_ssl_context)
 
     def _sc_file_data(self, objid: ObjectIdentifier, property_name: str) -> bytes:
         """The data of a local File object referenced by a network port."""

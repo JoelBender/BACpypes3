@@ -172,6 +172,29 @@ class SCNodeLinkLayer(SCBVLLServiceAccessPoint):
         if self.hub_function is not None:
             await self.hub_function.close()
 
+    async def restart(
+        self, ssl_context: Any = None, server_ssl_context: Any = None
+    ) -> None:
+        """Close every connection, use the new SSL contexts, if any, then
+        start again.  When the effective operational certificate changes the
+        connections are re-established (Clause AB.7.4.1.3)."""
+        if _debug:
+            SCNodeLinkLayer._debug("restart")
+        await self.close()
+
+        if ssl_context is not None:
+            self.connector.ssl_context = ssl_context
+            if self.switch is not None:
+                # new direct connections take it from the switch
+                self.switch.ssl_context = ssl_context
+        if server_ssl_context is not None:
+            if (self.switch is not None) and (self.switch.acceptor is not None):
+                self.switch.acceptor.ssl_context = server_ssl_context
+            if self.hub_function is not None:
+                self.hub_function.ssl_context = server_ssl_context
+
+        self.start()
+
 
 # Network Port properties that configure the hub connector, the connector
 # keyword, and the range the value is limited to (Clauses AB.6.1 to AB.6.3);
