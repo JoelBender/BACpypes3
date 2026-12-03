@@ -1865,6 +1865,16 @@ class SecureConnectAddress(Address):
             self.addrType = Address.localStationAddr
 
     @classmethod
+    def is_device_vmac(cls, addr: Optional[bytes]) -> bool:
+        """True if the octets are a valid VMAC for a device: six octets, and
+        neither the Local Broadcast VMAC nor all zeros (Clause H.7.3)."""
+        return (
+            (addr is not None)
+            and (len(addr) == 6)
+            and (bytes(addr) not in (cls.local_broadcast, cls.unknown))
+        )
+
+    @classmethod
     def random(cls) -> "SecureConnectAddress":
         """Generate a Random-48 VMAC: the low nibble of the first octet is
         0x2 and the other 44 bits are random (see Clause H.7.3)."""

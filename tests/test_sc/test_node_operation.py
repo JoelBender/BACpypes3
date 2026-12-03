@@ -16,7 +16,7 @@ import unittest
 from bacpypes3.basetypes import ErrorClass, ErrorCode
 from bacpypes3.comm import Client, bind
 from bacpypes3.debugging import ModuleLogger, bacpypes_debugging, btox, xtob
-from bacpypes3.pdu import SecureConnectAddress, VirtualAddress
+from bacpypes3.pdu import PDU, Address, SecureConnectAddress, VirtualAddress
 from bacpypes3.sc.bvll import (
     Advertisement,
     BVLLCodec,
@@ -32,6 +32,7 @@ from bacpypes3.sc.service import (
     HUB_CONNECTOR_CONNECTED_PRIMARY,
     HubConnectorState,
     SCBVLLServiceAccessPoint,
+    SCHubConnector,
 )
 
 from .test_hub_connector import (
@@ -257,6 +258,19 @@ class TestCommonErrors(NodeTestCase):
         await self.inject("01080002" + REMOTE + "0120")
         assert len(self.capture.received) == 1
 
+    async def test_invalid_originating_vmac_discarded(self):
+        # neither processed nor answered, a reply would go to every node
+        # (Clauses AB.1.5.2, H.7.3)
+        await self.build()
+        for origin in ("FFFFFFFFFFFF", "000000000000"):
+            await self.inject("01080001" + origin + "0120")  # NPDU
+            await self.inject("05080002" + origin)  # Advertisement-Solicitation
+            await self.inject("02080003" + origin)  # Address-Resolution
+            await self.inject("0D080004" + origin)  # unknown function
+        assert self.capture.received == []
+        assert self.replies() == []
+        self.assert_still_connected()
+
     async def test_unicast_for_another_node_dropped(self):
         await self.build()
         await self.inject("05080013" + REMOTE)  # a valid solicitation...
@@ -273,6 +287,19 @@ class TestNPDUExchange(NodeTestCase):
         assert len(self.capture.received) == 1
         assert self.capture.received[0].pduData == xtob("0120")
         assert self.capture.received[0].pduSource.addrAddr == xtob(REMOTE)
+
+    async def test_outbound_to_invalid_vmac_dropped(self):
+        await self.build()
+        pdu = PDU(xtob("0120"), destination=Address(xtob("000000000000")))
+        await self.capture.request(pdu)
+        await asyncio.sleep(0.02)
+        assert self.replies() == []
+
+        # a valid one is sent
+        pdu = PDU(xtob("0120"), destination=Address(xtob(REMOTE)))
+        await self.capture.request(pdu)
+        await asyncio.sleep(0.02)
+        assert [type(lpdu) for lpdu in self.replies()] == [EncapsulatedNPDU]
 
     async def test_upper_layer_failure_keeps_connection(self):
         await self.build(fail=True)
@@ -424,6 +451,28 @@ class TestConnectionEstablishment(unittest.IsolatedAsyncioTestCase):
         npdu.bvlcOriginatingVirtualAddress = VirtualAddress(xtob(REMOTE))
         await self.connector._fsm_message(npdu.encode().pduData)
         assert self.capture.received == []
+
+
+@bacpypes_debugging
+class TestVMACValidity(unittest.TestCase):
+    """Clauses AB.1.5.2 and H.7.3."""
+
+    _debug = None  # type: ignore[assignment]
+
+    def test_is_device_vmac(self):
+        assert SecureConnectAddress.is_device_vmac(NODE_VMAC)
+        assert SecureConnectAddress.is_device_vmac(
+            SecureConnectAddress.random().addrAddr
+        )
+        assert not SecureConnectAddress.is_device_vmac(xtob("FFFFFFFFFFFF"))
+        assert not SecureConnectAddress.is_device_vmac(xtob("000000000000"))
+        assert not SecureConnectAddress.is_device_vmac(xtob("0102030405"))
+        assert not SecureConnectAddress.is_device_vmac(None)
+
+    def test_connector_refuses_invalid_vmac(self):
+        for vmac in ("FFFFFFFFFFFF", "000000000000"):
+            with self.assertRaises(ValueError):
+                SCHubConnector(SecureConnectAddress(xtob(vmac)), HUB_UUID, "wss://hub/")
 
 
 if __name__ == "__main__":

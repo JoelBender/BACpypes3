@@ -632,7 +632,8 @@ class SCBVLLServiceAccessPoint(Client[LPDU], Server[PDU], ServiceAccessPoint):
         if destination is None or destination.addrType == Address.localBroadcastAddr:
             dest_vmac = SecureConnectAddress(SecureConnectAddress.local_broadcast)
         elif destination.addrType == Address.localStationAddr:
-            if not destination.addrAddr or len(destination.addrAddr) != 6:
+            # all zeros is not a device VMAC (Clauses AB.1.5.2, H.7.3)
+            if not SecureConnectAddress.is_device_vmac(destination.addrAddr):
                 SCBVLLServiceAccessPoint._warning(
                     "invalid VMAC address: %r", destination
                 )
@@ -906,6 +907,10 @@ class SCHubConnector(Server[PDU]):
             )
         Server.__init__(self, sid)
 
+        # the node's own VMAC must be a valid device VMAC (Clause H.7.3)
+        if not SecureConnectAddress.is_device_vmac(vmac.addrAddr):
+            raise ValueError(f"invalid VMAC for a BACnet/SC node: {vmac}")
+
         self.vmac = vmac
         self.device_uuid = device_uuid
         self.on_vmac_change = on_vmac_change
@@ -1092,6 +1097,17 @@ class SCHubConnector(Server[PDU]):
             return
 
         header = RawHeader(data)
+
+        # a message from an invalid VMAC is neither processed nor answered,
+        # a reply would go to every node (Clauses AB.1.5.2, H.7.3)
+        if (header.origin is not None) and (
+            not SecureConnectAddress.is_device_vmac(header.origin)
+        ):
+            SCHubConnector._warning(
+                "BVLC message from invalid VMAC %s discarded", header.origin.hex()
+            )
+            return
+
         pdu = PDU(bytes(data))
         try:
             lpci = LPCI.decode(pdu)

@@ -735,6 +735,12 @@ class Application(
                 # the VMAC should be stable across restarts, peers cache it,
                 # so a generated one is written back to be saved
                 if obj.macAddress:
+                    if not SecureConnectAddress.is_device_vmac(bytes(obj.macAddress)):
+                        raise RuntimeError(
+                            f"{obj.objectIdentifier} macAddress"
+                            f" {bytes(obj.macAddress).hex()} is not a valid VMAC,"
+                            " X'000000000000' and X'FFFFFFFFFFFF' are reserved"
+                        )
                     link_address = SecureConnectAddress(bytes(obj.macAddress))
                 else:
                     link_address = SecureConnectAddress.random()
@@ -812,6 +818,23 @@ class Application(
                 )
                 if _debug:
                     Application._debug("     - link_layer: %r", link_layer)
+
+                # the values in use are required properties of the port, write
+                # them back, including defaults and limited values (Clause
+                # 12.56, Table 12-71.8)
+                connector = link_layer.connector
+                obj.maxBvlcLengthAccepted = connector.maximum_bvlc_length
+                obj.maxNpduLengthAccepted = connector.maximum_npdu_length
+                obj.scMinimumReconnectTime = int(connector.minimum_reconnect_time)
+                obj.scMaximumReconnectTime = int(connector.maximum_reconnect_time)
+                obj.scConnectWaitTimeout = int(connector.connect_wait_timeout)
+                obj.scDisconnectWaitTimeout = int(connector.disconnect_wait_timeout)
+                obj.scHeartbeatTimeout = int(connector.heartbeat_timeout)
+                obj.scFailoverHubUri = failover_hub_uri or ""
+                if (obj.apduLength is None) and (
+                    self.device_object.maxApduLengthAccepted is not None
+                ):
+                    obj.apduLength = self.device_object.maxApduLengthAccepted
 
                 # reflect the hub connector state on the network port object
                 obj.scHubConnectorState = SCHubConnectorState.noHubConnection

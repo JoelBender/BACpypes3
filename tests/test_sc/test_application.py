@@ -202,6 +202,78 @@ async def test_network_port_timing_unset():
     assert connector_options(make_port(VMAC)) == {}
 
 
+# required for a SECURE_CONNECT network port (Clause 12.56, Table 12-71.8),
+# other than the certificate files that wait for File objects
+REQUIRED_PROPERTIES = (
+    "networkNumber",
+    "networkNumberQuality",
+    "apduLength",
+    "macAddress",
+    "maxBvlcLengthAccepted",
+    "maxNpduLengthAccepted",
+    "scPrimaryHubUri",
+    "scFailoverHubUri",
+    "scMinimumReconnectTime",
+    "scMaximumReconnectTime",
+    "scConnectWaitTimeout",
+    "scDisconnectWaitTimeout",
+    "scHeartbeatTimeout",
+    "scHubConnectorState",
+)
+
+
+async def test_required_properties_present():
+    """Unconfigured values show the connector defaults in use."""
+    device = make_device(deviceUUID=DEVICE_UUID.bytes)
+    port = make_port(VMAC)
+    app = Application.from_object_list([device, port])
+
+    missing = [name for name in REQUIRED_PROPERTIES if getattr(port, name) is None]
+    assert missing == []
+
+    connector = app.link_layers[port.objectIdentifier].connector
+    assert port.maxBvlcLengthAccepted == connector.maximum_bvlc_length
+    assert port.maxNpduLengthAccepted == connector.maximum_npdu_length
+    assert port.scMinimumReconnectTime == connector.minimum_reconnect_time
+    assert port.scMaximumReconnectTime == connector.maximum_reconnect_time
+    assert port.scConnectWaitTimeout == connector.connect_wait_timeout
+    assert port.scDisconnectWaitTimeout == connector.disconnect_wait_timeout
+    assert port.scHeartbeatTimeout == connector.heartbeat_timeout
+    assert port.scFailoverHubUri == ""
+    assert port.apduLength == device.maxApduLengthAccepted
+
+    app.close()
+
+
+async def test_limited_values_written_back(caplog):
+    port = make_port(
+        VMAC,
+        scHeartbeatTimeout=1,
+        scFailoverHubUri="wss://failover.example.org/",
+        apduLength=480,
+    )
+    with caplog.at_level(logging.WARNING):
+        app = Application.from_object_list(
+            [make_device(deviceUUID=DEVICE_UUID.bytes), port]
+        )
+
+    assert port.scHeartbeatTimeout == 3
+    assert port.scFailoverHubUri == "wss://failover.example.org/"
+    # configured, left alone
+    assert port.apduLength == 480
+
+    app.close()
+
+
+@pytest.mark.parametrize("vmac", ["000000000000", "ffffffffffff"])
+async def test_invalid_vmac_rejected(vmac):
+    """The reserved VMACs are not valid for a device (Clause H.7.3)."""
+    port = make_port(VMAC)
+    port.macAddress = bytes.fromhex(vmac)
+    with pytest.raises(RuntimeError, match="not a valid VMAC"):
+        Application.from_object_list([make_device(deviceUUID=DEVICE_UUID.bytes), port])
+
+
 async def test_async_close_runs(monkeypatch):
     closed = []
 
