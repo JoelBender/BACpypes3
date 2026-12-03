@@ -74,6 +74,7 @@ from .settings import settings
 
 # basic services
 from .service.device import WhoHasIHaveServices, WhoIsIAmServices
+from .service.file import FileServices
 from .service.object import (
     ReadRangeServices,
     ReadWritePropertyMultipleServices,
@@ -295,6 +296,7 @@ class Application(
     ReadWritePropertyMultipleServices,
     ReadRangeServices,
     ChangeOfValueServices,
+    FileServices,
 ):
     _debug: Callable[..., None]
     _warning: Callable[..., None]
