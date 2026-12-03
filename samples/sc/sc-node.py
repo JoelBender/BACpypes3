@@ -21,6 +21,8 @@ Run the hub in one terminal and the node in another:
     python sc-hub.py
     python sc-node.py
 
+To connect to a hub on another machine use --hub wss://<hub host>:4443/.
+
 The certificates and keys in this directory are for testing only, see
 make-certs.py to generate new ones.
 """
@@ -58,10 +60,21 @@ async def main() -> None:
     try:
         parser = JSONArgumentParser(description=__doc__.split("\n")[1])
         parser.set_defaults(json=os.path.join(HERE, "sc-node.json"))
+        parser.add_argument(
+            "--hub",
+            help="primary hub URI, e.g. wss://hub.example.org:4443/, default"
+            " from the JSON file",
+        )
         args = parser.parse_args()
         private_key_setting(args.json)
 
-        app = Application.from_json(settings.json["application"])
+        objects = settings.json["application"]
+        if args.hub:
+            for obj in objects:
+                if obj.get("network-type") == "secure-connect":
+                    obj["sc-primary-hub-uri"] = args.hub
+
+        app = Application.from_json(objects)
         print(
             f"{app.device_object.objectName} ({app.device_object.objectIdentifier})",
             flush=True,

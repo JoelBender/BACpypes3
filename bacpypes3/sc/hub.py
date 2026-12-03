@@ -152,6 +152,7 @@ class HubConnection(BVLCPeer):
         self.peer_address = host_n_port(ws.remote_address)
         self.error = None
         self._timers: Dict[str, Task] = {}
+        self._closed = False
 
     def __repr__(self) -> str:
         vmac = self.vmac.hex() if self.vmac else "?"
@@ -238,6 +239,9 @@ class HubConnection(BVLCPeer):
 
     async def close(self) -> None:
         """Close the WebSocket connection and enter the IDLE state."""
+        if self._closed:
+            return
+        self._closed = True
         if _debug:
             HubConnection._debug("close %r", self)
         self._cancel_all_timers()
@@ -764,6 +768,12 @@ class SCHubFunction:
                         header.destination.hex(),
                     )
                 return
+            if _debug:
+                SCHubFunction._debug(
+                    "    - unicast from %s to %s",
+                    source.vmac.hex(),
+                    header.destination.hex(),
+                )
             message = (
                 bytes((data[0], flags & ~DESTINATION_VMAC_FLAG))
                 + bytes(data[2:4])

@@ -4,13 +4,15 @@
 Generate the test PKI for the BACnet/SC samples
 ===============================================
 
-Creates a signing CA and an operational certificate for the hub and the node,
-each directly signed by the CA (Clause AB.7.4.1), and copies the certificates
-into the File objects of sc-hub.json and sc-node.json:
+Creates a signing CA and an operational certificate for each sample device,
+directly signed by the CA (Clause AB.7.4.1), and copies the certificates into
+the File objects of the device's JSON file:
 
-    ca.pem                  the signing CA, the issuer certificate of both
-    hub.pem, hub-key.pem    the hub device's operational certificate and key
-    node.pem, node-key.pem  the node device's operational certificate and key
+    ca.pem                          the signing CA, the issuer certificate of all
+    hub.pem, hub-key.pem            sc-hub.json, the hub device
+    node.pem, node-key.pem          sc-node.json, the node device
+    router-1.pem, router-1-key.pem  sc-router-1.json, the first router
+    router-2.pem, router-2-key.pem  sc-router-2.json, the second router
 
 These are for testing only, the private keys are not protected.  The CA's
 private key is not kept, running this again replaces every certificate.
@@ -38,7 +40,12 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # the JSON file of each device and the name of its certificate files
-DEVICES = (("sc-hub.json", "hub"), ("sc-node.json", "node"))
+DEVICES = (
+    ("sc-hub.json", "hub"),
+    ("sc-node.json", "node"),
+    ("sc-router-1.json", "router-1"),
+    ("sc-router-2.json", "router-2"),
+)
 
 
 def name(common_name: str) -> x509.Name:

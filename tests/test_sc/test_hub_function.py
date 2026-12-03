@@ -12,6 +12,8 @@ the forwarded octets can be checked exactly.
 """
 
 import asyncio
+import importlib.util
+import inspect
 import json
 import os
 import socket
@@ -483,43 +485,78 @@ async def test_connection_states(hub, pki):
 
 
 #
-#   The samples/sc hub and node, built from their JSON files
+#   The samples/sc devices, built from their JSON files
 #
 
+SAMPLES = os.path.join(os.path.dirname(__file__), "..", "..", "samples", "sc")
 
-async def test_sample_hub_and_node(monkeypatch):
-    samples = os.path.join(os.path.dirname(__file__), "..", "..", "samples", "sc")
-    if not os.path.exists(os.path.join(samples, "sc-hub.json")):
-        pytest.skip("samples/sc not found")
 
-    # a free port instead of 4443
-    with socket.socket() as sock:
+def free_port(kind=socket.SOCK_STREAM):
+    with socket.socket(socket.AF_INET, kind) as sock:
         sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+        return sock.getsockname()[1]
 
-    def load(name):
-        with open(os.path.join(samples, name)) as file:
-            text = file.read().replace("localhost:4443", f"127.0.0.1:{port}")
-        config = json.loads(text)
-        key = os.path.join(samples, config["BACpypes"]["sc_private_key"])
-        return config["application"], key
 
+def load_sample(name, hub_port):
+    """Return the objects of a sample JSON file, using hub_port instead of
+    4443, and the path of its private key."""
+    with open(os.path.join(SAMPLES, name)) as file:
+        text = file.read().replace("localhost:4443", f"127.0.0.1:{hub_port}")
+    config = json.loads(text)
+    key = os.path.join(SAMPLES, config["BACpypes"]["sc_private_key"])
+    return config["application"], key
+
+
+def load_sample_module(name):
+    spec = importlib.util.spec_from_file_location(
+        name.replace("-", "_"), os.path.join(SAMPLES, name)
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def sample_app(monkeypatch, objects, key):
+    # the private key is a setting, each device has its own
+    monkeypatch.setitem(settings, "sc_private_key", key)
+    return Application.from_json(objects)
+
+
+def sc_link_layer(app):
+    (link_layer,) = [
+        link_layer
+        for link_layer in app.link_layers.values()
+        if hasattr(link_layer, "connector")
+    ]
+    return link_layer
+
+
+async def close_apps(apps):
+    for app in reversed(apps):
+        for link_layer in app.link_layers.values():
+            result = link_layer.close()
+            if inspect.isawaitable(result):
+                await result
+
+
+@pytest.fixture
+def samples():
+    if not os.path.exists(os.path.join(SAMPLES, "sc-hub.json")):
+        pytest.skip("samples/sc not found")
+    return free_port()
+
+
+async def test_sample_hub_and_node(monkeypatch, samples):
     apps = []
     try:
-        # the private key is a setting, each device has its own
-        hub_objects, hub_key = load("sc-hub.json")
-        monkeypatch.setitem(settings, "sc_private_key", hub_key)
-        hub_app = Application.from_json(hub_objects)
+        hub_app = sample_app(monkeypatch, *load_sample("sc-hub.json", samples))
         apps.append(hub_app)
-        hub_link_layer = next(iter(hub_app.link_layers.values()))
+        hub_link_layer = sc_link_layer(hub_app)
         await asyncio.wait_for(hub_link_layer.hub_function.listening.wait(), 5)
 
-        node_objects, node_key = load("sc-node.json")
-        monkeypatch.setitem(settings, "sc_private_key", node_key)
-        node_app = Application.from_json(node_objects)
+        node_app = sample_app(monkeypatch, *load_sample("sc-node.json", samples))
         apps.append(node_app)
-        node_link_layer = next(iter(node_app.link_layers.values()))
-        await asyncio.wait_for(node_link_layer.connector.connected.wait(), 5)
+        await asyncio.wait_for(sc_link_layer(node_app).connector.connected.wait(), 5)
         await asyncio.wait_for(hub_link_layer.connector.connected.wait(), 5)
 
         # the node finds the hub's device and reads its name
@@ -534,6 +571,58 @@ async def test_sample_hub_and_node(monkeypatch):
         port_object = hub_app.get_object_id(next(iter(hub_app.link_layers)))
         await wait_for(lambda: len(port_object.scHubFunctionConnectionStatus) == 2)
     finally:
-        for app in reversed(apps):
-            for link_layer in app.link_layers.values():
-                await link_layer.close()
+        await close_apps(apps)
+
+
+async def test_sample_routers(monkeypatch, samples):
+    sc_router = load_sample_module("sc-router.py")
+    apps = []
+    try:
+        hub_app = sample_app(monkeypatch, *load_sample("sc-hub.json", samples))
+        apps.append(hub_app)
+        await asyncio.wait_for(sc_link_layer(hub_app).hub_function.listening.wait(), 5)
+
+        # each router's IPv4 port on its own UDP port, the way sc-router.py
+        # sets the address
+        routers = []
+        for name in ("sc-router-1.json", "sc-router-2.json"):
+            objects, key = load_sample(name, samples)
+            sc_router.ipv4_port_address(
+                sc_router.network_port(objects, "ipv4"),
+                f"127.0.0.1/8:{free_port(socket.SOCK_DGRAM)}",
+            )
+            routers.append(sample_app(monkeypatch, objects, key))
+        apps.extend(routers)
+
+        node_app = sample_app(monkeypatch, *load_sample("sc-node.json", samples))
+        apps.append(node_app)
+        for app in apps:
+            await asyncio.wait_for(sc_link_layer(app).connector.connected.wait(), 5)
+
+        # each router has the networks of its JSON file
+        assert [sorted(router.nsap.adapters) for router in routers] == [
+            [100, 101],
+            [100, 102],
+        ]
+
+        # sc-router.py announces its networks when it is connected, router-2
+        # learns that network 101 is through router-1
+        for router in routers:
+            await router.nse.i_am_router_to_network()
+        router_1_vmac = sc_link_layer(routers[0]).local_vmac
+        for _ in range(200):
+            path_info = await routers[1].nsap.router_info_cache.get_path_info(100, 101)
+            if path_info:
+                break
+            await asyncio.sleep(0.01)
+        assert path_info is not None
+        assert path_info[0].addrAddr == router_1_vmac.addrAddr
+
+        # the node finds both routers
+        i_ams = await node_app.who_is(992, 993, timeout=0.5)
+        assert sorted(str(i_am.iAmDeviceIdentifier) for i_am in i_ams) == [
+            "device,992",
+            "device,993",
+        ]
+    finally:
+        await close_apps(apps)

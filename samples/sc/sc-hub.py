@@ -23,6 +23,9 @@ Run the hub in one terminal and the node in another:
     python sc-hub.py
     python sc-node.py
 
+To accept connections from other machines, bind to every interface with
+--binding :4443 and give the other devices --hub wss://<this host>:4443/.
+
 The certificates and keys in this directory are for testing only, see
 make-certs.py to generate new ones.
 """
@@ -84,10 +87,23 @@ async def main() -> None:
     try:
         parser = JSONArgumentParser(description=__doc__.split("\n")[1])
         parser.set_defaults(json=os.path.join(HERE, "sc-hub.json"))
+        parser.add_argument(
+            "--binding",
+            help="hub function binding, e.g. ':4443' for every interface,"
+            " default from the JSON file",
+        )
         args = parser.parse_args()
         private_key_setting(args.json)
 
-        app = Application.from_json(settings.json["application"])
+        # the hub function only accepts connections on its binding, which is
+        # localhost in the JSON file
+        objects = settings.json["application"]
+        if args.binding:
+            for obj in objects:
+                if obj.get("sc-hub-function-enable"):
+                    obj["sc-hub-function-binding"] = args.binding
+
+        app = Application.from_json(objects)
         print(
             f"{app.device_object.objectName} ({app.device_object.objectIdentifier})",
             flush=True,
