@@ -12,16 +12,22 @@ given with --json).  The device has two network ports:
   connects to the hub function at SC_Primary_Hub_URI,
 - network-port,2 is a BACnet/IPv4 port on network 101 (sc-router-1.json) or
   102 (sc-router-2.json), its address is given with --address because it
-  depends on the machine, the default is the 'host' address.
+  depends on the machine, the default 'host' is the address and subnet of
+  the machine's default interface.
 
 Run one router on each IPv4 network, both connected to the same hub, and the
 two IPv4 networks are joined through the BACnet/SC network:
 
     python sc-hub.py --binding :4443
-    python sc-router.py --json sc-router-1.json --address 192.168.1.10/24 \\
+    python sc-router.py --json sc-router-1.json --address host \\
         --hub wss://hub.example.org:4443/
-    python sc-router.py --json sc-router-2.json --address 10.0.0.20/24 \\
+    python sc-router.py --json sc-router-2.json --address host \\
         --hub wss://hub.example.org:4443/
+
+or on one machine, with the two IPv4 networks on different UDP ports:
+
+    python sc-router.py --json sc-router-1.json --address host:47808
+    python sc-router.py --json sc-router-2.json --address host:47809
 
 Every router on the BACnet/SC network must agree on its network number (100)
 and every network must have a unique number, so the IPv4 networks are 101 and
@@ -91,7 +97,7 @@ def network_port(objects: List[Dict[str, Any]], network_type: str) -> Dict[str, 
 
 def ipv4_port_address(port: Dict[str, Any], address: str) -> None:
     """Set the address properties of the BACnet/IPv4 network port, as JSON,
-    from an address like 'host', '192.168.1.10/24' or '192.168.1.10/24:47809'.
+    from an address like 'host', 'host:47809' or '192.168.1.10/24'.
     """
     ipv4_address = Address(address)
     if not isinstance(ipv4_address, IPv4Address):
@@ -115,8 +121,8 @@ async def main() -> None:
         parser.set_defaults(json=os.path.join(HERE, "sc-router-1.json"))
         parser.add_argument(
             "--address",
-            help="BACnet/IPv4 port address, e.g. 192.168.1.10/24, default from"
-            " the JSON file or 'host'",
+            help="BACnet/IPv4 port address, e.g. host:47809 or 192.168.1.10/24,"
+            " default from the JSON file or 'host'",
         )
         parser.add_argument(
             "--hub",

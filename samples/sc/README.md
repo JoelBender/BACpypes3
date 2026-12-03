@@ -169,21 +169,25 @@ python sc-hub.py --binding :4443
 Then on a machine on the first IPv4 network:
 
 ```bash
-python sc-router.py --json sc-router-1.json --address 192.168.1.10/24 \
+python sc-router.py --json sc-router-1.json --address host \
     --hub wss://hub.example.org:4443/
 ```
 
 and on a machine on the second IPv4 network:
 
 ```bash
-python sc-router.py --json sc-router-2.json --address 10.0.0.20/24 \
+python sc-router.py --json sc-router-2.json --address host \
     --hub wss://hub.example.org:4443/
 ```
 
-`--address` is the address of the router's BACnet/IPv4 port, with its prefix
-length and optionally a UDP port, for example `192.168.1.10/24:47809`. The
-default is `host`, the address of the machine's default interface. `--hub`
-overrides `sc-primary-hub-uri`. `sc-node.py` takes `--hub` too.
+`--address` is the address of the router's BACnet/IPv4 port. `host` (the
+default) is the address and subnet of the machine's default interface, so the
+same command works on any machine. Add a UDP port with `host:47809`, or give an
+address and prefix length, such as `192.168.1.10/24`, to use another
+interface. `--hub` overrides `sc-primary-hub-uri`. `sc-node.py` takes `--hub`
+too.
+
+The router prints its ports; here `host` is 192.168.1.10:
 
 ```
 SC-Router-1 (device,992)
@@ -203,8 +207,8 @@ port, so one machine can be on both IPv4 networks by using two UDP ports:
 
 ```bash
 python sc-hub.py
-python sc-router.py --json sc-router-1.json --address 192.168.1.10/24:47808
-python sc-router.py --json sc-router-2.json --address 192.168.1.10/24:47809
+python sc-router.py --json sc-router-1.json --address host:47808
+python sc-router.py --json sc-router-2.json --address host:47809
 python sc-node.py
 ```
 
@@ -401,7 +405,7 @@ I-Am messages coming back.
 ### A router between BACnet/SC and BACnet/IP
 
 ```bash
-python sc-router.py --json sc-router-1.json --address 192.168.1.10/24 --debug \
+python sc-router.py --json sc-router-1.json --address host --debug \
     bacpypes3.netservice.NetworkServiceAccessPoint \
     bacpypes3.sc.service.SCBVLLServiceAccessPoint \
     bacpypes3.ipv4.service.BIPNormal \
