@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set
 from ..debugging import ModuleLogger, bacpypes_debugging
 
 from ..comm import Client, Server, ServiceAccessPoint
+from ..errors import DecodingError
 from ..pdu import (
     Address,
     LocalBroadcast,
@@ -27,8 +28,13 @@ from ..basetypes import ErrorClass, ErrorCode
 from .bvll import (
     LPCI,
     LPDU,
+    BVLCDecodingError,
     HeaderOption,
+    HelloHeaderOption,
     pdu_types,
+    AddressResolution,
+    Advertisement,
+    AdvertisementSolicitation,
     ConnectRequest,
     ConnectAccept,
     DisconnectRequest,
@@ -766,9 +772,82 @@ HUB_SUBPROTOCOL = "hub.bsc.bacnet.org"
 DIRECT_CONNECT_SUBPROTOCOL = "dc.bsc.bacnet.org"
 
 # hub connector states, matching the BACnetSCHubConnectorState enumeration
+# and the 'Hub Connection Status' of an Advertisement (Clause AB.2.8)
 HUB_CONNECTOR_NO_CONNECTION = 0
 HUB_CONNECTOR_CONNECTED_PRIMARY = 1
 HUB_CONNECTOR_CONNECTED_FAILOVER = 2
+
+# response messages are never answered with a BVLC-Result (Clauses AB.2 and
+# AB.3.1.1)
+RESPONSE_FUNCTIONS = frozenset(
+    (
+        LPCI.result,
+        LPCI.addressResolutionACK,
+        LPCI.connectAccept,
+        LPCI.disconnectACK,
+        LPCI.heartbeatACK,
+    )
+)
+
+# messages that are only exchanged with the connection peer and never carry
+# virtual addresses (Clauses AB.2.10 to AB.2.15)
+CONNECTION_FUNCTIONS = frozenset(
+    (
+        LPCI.connectRequest,
+        LPCI.connectAccept,
+        LPCI.disconnectRequest,
+        LPCI.disconnectACK,
+        LPCI.heartbeatRequest,
+        LPCI.heartbeatACK,
+    )
+)
+
+# the only messages that can be broadcast (Clauses AB.2.5 and AB.2.16)
+BROADCAST_FUNCTIONS = frozenset((LPCI.encapsulatedNPDU, LPCI.proprietaryMessage))
+
+
+class RawHeader:
+    """
+    The fixed part of a BVLC message header read straight from the octets,
+    so a message that does not decode can still be answered with a NAK that
+    is correctly addressed (Clause AB.3.1.5).
+    """
+
+    function: int
+    control_flags: int
+    message_id: int
+
+    # the 'Originating Virtual Address', None if absent or cut off, and
+    # False when it is present but cut off so a NAK cannot be addressed
+    origin: Optional[bytes]
+    addressable: bool
+
+    # False for a unicast, True for a broadcast, None if the destination is
+    # cut off and cannot be read
+    is_broadcast: Optional[bool]
+
+    def __init__(self, data: bytes) -> None:
+        self.function = data[0]
+        self.control_flags = data[1]
+        self.message_id = int.from_bytes(data[2:4], "big")
+
+        offset = 4
+        self.origin = None
+        self.addressable = True
+        if self.control_flags & 0x08:
+            if len(data) >= offset + 6:
+                self.origin = bytes(data[offset : offset + 6])
+            else:
+                self.addressable = False
+            offset += 6
+
+        self.is_broadcast = False
+        if self.control_flags & 0x04:
+            destination = bytes(data[offset : offset + 6])
+            if len(destination) == 6:
+                self.is_broadcast = destination == SecureConnectAddress.local_broadcast
+            else:
+                self.is_broadcast = None
 
 
 @bacpypes_debugging
@@ -844,9 +923,17 @@ class SCHubConnector(Server[PDU]):
         self._message_id = 0
         self._timers: Dict[str, Task] = {}
 
-        # information learned from the hub in the Connect-Accept
+        # information learned from the hub in the Connect-Accept, including
+        # the capabilities in its Hello option (Clause AB.2.3.1.2)
         self.peer_vmac: Optional[SecureConnectAddress] = None
         self.peer_uuid: Optional[uuid.UUID] = None
+        self.peer_capabilities: Optional[int] = None
+
+        # the latest Advertisement from each node, keyed by its VMAC, the
+        # hub function itself is the key None (Clause AB.3.2)
+        self.peer_advertisements: Dict[
+            Optional[SecureConnectAddress], Advertisement
+        ] = {}
 
         # set while a hub connection is fully established
         self.connected = asyncio.Event()
@@ -907,8 +994,10 @@ class SCHubConnector(Server[PDU]):
         self._timers[name] = asyncio.ensure_future(_timer())
 
     def _cancel_timer(self, name: str) -> None:
+        # a timer callback that closes the connection cancels all of the
+        # timers, but must not cancel itself while it is still closing
         task = self._timers.pop(name, None)
-        if task is not None:
+        if (task is not None) and (task is not asyncio.current_task()):
             task.cancel()
 
     def _cancel_all_timers(self) -> None:
@@ -940,7 +1029,8 @@ class SCHubConnector(Server[PDU]):
 
     async def _fsm_ws_established(self) -> None:
         """A WebSocket connection was established: send a Connect-Request and
-        wait for the Connect-Accept."""
+        wait for the Connect-Accept.  The Connect-Request carries a Hello
+        option, this node relays no identities (Clause AB.2.3.1.2)."""
         if _debug:
             SCHubConnector._debug("_fsm_ws_established")
 
@@ -951,6 +1041,7 @@ class SCHubConnector(Server[PDU]):
             maximum_npdu_length=self.maximum_npdu_length,
         )
         request.bvlcMessageID = self._next_message_id()
+        request.bvlcDestinationOptions = [HelloHeaderOption(capabilities=0)]
         await self._send(request)
 
         self._state = HubConnectorState.AWAITING_ACCEPT
@@ -963,44 +1054,189 @@ class SCHubConnector(Server[PDU]):
             SCHubConnector._debug("_fsm_connect_wait_timeout")
         await self._close_connection()
 
+    #
+    #   inbound messages (Clause AB.3)
+    #
+
     async def _fsm_message(self, data: bytes) -> None:
-        """A BVLC message was received from the hub."""
-        if not data:
+        """A BVLC message was received from the hub.  It is decoded and
+        checked here once (Clause AB.3.1.5), control messages are handled, and
+        only valid Encapsulated-NPDU messages go up the stack.  Nothing a peer
+        sends ends the connection other than through the state machine."""
+        # without a Message ID there is nothing to answer (Clause AB.3.1.5)
+        if len(data) < 4:
+            SCHubConnector._warning("BVLC message without a Message ID discarded")
             return
 
         # any received message counts as connection liveness
         self._restart_heartbeat()
 
-        function = data[0]
-
-        # NPDU-bearing messages go straight up to the codec/SAP
-        if function == LPCI.encapsulatedNPDU:
-            await self.response(PDU(bytes(data)))
-            return
-
+        header = RawHeader(data)
+        pdu = PDU(bytes(data))
         try:
-            lpdu = self._decode(data)
-        except Exception as err:
-            SCHubConnector._warning("failed to decode BVLC message: %r", err)
+            lpci = LPCI.decode(pdu)
+            lpdu_class = pdu_types.get(lpci.bvlcFunction)
+            if lpdu_class is None:
+                raise BVLCDecodingError(
+                    f"unknown BVLC function {lpci.bvlcFunction}",
+                    ErrorCode.bvlcFunctionUnknown,
+                )
+            lpdu = lpdu_class.decode(pdu)
+            LPCI.update(lpdu, lpci)
+        except BVLCDecodingError as err:
+            await self._reject(header, err.error_code, str(err))
+            return
+        except DecodingError as err:
+            await self._reject(header, ErrorCode.messageIncomplete, str(err))
             return
         if _debug:
             SCHubConnector._debug("_fsm_message %r", lpdu)
 
-        if isinstance(lpdu, ConnectAccept):
+        # broadcasts of other messages and unicasts for another node are
+        # dropped (Clauses AB.3.1.2 and AB.5.4)
+        if header.is_broadcast:
+            if lpdu.bvlcFunction not in BROADCAST_FUNCTIONS:
+                if _debug:
+                    SCHubConnector._debug("    - unexpected broadcast, dropped")
+                return
+        elif lpdu.bvlcDestinationVirtualAddress is not None:
+            if _debug:
+                SCHubConnector._debug("    - not for this node, dropped")
+            return
+
+        if not await self._validate(lpdu, header, len(pdu.pduData)):
+            return
+
+        if isinstance(lpdu, EncapsulatedNPDU):
+            await self._forward_npdu(data)
+        elif isinstance(lpdu, ConnectAccept):
             await self._handle_connect_accept(lpdu)
         elif isinstance(lpdu, Result):
             await self._handle_result(lpdu)
         elif isinstance(lpdu, HeartbeatRequest):
             await self._handle_heartbeat_request(lpdu)
         elif isinstance(lpdu, HeartbeatACK):
-            pass  # liveness already recorded
+            self._cancel_timer("heartbeat_ack")
         elif isinstance(lpdu, DisconnectRequest):
             await self._handle_disconnect_request(lpdu)
         elif isinstance(lpdu, DisconnectACK):
             await self._handle_disconnect_ack(lpdu)
+        elif isinstance(lpdu, AdvertisementSolicitation):
+            await self._handle_advertisement_solicitation(lpdu)
+        elif isinstance(lpdu, Advertisement):
+            self._handle_advertisement(lpdu)
+        elif isinstance(lpdu, AddressResolution):
+            # direct connections are not accepted (Clause AB.3.3)
+            await self._nak(header, ErrorCode.optionalFunctionalityNotSupported)
         else:
+            # Connect-Request, Address-Resolution-ACK and proprietary messages
+            # are not expected, dropping them is a local matter (AB.2.16)
             if _debug:
                 SCHubConnector._debug("    - unhandled: %r", lpdu)
+
+    async def _validate(self, lpdu: LPDU, header: RawHeader, leftover: int) -> bool:
+        """Check a decoded message, reject it and return False when it is not
+        acceptable (Clauses AB.3.1.4 and AB.3.1.5)."""
+        function = lpdu.bvlcFunction
+        if lpdu.bvlcControlFlags & 0xF0:
+            error_code, reason = ErrorCode.parameterOutOfRange, "reserved control flags"
+        elif lpdu.bvlcDataOptions and function != LPCI.encapsulatedNPDU:
+            error_code, reason = (
+                ErrorCode.parameterOutOfRange,
+                "unexpected data options",
+            )
+        elif (function in CONNECTION_FUNCTIONS) and (
+            (lpdu.bvlcOriginatingVirtualAddress is not None)
+            or (lpdu.bvlcDestinationVirtualAddress is not None)
+        ):
+            error_code, reason = ErrorCode.parameterOutOfRange, "unexpected VMAC"
+        elif leftover:
+            error_code, reason = ErrorCode.unexpectedData, f"{leftover} extra octets"
+        elif (function == LPCI.encapsulatedNPDU) and (not lpdu.pduData):
+            error_code, reason = ErrorCode.payloadExpected, "no NPDU"
+        elif isinstance(lpdu, Advertisement) and (
+            (lpdu.hub_connection_status > 2) or (lpdu.accept_direct_connections > 1)
+        ):
+            error_code, reason = ErrorCode.parameterOutOfRange, "advertisement value"
+        else:
+            # no destination options are supported, those that must be
+            # understood make the message unusable, the BVLL entity checks
+            # Encapsulated-NPDU messages itself (Clause AB.3.1.4)
+            if function != LPCI.encapsulatedNPDU:
+                for option in lpdu.bvlcDestinationOptions:
+                    if option.must_understand:
+                        await self._reject(
+                            header,
+                            ErrorCode.headerNotUnderstood,
+                            f"header option type {option.option_type}",
+                            option.header_marker,
+                        )
+                        return False
+            return True
+
+        await self._reject(header, error_code, reason)
+        return False
+
+    async def _reject(
+        self,
+        header: RawHeader,
+        error_code: int,
+        reason: str,
+        error_header_marker: int = 0,
+    ) -> None:
+        """Discard a message that is in error and answer it with a NAK when
+        that is allowed (Clause AB.3.1.5)."""
+        SCHubConnector._warning(
+            "BVLC message %d (function %d) discarded, %s: %s",
+            header.message_id,
+            header.function,
+            ErrorCode(error_code),
+            reason,
+        )
+        await self._nak(header, error_code, error_header_marker)
+
+    async def _nak(
+        self, header: RawHeader, error_code: int, error_header_marker: int = 0
+    ) -> None:
+        """Send a BVLC-Result NAK, but never for a broadcast, a response
+        message, or when the originating node cannot be determined (Clauses
+        AB.2, AB.3.1.1 and AB.3.1.2)."""
+        if (
+            (header.function in RESPONSE_FUNCTIONS)
+            or (header.is_broadcast is not False)
+            or (not header.addressable)
+        ):
+            return
+
+        nak = Result(
+            result_function=header.function,
+            result_code=0x01,
+            error_header_marker=error_header_marker,
+            error_class=ErrorClass.communication,
+            error_code=error_code,
+        )
+        nak.bvlcMessageID = header.message_id
+        if header.origin is not None:
+            nak.bvlcDestinationVirtualAddress = VirtualAddress(header.origin)
+        if _debug:
+            SCHubConnector._debug("    - nak: %r", nak)
+        await self._send(nak)
+
+    async def _forward_npdu(self, data: bytes) -> None:
+        """Pass a valid Encapsulated-NPDU up the stack once the connection is
+        established.  A failure above this layer is reported and does not end
+        the hub connection."""
+        if self._state != HubConnectorState.CONNECTED:
+            if _debug:
+                SCHubConnector._debug("    - not connected, NPDU dropped")
+            return
+
+        try:
+            await self.response(PDU(bytes(data)))
+        except DecodingError as err:
+            SCHubConnector._warning("NPDU discarded: %r", err)
+        except Exception:
+            SCHubConnector._exception("NPDU processing failed")
 
     async def _handle_connect_accept(self, lpdu: ConnectAccept) -> None:
         if self._state != HubConnectorState.AWAITING_ACCEPT:
@@ -1010,9 +1246,14 @@ class SCHubConnector(Server[PDU]):
 
         self._cancel_timer("connect_wait")
 
-        # remember the hub's identity (informational, Clause AB.6)
+        # remember the hub's identity (informational, Clause AB.6) and its
+        # capabilities for the lifetime of the connection (Clause AB.2.3.1.2)
         self.peer_vmac = SecureConnectAddress(lpdu.vmac_address.addrAddr)
         self.peer_uuid = lpdu.device_uuid
+        self.peer_capabilities = None
+        for option in lpdu.bvlcDestinationOptions:
+            if isinstance(option, HelloHeaderOption):
+                self.peer_capabilities = option.capabilities
 
         self._state = HubConnectorState.CONNECTED
         self.connected.set()
@@ -1030,25 +1271,52 @@ class SCHubConnector(Server[PDU]):
             self._primary_task = asyncio.ensure_future(self._retry_primary())
 
     async def _handle_result(self, lpdu: Result) -> None:
+        """Only a NAK of the Connect-Request or the Disconnect-Request ends the
+        connection (Clause AB.6.2.2), any other result is for a message that
+        is not tracked here and is logged (Clause AB.3.1.1)."""
         if _debug:
             SCHubConnector._debug("_handle_result %r", lpdu)
 
         if lpdu.result_code == 0x00:
             return
 
-        # a duplicate VMAC was detected: choose a new Random-48 VMAC and
-        # reconnect (Clause AB.6.2.2)
-        if lpdu.error_code == ErrorCode.nodeDuplicateVmac:
-            self.vmac = SecureConnectAddress.random()
-            SCHubConnector._warning("duplicate VMAC, regenerated %r", self.vmac)
-            if self.on_vmac_change is not None:
-                self.on_vmac_change(self.vmac)
+        if (
+            (self._state == HubConnectorState.AWAITING_ACCEPT)
+            and (lpdu.result_function == LPCI.connectRequest)
+            and (lpdu.bvlcOriginatingVirtualAddress is None)
+        ):
+            # a duplicate VMAC was detected: choose a new Random-48 VMAC and
+            # reconnect
+            if lpdu.error_code == ErrorCode.nodeDuplicateVmac:
+                self.vmac = SecureConnectAddress.random()
+                SCHubConnector._warning("duplicate VMAC, regenerated %r", self.vmac)
+                if self.on_vmac_change is not None:
+                    self.on_vmac_change(self.vmac)
+            else:
+                SCHubConnector._warning(
+                    "Connect-Request rejected: %s", ErrorCode(lpdu.error_code)
+                )
+            await self._close_connection()
 
-        await self._close_connection()
+        elif self._state == HubConnectorState.DISCONNECTING:
+            if self._disconnect_ack is not None:
+                self._disconnect_ack.set()
+            await self._close_connection()
+
+        else:
+            origin = lpdu.bvlcOriginatingVirtualAddress
+            SCHubConnector._warning(
+                "BVLC-Result NAK for message %d (function %d) from %s: %s %s",
+                lpdu.bvlcMessageID,
+                lpdu.result_function,
+                "the hub" if origin is None else SecureConnectAddress(origin.addrAddr),
+                ErrorCode(lpdu.error_code),
+                lpdu.error_details,
+            )
 
     async def _handle_heartbeat_request(self, lpdu: HeartbeatRequest) -> None:
-        # the node is the initiating peer and normally sends heartbeats, but
-        # respond to a request defensively
+        # the hub function tests a connection with a Heartbeat-Request before
+        # it terminates it (Clause AB.5.3.1)
         ack = HeartbeatACK()
         ack.bvlcMessageID = lpdu.bvlcMessageID
         await self._send(ack)
@@ -1067,6 +1335,33 @@ class SCHubConnector(Server[PDU]):
                 self._disconnect_ack.set()
             await self._close_connection()
 
+    async def _handle_advertisement_solicitation(
+        self, lpdu: AdvertisementSolicitation
+    ) -> None:
+        """Answer with an Advertisement.  It is not a response message, so it
+        has its own Message ID, and it goes to the soliciting node (Clauses
+        AB.3.1.2, AB.3.1.3 and AB.3.2)."""
+        if self._state != HubConnectorState.CONNECTED:
+            return
+
+        advertisement = Advertisement(
+            hub_connection_status=self._connector_state_code,
+            accept_direct_connections=0,
+            maximum_bvlc_length=self.maximum_bvlc_length,
+            maximum_npdu_length=self.maximum_npdu_length,
+        )
+        advertisement.bvlcMessageID = self._next_message_id()
+        advertisement.bvlcDestinationVirtualAddress = lpdu.bvlcOriginatingVirtualAddress
+        if _debug:
+            SCHubConnector._debug("    - advertisement: %r", advertisement)
+        await self._send(advertisement)
+
+    def _handle_advertisement(self, lpdu: Advertisement) -> None:
+        """Keep the status the node advertised (Clause AB.3.2)."""
+        origin = lpdu.bvlcOriginatingVirtualAddress
+        key = None if origin is None else SecureConnectAddress(origin.addrAddr)
+        self.peer_advertisements[key] = lpdu
+
     #
     #   heartbeats (Clause AB.6.3)
     #
@@ -1077,6 +1372,10 @@ class SCHubConnector(Server[PDU]):
         self._start_timer("heartbeat", self.heartbeat_timeout, self._fsm_heartbeat)
 
     async def _fsm_heartbeat(self) -> None:
+        """Nothing was received for the heartbeat timeout, send a
+        Heartbeat-Request.  The next message received restarts the heartbeat
+        timer, and the Heartbeat-ACK has to arrive within the heartbeat
+        timeout or the connection is presumed dead."""
         if self._state != HubConnectorState.CONNECTED:
             return
         if _debug:
@@ -1084,7 +1383,20 @@ class SCHubConnector(Server[PDU]):
         request = HeartbeatRequest()
         request.bvlcMessageID = self._next_message_id()
         await self._send(request)
-        self._start_timer("heartbeat", self.heartbeat_timeout, self._fsm_heartbeat)
+        if "heartbeat_ack" not in self._timers:
+            self._start_timer(
+                "heartbeat_ack",
+                self.heartbeat_timeout,
+                self._fsm_heartbeat_ack_timeout,
+            )
+
+    async def _fsm_heartbeat_ack_timeout(self) -> None:
+        """No Heartbeat-ACK, start the 'Local disconnection' procedure, the run
+        loop reconnects (Clauses AB.6.2.2 and AB.6.3)."""
+        if self._state != HubConnectorState.CONNECTED:
+            return
+        SCHubConnector._warning("no Heartbeat-ACK from the hub, disconnecting")
+        await self._disconnect()
 
     #
     #   connection teardown
@@ -1184,6 +1496,7 @@ class SCHubConnector(Server[PDU]):
         self.connected.clear()
         self.peer_vmac = None
         self.peer_uuid = None
+        self.peer_capabilities = None
         self._set_connector_state(HUB_CONNECTOR_NO_CONNECTION)
 
         conn = self._conn

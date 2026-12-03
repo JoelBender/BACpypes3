@@ -11,7 +11,7 @@ IPv4 NormalLinkLayer and is the object the NetworkServiceAccessPoint binds to.
 from __future__ import annotations
 
 import uuid
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from ..debugging import bacpypes_debugging, ModuleLogger
 
@@ -81,6 +81,10 @@ class SCNodeLinkLayer(SCBVLLServiceAccessPoint):
         # stack the entity on the codec on the connector
         bind(self, self.codec, self.connector)  # type: ignore[arg-type]
 
+        # one sequence of Message IDs for the node, the BVLL entity and the
+        # connector both originate messages (Clause AB.3.1.3)
+        self._next_message_id = self.connector._next_message_id  # type: ignore[method-assign]
+
     def _vmac_changed(self, vmac: SecureConnectAddress) -> None:
         """The connector regenerated the VMAC after a collision; keep the BVLL
         entity's address in sync."""
@@ -100,3 +104,57 @@ class SCNodeLinkLayer(SCBVLLServiceAccessPoint):
         if _debug:
             SCNodeLinkLayer._debug("close")
         await self.connector.close()
+
+
+# Network Port properties that configure the hub connector, the connector
+# keyword, and the range the value is limited to (Clauses AB.6.1 to AB.6.3);
+# None means no limit beyond being positive
+NETWORK_PORT_CONNECTOR_OPTIONS: Tuple[
+    Tuple[str, str, Optional[Tuple[int, int]]], ...
+] = (
+    ("scMinimumReconnectTime", "minimum_reconnect_time", (2, 300)),
+    ("scMaximumReconnectTime", "maximum_reconnect_time", (2, 600)),
+    ("scConnectWaitTimeout", "connect_wait_timeout", (5, 300)),
+    ("scDisconnectWaitTimeout", "disconnect_wait_timeout", None),
+    ("scHeartbeatTimeout", "heartbeat_timeout", (3, 300)),
+    ("maxBvlcLengthAccepted", "maximum_bvlc_length", (1, 0xFFFF)),
+    ("maxNpduLengthAccepted", "maximum_npdu_length", (1, 0xFFFF)),
+)
+
+
+@bacpypes_debugging
+def connector_options(network_port: Any) -> Dict[str, Any]:
+    """
+    Return the SCHubConnector keyword arguments for the properties that are
+    set on a secure-connect Network Port object.  Values outside the ranges
+    the standard requires implementations to support are limited to them
+    with a warning, and the maximum reconnect time is kept at or above the
+    minimum.
+    """
+    if _debug:
+        connector_options._debug("connector_options %r", network_port)
+
+    options: Dict[str, Any] = {}
+    for property_name, keyword, limits in NETWORK_PORT_CONNECTOR_OPTIONS:
+        value = getattr(network_port, property_name, None)
+        if value is None:
+            continue
+        value = int(value)
+
+        low, high = limits if limits else (1, None)
+        limited = max(value, low) if high is None else min(max(value, low), high)
+        if limited != value:
+            _log.warning("%s %s out of range, using %s", property_name, value, limited)
+        options[keyword] = limited
+
+    minimum = options.get("minimum_reconnect_time")
+    maximum = options.get("maximum_reconnect_time")
+    if (minimum is not None) and (maximum is not None) and (maximum < minimum):
+        _log.warning(
+            "scMaximumReconnectTime %s below scMinimumReconnectTime, using %s",
+            maximum,
+            minimum,
+        )
+        options["maximum_reconnect_time"] = minimum
+
+    return options

@@ -49,6 +49,17 @@ class TestSCNodeLinkLayer(unittest.TestCase):
         link_layer = SCNodeLinkLayer(vmac, uuid4(), "wss://primary/", "wss://failover/")
         assert link_layer.connector._uris == ["wss://primary/", "wss://failover/"]
 
+    def test_shared_message_ids(self):
+        """The BVLL entity and the connector take Message IDs from the same
+        sequence (Clause AB.3.1.3)."""
+        link_layer, _ = self.make()
+        ids = [
+            link_layer._next_message_id(),
+            link_layer.connector._next_message_id(),
+            link_layer._next_message_id(),
+        ]
+        assert ids == [ids[0], ids[0] + 1, ids[0] + 2]
+
     def test_vmac_change_propagates(self):
         link_layer, vmac = self.make()
         new_vmac = SecureConnectAddress.random()

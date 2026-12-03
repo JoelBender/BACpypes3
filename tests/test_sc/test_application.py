@@ -130,6 +130,78 @@ async def test_vmac_change_updates_port_and_adapter():
     app.close()
 
 
+async def test_network_port_timing(caplog):
+    """The connector timeouts and message lengths come from the network port
+    (Clauses AB.6.1 to AB.6.3)."""
+    port = make_port(
+        VMAC,
+        scMinimumReconnectTime=5,
+        scMaximumReconnectTime=120,
+        scConnectWaitTimeout=20,
+        scDisconnectWaitTimeout=4,
+        scHeartbeatTimeout=60,
+        maxBvlcLengthAccepted=1600,
+        maxNpduLengthAccepted=1497,
+    )
+    with caplog.at_level(logging.WARNING):
+        app = Application.from_object_list(
+            [make_device(deviceUUID=DEVICE_UUID.bytes), port]
+        )
+    assert not caplog.records
+
+    connector = app.link_layers[port.objectIdentifier].connector
+    assert connector.minimum_reconnect_time == 5
+    assert connector.maximum_reconnect_time == 120
+    assert connector.connect_wait_timeout == 20
+    assert connector.disconnect_wait_timeout == 4
+    assert connector.heartbeat_timeout == 60
+    assert connector.maximum_bvlc_length == 1600
+    assert connector.maximum_npdu_length == 1497
+
+    app.close()
+
+
+async def test_network_port_timing_limited(caplog):
+    """Values outside the required ranges are limited with a warning."""
+    port = make_port(
+        VMAC,
+        scMinimumReconnectTime=1,
+        scMaximumReconnectTime=900,
+        scConnectWaitTimeout=1000,
+        scHeartbeatTimeout=1,
+    )
+    with caplog.at_level(logging.WARNING):
+        app = Application.from_object_list(
+            [make_device(deviceUUID=DEVICE_UUID.bytes), port]
+        )
+    assert len(caplog.records) == 4
+
+    connector = app.link_layers[port.objectIdentifier].connector
+    assert connector.minimum_reconnect_time == 2
+    assert connector.maximum_reconnect_time == 600
+    assert connector.connect_wait_timeout == 300
+    assert connector.heartbeat_timeout == 3
+
+    app.close()
+
+
+async def test_maximum_below_minimum_reconnect_time(caplog):
+    from bacpypes3.sc.link import connector_options
+
+    port = make_port(VMAC, scMinimumReconnectTime=30, scMaximumReconnectTime=10)
+    with caplog.at_level(logging.WARNING):
+        options = connector_options(port)
+    assert options == {"minimum_reconnect_time": 30, "maximum_reconnect_time": 30}
+    assert len(caplog.records) == 1
+
+
+async def test_network_port_timing_unset():
+    """Nothing configured, the connector defaults apply."""
+    from bacpypes3.sc.link import connector_options
+
+    assert connector_options(make_port(VMAC)) == {}
+
+
 async def test_async_close_runs(monkeypatch):
     closed = []
 

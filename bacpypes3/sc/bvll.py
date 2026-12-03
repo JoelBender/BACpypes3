@@ -31,6 +31,23 @@ def register_bvlpdu_type(class_):
 #   HeaderOption
 #
 
+#
+#   BVLCDecodingError
+#
+
+
+class BVLCDecodingError(DecodingError):
+    """
+    A BVLC message could not be decoded, `error_code` is the 'Error Code' a
+    BVLC-Result NAK reports it with (Clause AB.3.1.5).  Running out of octets
+    is a plain DecodingError, which is MESSAGE_INCOMPLETE.
+    """
+
+    def __init__(self, message: str, error_code: int) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
+
 # header marker bits (Clause AB.2.3)
 MORE_OPTIONS = 0x80
 MUST_UNDERSTAND = 0x40  # in a Destination Options list
@@ -201,11 +218,15 @@ class HeaderOption(PDUData, DebugContents):
 
         option_class = header_option_types.get(option_type, HeaderOption)
         if (option_class.header_data_required is True) and (not header_data_flag):
-            raise DecodingError(
-                f"header option type {option_type} requires header data"
+            raise BVLCDecodingError(
+                f"header option type {option_type} requires header data",
+                ErrorCode.headerEncodingError,
             )
         if (option_class.header_data_required is False) and header_data_flag:
-            raise DecodingError(f"header option type {option_type} has no header data")
+            raise BVLCDecodingError(
+                f"header option type {option_type} has no header data",
+                ErrorCode.headerEncodingError,
+            )
 
         hpdu = option_class.decode_header_data(header_data)
 
@@ -321,7 +342,9 @@ class HelloHeaderOption(HeaderOption):
     @classmethod
     def decode_header_data(class_, data: bytearray) -> HeaderOption:
         if len(data) != 1:
-            raise DecodingError("Hello header data length must be 1")
+            raise BVLCDecodingError(
+                "Hello header data length must be 1", ErrorCode.headerEncodingError
+            )
         return class_(capabilities=data[0])
 
     def option_contents(self, use_dict: Dict[str, Any], include_data: bool) -> None:
@@ -368,10 +391,14 @@ class IdentityHeaderOption(HeaderOption):
     @classmethod
     def decode_header_data(class_, data: bytearray) -> HeaderOption:
         if len(data) != 3:
-            raise DecodingError("Identity header data length must be 3")
+            raise BVLCDecodingError(
+                "Identity header data length must be 3", ErrorCode.headerEncodingError
+            )
         device_instance = int.from_bytes(data, "big")
         if device_instance > 0x3FFFFF:
-            raise DecodingError("Identity device instance out of range")
+            raise BVLCDecodingError(
+                "Identity device instance out of range", ErrorCode.parameterOutOfRange
+            )
         return class_(device_instance=device_instance)
 
     def option_contents(self, use_dict: Dict[str, Any], include_data: bool) -> None:
@@ -461,7 +488,10 @@ class ProprietaryHeaderOption(HeaderOption):
     @classmethod
     def decode_header_data(class_, data: bytearray) -> HeaderOption:
         if len(data) < 3:
-            raise DecodingError("proprietary header data shorter than 3 octets")
+            raise BVLCDecodingError(
+                "proprietary header data shorter than 3 octets",
+                ErrorCode.headerEncodingError,
+            )
         return class_(
             data[3:],
             vendor_identifier=int.from_bytes(data[0:2], "big"),
@@ -801,7 +831,10 @@ class BVLLCodec(Client[PDU], Server[LPDU]):
         try:
             lpdu_class = pdu_types[lpci.bvlcFunction]
         except KeyError:
-            raise DecodingError(f"unrecognized BVLL function: {lpci.bvlcFunction}")
+            raise BVLCDecodingError(
+                f"unrecognized BVLL function: {lpci.bvlcFunction}",
+                ErrorCode.bvlcFunctionUnknown,
+            )
         if _debug:
             BVLLCodec._debug("    - lpdu_class: %r", lpdu_class)
 
@@ -855,7 +888,9 @@ def decode_utf8(data: bytearray, name: str) -> str:
     try:
         return bytes(data).decode("utf-8")
     except UnicodeDecodeError as err:
-        raise DecodingError(f"invalid UTF-8 in {name}: {err}") from None
+        raise BVLCDecodingError(
+            f"invalid UTF-8 in {name}: {err}", ErrorCode.parameterOutOfRange
+        ) from None
 
 
 #
@@ -967,7 +1002,9 @@ class Result(LPDU):
                 error_details=error_details,
             )
         else:
-            raise DecodingError(f"invalid result code: {result_code}")
+            raise BVLCDecodingError(
+                f"invalid result code: {result_code}", ErrorCode.parameterOutOfRange
+            )
 
     def lpdu_contents(
         self,

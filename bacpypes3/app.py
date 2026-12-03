@@ -723,7 +723,7 @@ class Application(
 
             elif obj.networkType == NetworkType.secureConnect:
                 # imported here so 'websockets' remains an optional dependency
-                from .sc.link import SCNodeLinkLayer
+                from .sc.link import SCNodeLinkLayer, connector_options
                 from .sc.tls import create_ssl_context, require_wss
 
                 # the device UUID comes from the device object
@@ -801,12 +801,14 @@ class Application(
                             " certificates %r): %s" % (*credentials, err)
                         ) from err
 
+                # timeouts and message lengths configured on the port
                 link_layer = SCNodeLinkLayer(
                     link_address,
                     device_uuid,
                     primary_hub_uri,
                     failover_hub_uri,
                     ssl_context=ssl_context,
+                    **connector_options(obj),
                 )
                 if _debug:
                     Application._debug("     - link_layer: %r", link_layer)
