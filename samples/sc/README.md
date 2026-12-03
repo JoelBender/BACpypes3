@@ -5,7 +5,8 @@ internetwork from JSON files with `Application.from_json()`:
 
 - **sc-hub.py**: a device whose network port also performs the *hub function*.
   It accepts the hub connections of every node and forwards messages between
-  them.
+  them. Run it a second time with `--json sc-failover-hub.json` for a
+  *failover hub*, which the other devices use while the primary hub is down.
 - **sc-node.py**: a device that connects to the hub, looks for the other
   devices with Who-Is, and reads their names.
 - **sc-router.py**: a BACnet router with two network ports. One is a node
@@ -42,11 +43,18 @@ connection goes through that connection, and everything else, including every
 broadcast, still goes through the hub. `sc-direct.py` shows this, the other
 samples use only the hub.
 
+Each node can also have a failover hub (Clause AB.5.2). When the node can't
+reach its primary hub, it connects to the failover hub. While it's there it
+keeps trying the primary hub, and goes back to it when it's reachable again.
+In these samples the failover hub is a second hub device,
+`sc-failover-hub.json`, at `wss://localhost:4445/`.
+
 ## The files
 
 | File | Used by | Contents |
 |---|---|---|
-| `sc-hub.json` | `sc-hub.py` | device,990 and a secure-connect port with the hub function enabled |
+| `sc-hub.json` | `sc-hub.py` (default) | device,990 and a secure-connect port with the hub function enabled, the primary hub |
+| `sc-failover-hub.json` | `sc-hub.py --json sc-failover-hub.json` | device,997, the same with the hub function on `localhost:4445`, the failover hub |
 | `sc-node.json` | `sc-node.py` | device,991 and a secure-connect port |
 | `sc-router-1.json` | `sc-router.py` (default) | device,992, a secure-connect port on network 100 and an IPv4 port on network 101 |
 | `sc-router-2.json` | `sc-router.py --json sc-router-2.json` | device,993, the same with the IPv4 port on network 102 |
@@ -54,6 +62,7 @@ samples use only the hub.
 | `sc-direct-b.json` | `sc-direct.py --json sc-direct-b.json` | device,996 and a secure-connect port that initiates direct connections |
 | `ca.pem` | every device | the signing CA, the issuer certificate of every operational certificate |
 | `hub.pem`, `hub-key.pem` | `sc-hub.json` | the hub device's operational certificate and private key |
+| `failover-hub.pem`, `failover-hub-key.pem` | `sc-failover-hub.json` | the failover hub device's certificate and key |
 | `node.pem`, `node-key.pem` | `sc-node.json` | the node device's operational certificate and private key |
 | `router-1.pem`, `router-1-key.pem` | `sc-router-1.json` | the first router's certificate and key |
 | `router-2.pem`, `router-2-key.pem` | `sc-router-2.json` | the second router's certificate and key |
@@ -69,8 +78,9 @@ Each JSON file has an `"application"` list with the objects of one device, and
 - The **device object** has the `device-uuid`. Every BACnet/SC device needs one,
   and it has to stay the same across restarts.
 - A **network port** with `"network-type": "secure-connect"` becomes an
-  `SCNodeLinkLayer` that connects to `sc-primary-hub-uri`. Its `mac-address`
-  is the node's VMAC. Its `operational-certificate-file` and
+  `SCNodeLinkLayer` that connects to `sc-primary-hub-uri`, or to
+  `sc-failover-hub-uri` when the primary hub can't be reached. Its
+  `mac-address` is the node's VMAC. Its `operational-certificate-file` and
   `issuer-certificate-files` refer to File objects in the same device:
 
   ```json
@@ -88,6 +98,11 @@ Each JSON file has an `"application"` list with the objects of one device, and
   and `sc-hub-function-accept-uris`. That gives the port an `SCHubFunction`,
   which starts before the port's own node connects to it at
   `wss://localhost:4443/`, the same as any other node.
+- `sc-failover-hub.json` is a second hub device. Its hub function is on
+  `localhost:4445`. Its own node uses the primary hub, `wss://localhost:4443/`,
+  like every other node, and its own hub function as the failover hub. The
+  node and the routers have `sc-failover-hub-uri` `wss://localhost:4445/`,
+  and the direct connection devices have no failover hub.
 - A router has a second network port, `"network-type": "ipv4"`, and both of its
   ports have a configured `network-number`.
 - In `sc-direct-a.json` and `sc-direct-b.json` the port has
@@ -112,6 +127,7 @@ The applications read that name themselves. `--sc-key` or the
 | Device | Instance | VMAC | Networks |
 |---|---|---|---|
 | SC-Hub | 990 | `02a0b0c0d0e0` | 100 (not configured) |
+| SC-Failover-Hub | 997 | `628920a5dc6b` | 100 (not configured) |
 | SC-Node | 991 | `12c96f460a7e` | 100 (not configured) |
 | SC-Router-1 | 992 | `524eb1cc9092` | 100, 101 |
 | SC-Router-2 | 993 | `32b478429342` | 100, 102 |
@@ -152,13 +168,14 @@ python sc-node.py
 ```
 
 The hub prints its connection list every time it changes, starting with its
-own node:
+own node, and the state of its own node's hub connector:
 
 ```
 SC-Hub (device,990)
 hub function on localhost:4443
 hub connections:
     02a0b0c0d0e0  connected  127.0.0.1 port 50096
+hub connector: connected-to-primary wss://localhost:4443/
 hub connections:
     02a0b0c0d0e0  connected  127.0.0.1 port 50096
     12c96f460a7e  connected  127.0.0.1 port 50108
@@ -169,7 +186,7 @@ The node finds the hub device:
 ```
 SC-Node (device,991)
 connecting to wss://localhost:4443/
-connected as 0x12c96f460a7e
+connected to wss://localhost:4443/ as 0x12c96f460a7e
     device,990 'SC-Hub' at 0x02a0b0c0d0e0
 ```
 
@@ -280,8 +297,8 @@ python sc-router.py --json sc-router-2.json --address host \
 default) is the address and subnet of the machine's default interface, so the
 same command works on any machine. Add a UDP port with `host:47809`, or give an
 address and prefix length, such as `192.168.1.10/24`, to use another
-interface. `--hub` overrides `sc-primary-hub-uri`. `sc-node.py` takes `--hub`
-too.
+interface. `--hub` overrides `sc-primary-hub-uri` and `--failover-hub`
+overrides `sc-failover-hub-uri`. `sc-node.py` takes both too.
 
 The router prints its ports; here `host` is 192.168.1.10:
 
@@ -289,7 +306,7 @@ The router prints its ports; here `host` is 192.168.1.10:
 SC-Router-1 (device,992)
     network 100 secure-connect at 0x524eb1cc9092
     network 101 ipv4 at 192.168.1.10
-hub connector: connected-to-primary
+hub connector: connected-to-primary wss://hub.example.org:4443/
 ```
 
 When its hub connection comes up, a router sends I-Am-Router-To-Network on each
@@ -323,6 +340,115 @@ those two UDP ports, so the devices on the IPv4 networks have to be on other
 machines. Loopback addresses don't work as a substitute: a BACnet/IPv4 port
 treats every `127.x.x.x` address on its own UDP port as itself, so two
 applications on `127.0.0.11` and `127.0.0.12` can't reach each other.
+
+### Failing over to a second hub
+
+Start the failover hub along with the primary hub, then the routers and the
+node as before:
+
+```bash
+python sc-hub.py
+python sc-hub.py --json sc-failover-hub.json
+python sc-router.py --json sc-router-1.json --address host:47808
+python sc-router.py --json sc-router-2.json --address host:47809
+python sc-node.py
+```
+
+```
+   primary hub  sc-hub.py (990)                failover hub  sc-hub.py --json
+   hub function localhost:4443                 sc-failover-hub.json (997)
+        ^  ^  ^  ^                             hub function localhost:4445
+        |  |  |  |                                  ^
+        |  |  |  +--- the failover hub's node  - - -+  (only while the
+        |  |  +------ sc-router.py (992)       - - -+   primary is down)
+        |  +--------- sc-router.py (993)       - - -+
+        +------------ sc-node.py (991)         - - -+
+```
+
+The failover hub's own node is an ordinary node of the primary hub, so with
+the primary hub running the failover hub has only that one connection:
+
+```
+SC-Failover-Hub (device,997)
+hub function on localhost:4445
+hub connector: connected-to-primary wss://localhost:4443/
+```
+
+Now stop the primary hub with Ctrl-C. It disconnects every node. Each node's
+next attempt to connect to the primary hub fails, so it connects to the
+failover hub right away. The routers print:
+
+```
+hub connector: connected-to-primary wss://localhost:4443/
+hub connector: no-hub-connection
+hub connector: connected-to-failover wss://localhost:4445/
+```
+
+The failover hub's own node also moves to it, and its connection list fills
+up:
+
+```
+hub connector: connected-to-failover wss://localhost:4445/
+hub connections:
+    628920a5dc6b  connected  127.0.0.1 port 41780
+    32b478429342  connected  127.0.0.1 port 41786
+    524eb1cc9092  connected  127.0.0.1 port 41798
+```
+
+Each router announces its networks again with I-Am-Router-To-Network when it
+connects to the failover hub. The routers keep their VMACs, so the routes they
+learned through the primary hub still work, and a node started now finds the
+same devices through the failover hub, including the devices on the IPv4
+networks:
+
+```
+SC-Node (device,991)
+connecting to wss://localhost:4443/
+connected to wss://localhost:4445/ as 0x12c96f460a7e
+    device,997 'SC-Failover-Hub' at 0x628920a5dc6b
+    device,992 'SC-Router-1' at 0x524eb1cc9092
+    device,993 'SC-Router-2' at 0x32b478429342
+    device,1234 'LAN-Device' at 101:192.168.1.20
+```
+
+While on the failover hub, each node keeps trying the primary hub. The first
+attempt is after `sc-minimum-reconnect-time` (2 seconds), and the time between
+attempts doubles up to `sc-maximum-reconnect-time` (30 seconds). Start the
+primary hub again. On each node's next attempt it connects, disconnects from
+the failover hub, and is back on the primary hub (Clause AB.5.2):
+
+```
+hub connector: connected-to-failover wss://localhost:4445/
+hub connector: no-hub-connection
+hub connector: connected-to-primary wss://localhost:4443/
+```
+
+Some things to know when trying this:
+
+- **Nodes move one at a time.** Each node fails over and returns on its own
+  schedule. Until they are all on the same hub, a node on one hub can't
+  reach a node on the other one. After the primary hub comes back,
+  router-1 and router-2 can be on different hubs for up to
+  `sc-maximum-reconnect-time`, because each one retries on its own timer.
+  Traffic between networks 101 and 102 stops until they are both back.
+- **A failover hub is only used when the primary can't be reached.** It
+  doesn't help when the primary hub is running but one node can't reach it
+  over the network. That node connects to the failover hub, which the other
+  nodes aren't using.
+- **The failover hub needs to be running.** If neither hub can be reached, a
+  node keeps alternating between them, waiting longer between rounds, and
+  `no-hub-connection` stays until one of them answers.
+- **On different machines.** Bind the failover hub to every interface, and
+  point its own node at the primary hub on the other machine:
+
+  ```bash
+  python sc-hub.py --json sc-failover-hub.json --binding :4445 \
+      --hub wss://hub.example.org:4443/ \
+      --failover-hub wss://failover.example.org:4445/
+  python sc-router.py --json sc-router-1.json --address host \
+      --hub wss://hub.example.org:4443/ \
+      --failover-hub wss://failover.example.org:4445/
+  ```
 
 ### An interactive shell on the BACnet/SC network
 
@@ -707,6 +833,40 @@ DEBUG:bacpypes3.sc.bvll.BVLLCodec:confirmation <bacpypes3.pdu.PDU object at ...>
 DEBUG:bacpypes3.sc.bvll.BVLLCodec:    - lpdu: <bacpypes3.sc.bvll.EncapsulatedNPDU object at ...>
         bvlcControlFlags = 8
         bvlcOriginatingVirtualAddress = <VirtualAddress 0x0203e6c09567>
+```
+
+### Failing over and back
+
+```bash
+python sc-router.py --json sc-router-1.json --address host:47808 --debug \
+    bacpypes3.sc.service.SCHubConnector
+```
+
+When the primary hub stops, the connector's next attempt to connect to it is
+refused, so it connects to the failover hub. It then starts trying the primary
+hub again:
+
+```
+WARNING:bacpypes3.sc.service.SCHubConnector:connect to wss://localhost:4443/ failed: ConnectionRefusedError(111, "Connect call failed ('127.0.0.1', 4443)")
+DEBUG:bacpypes3.sc.service.SCHubConnector:_connect 'wss://localhost:4445/'
+DEBUG:bacpypes3.sc.service.SCHubConnector:_handle_connect_accept <bacpypes3.sc.bvll.ConnectAccept object at ...>
+hub connector: connected-to-failover wss://localhost:4445/
+DEBUG:bacpypes3.sc.service.SCHubConnector:_retry_primary
+DEBUG:bacpypes3.sc.service.SCHubConnector:_connect 'wss://localhost:4443/'
+DEBUG:bacpypes3.sc.service.SCHubConnector:    - primary still unavailable: ConnectionRefusedError(111, "Connect call failed ('127.0.0.1', 4443)")
+```
+
+When the primary hub is back, the WebSocket connection to it succeeds first.
+Then the connector disconnects from the failover hub with a
+Disconnect-Request, and sends its Connect-Request on the new connection:
+
+```
+DEBUG:bacpypes3.sc.service.SCHubConnector:_connect 'wss://localhost:4443/'
+DEBUG:bacpypes3.sc.service.SCHubConnector:    - primary hub reachable
+DEBUG:bacpypes3.sc.service.SCHubConnector:_disconnect
+hub connector: no-hub-connection
+DEBUG:bacpypes3.sc.service.SCHubConnector:_handle_connect_accept <bacpypes3.sc.bvll.ConnectAccept object at ...>
+hub connector: connected-to-primary wss://localhost:4443/
 ```
 
 ### A router between BACnet/SC and BACnet/IP

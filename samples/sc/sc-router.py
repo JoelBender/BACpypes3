@@ -34,6 +34,14 @@ and every network must have a unique number, so the IPv4 networks are 101 and
 102.  When the hub connection is established the router announces the
 networks it can reach with I-Am-Router-To-Network.
 
+The routers have SC_Failover_Hub_URI wss://localhost:4445/, the failover hub
+of sc-hub.py --json sc-failover-hub.json.  When the primary hub can't be
+reached the hub connector connects to the failover hub, keeps trying the
+primary hub, and returns to it when it is back (Clause AB.5.2).  Each time
+the router connects to a hub it announces its networks again, so the other
+router learns them through whichever hub they are both using.  Use
+--failover-hub to give another URI.
+
 The TLS credentials are File objects in the JSON file, the private key is
 named by the 'sc_private_key' of the JSON file's "BACpypes" section, relative
 to the JSON file, unless --sc-key or BACPYPES_SC_PRIVATE_KEY gives one.  The
@@ -129,6 +137,11 @@ async def main() -> None:
             help="primary hub URI, e.g. wss://hub.example.org:4443/, default"
             " from the JSON file",
         )
+        parser.add_argument(
+            "--failover-hub",
+            help="failover hub URI, e.g. wss://failover.example.org:4445/,"
+            " default from the JSON file",
+        )
         args = parser.parse_args()
         private_key_setting(args.json)
 
@@ -137,8 +150,11 @@ async def main() -> None:
         ipv4_port = network_port(objects, "ipv4")
         if args.address or ("ip-address" not in ipv4_port):
             ipv4_port_address(ipv4_port, args.address or "host")
+        sc_port = network_port(objects, "secure-connect")
         if args.hub:
-            network_port(objects, "secure-connect")["sc-primary-hub-uri"] = args.hub
+            sc_port["sc-primary-hub-uri"] = args.hub
+        if args.failover_hub:
+            sc_port["sc-failover-hub-uri"] = args.failover_hub
 
         app = Application.from_json(objects)
         print(
@@ -167,7 +183,8 @@ async def main() -> None:
         # the network numbers of the routers on the other side of the hub are
         # learned from the traffic they forward, so when the hub connection
         # is established tell them which networks are reachable through this
-        # router (Clause 6.6.3.3)
+        # router (Clause 6.6.3.3).  That's the primary or the failover hub,
+        # the other routers may have just connected to it too.
         async def announce() -> None:
             try:
                 await app.nse.i_am_router_to_network()
@@ -179,7 +196,10 @@ async def main() -> None:
         def on_connector_state_change(code, _update=update_property):
             _update(code)
             state = SCHubConnectorState(code)
-            print(f"hub connector: {state}", flush=True)
+            if state == SCHubConnectorState.noHubConnection:
+                print(f"hub connector: {state}", flush=True)
+            else:
+                print(f"hub connector: {state} {connector._current_uri()}", flush=True)
             if state != SCHubConnectorState.noHubConnection:
                 asyncio.ensure_future(announce())
 

@@ -10,6 +10,8 @@ the File objects of the device's JSON file:
 
     ca.pem                          the signing CA, the issuer certificate of all
     hub.pem, hub-key.pem            sc-hub.json, the hub device
+    failover-hub.pem, failover-hub-key.pem
+                                    sc-failover-hub.json, the failover hub device
     node.pem, node-key.pem          sc-node.json, the node device
     router-1.pem, router-1-key.pem  sc-router-1.json, the first router
     router-2.pem, router-2-key.pem  sc-router-2.json, the second router
@@ -44,6 +46,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # the JSON file of each device and the name of its certificate files
 DEVICES = (
     ("sc-hub.json", "hub"),
+    ("sc-failover-hub.json", "failover-hub"),
     ("sc-node.json", "node"),
     ("sc-router-1.json", "router-1"),
     ("sc-router-2.json", "router-2"),

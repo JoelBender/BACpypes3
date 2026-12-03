@@ -5,7 +5,8 @@ BACnet/SC Hub Sample
 ====================
 
 Runs a BACnet device whose secure-connect network port performs the BACnet/SC
-hub function, built with Application.from_json() from sc-hub.json:
+hub function, built with Application.from_json() from sc-hub.json (or another
+file given with --json):
 
 - the hub function accepts hub connections on the SC_Hub_Function_Binding
   (localhost:4443) and forwards BVLC messages between the connected nodes,
@@ -26,6 +27,19 @@ Run the hub in one terminal and the node in another:
 To accept connections from other machines, bind to every interface with
 --binding :4443 and give the other devices --hub wss://<this host>:4443/.
 
+A failover hub is a second hub device, sc-failover-hub.json (device 997),
+whose hub function is on localhost:4445.  Its own node connects to the primary
+hub like every other node, and uses its own hub function as its failover hub:
+
+    python sc-hub.py
+    python sc-hub.py --json sc-failover-hub.json
+
+The other devices have SC_Failover_Hub_URI wss://localhost:4445/, so when the
+primary hub stops they connect to the failover hub, and when it is back they
+return to it (Clause AB.5.2).  On different machines give the failover hub
+--binding :4445 --hub wss://<primary host>:4443/ --failover-hub
+wss://<this host>:4445/.
+
 The certificates and keys in this directory are for testing only, see
 make-certs.py to generate new ones.
 """
@@ -37,7 +51,11 @@ from typing import List
 
 from bacpypes3.app import Application
 from bacpypes3.argparse import JSONArgumentParser
-from bacpypes3.basetypes import SCFailedConnectionRequest, SCHubFunctionConnection
+from bacpypes3.basetypes import (
+    SCFailedConnectionRequest,
+    SCHubConnectorState,
+    SCHubFunctionConnection,
+)
 from bacpypes3.debugging import ModuleLogger
 from bacpypes3.settings import settings
 
@@ -92,16 +110,29 @@ async def main() -> None:
             help="hub function binding, e.g. ':4443' for every interface,"
             " default from the JSON file",
         )
+        parser.add_argument(
+            "--hub",
+            help="primary hub URI of this device's node, default from the JSON file",
+        )
+        parser.add_argument(
+            "--failover-hub",
+            help="failover hub URI of this device's node, default from the JSON file",
+        )
         args = parser.parse_args()
         private_key_setting(args.json)
 
         # the hub function only accepts connections on its binding, which is
         # localhost in the JSON file
         objects = settings.json["application"]
-        if args.binding:
-            for obj in objects:
-                if obj.get("sc-hub-function-enable"):
-                    obj["sc-hub-function-binding"] = args.binding
+        for obj in objects:
+            if not obj.get("sc-hub-function-enable"):
+                continue
+            if args.binding:
+                obj["sc-hub-function-binding"] = args.binding
+            if args.hub:
+                obj["sc-primary-hub-uri"] = args.hub
+            if args.failover_hub:
+                obj["sc-failover-hub-uri"] = args.failover_hub
 
         app = Application.from_json(objects)
         print(
@@ -127,6 +158,26 @@ async def main() -> None:
                 show_status(connections, failed_requests)
 
             hub_function.on_status_change = on_status_change
+
+            # this device's node is a node like any other, it can be on the
+            # primary or the failover hub
+            connector = link_layer.connector
+            update_state = connector.on_connector_state_change
+
+            def on_connector_state_change(
+                code, _update=update_state, _connector=connector
+            ):
+                _update(code)
+                state = SCHubConnectorState(code)
+                if state == SCHubConnectorState.noHubConnection:
+                    print(f"hub connector: {state}", flush=True)
+                else:
+                    print(
+                        f"hub connector: {state} {_connector._current_uri()}",
+                        flush=True,
+                    )
+
+            connector.on_connector_state_change = on_connector_state_change
 
         await asyncio.Future()
     finally:

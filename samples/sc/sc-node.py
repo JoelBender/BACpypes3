@@ -22,6 +22,8 @@ Run the hub in one terminal and the node in another:
     python sc-node.py
 
 To connect to a hub on another machine use --hub wss://<hub host>:4443/.
+The failover hub is wss://localhost:4445/ (sc-hub.py --json
+sc-failover-hub.json), use --failover-hub to give another one.
 
 The certificates and keys in this directory are for testing only, see
 make-certs.py to generate new ones.
@@ -65,14 +67,22 @@ async def main() -> None:
             help="primary hub URI, e.g. wss://hub.example.org:4443/, default"
             " from the JSON file",
         )
+        parser.add_argument(
+            "--failover-hub",
+            help="failover hub URI, e.g. wss://failover.example.org:4445/,"
+            " default from the JSON file",
+        )
         args = parser.parse_args()
         private_key_setting(args.json)
 
         objects = settings.json["application"]
-        if args.hub:
-            for obj in objects:
-                if obj.get("network-type") == "secure-connect":
-                    obj["sc-primary-hub-uri"] = args.hub
+        for obj in objects:
+            if obj.get("network-type") != "secure-connect":
+                continue
+            if args.hub:
+                obj["sc-primary-hub-uri"] = args.hub
+            if args.failover_hub:
+                obj["sc-failover-hub-uri"] = args.failover_hub
 
         app = Application.from_json(objects)
         print(
@@ -84,7 +94,11 @@ async def main() -> None:
         link_layer = next(iter(app.link_layers.values()))
         print(f"connecting to {link_layer.connector._current_uri()}", flush=True)
         await link_layer.connector.connected.wait()
-        print(f"connected as {link_layer.local_vmac}", flush=True)
+        print(
+            f"connected to {link_layer.connector._current_uri()}"
+            f" as {link_layer.local_vmac}",
+            flush=True,
+        )
 
         # look for the other devices and read their names
         found = 0

@@ -23,7 +23,7 @@ import pytest
 import websockets
 
 from bacpypes3.app import Application
-from bacpypes3.basetypes import ErrorCode, SCConnectionState
+from bacpypes3.basetypes import ErrorCode, SCConnectionState, SCHubConnectorState
 from bacpypes3.comm import bind
 from bacpypes3.debugging import ModuleLogger, xtob
 from bacpypes3.pdu import PDU, Address, SecureConnectAddress, VirtualAddress
@@ -498,11 +498,14 @@ def free_port(kind=socket.SOCK_STREAM):
         return sock.getsockname()[1]
 
 
-def load_sample(name, hub_port):
+def load_sample(name, hub_port, failover_port=None):
     """Return the objects of a sample JSON file, using hub_port instead of
-    4443, and the path of its private key."""
+    4443 and failover_port (if given) instead of 4445, and the path of its
+    private key."""
     with open(os.path.join(SAMPLES, name)) as file:
         text = file.read().replace("localhost:4443", f"127.0.0.1:{hub_port}")
+    if failover_port is not None:
+        text = text.replace("localhost:4445", f"127.0.0.1:{failover_port}")
     config = json.loads(text)
     key = os.path.join(SAMPLES, config["BACpypes"]["sc_private_key"])
     return config["application"], key
@@ -683,5 +686,84 @@ async def test_sample_direct(monkeypatch, samples, capsys):
         (entry,) = port_a.scDirectConnectConnectionStatus
         assert entry.uri == ""
         assert entry.peerVMAC == sc_link_layer(app_b).local_vmac.addrAddr
+    finally:
+        await close_apps(apps)
+
+
+async def test_sample_failover(monkeypatch, samples):
+    """The routers and the failover hub's own node move to the failover hub
+    when the primary hub stops, and back when it starts again (Clause
+    AB.5.2)."""
+    sc_router = load_sample_module("sc-router.py")
+    failover_port = free_port()
+
+    def load(name):
+        return load_sample(name, samples, failover_port)
+
+    def start_primary():
+        primary = sample_app(monkeypatch, *load("sc-hub.json"))
+        apps.insert(0, primary)  # closed last
+        return primary
+
+    apps = []
+    try:
+        primary = start_primary()
+        await asyncio.wait_for(sc_link_layer(primary).hub_function.listening.wait(), 5)
+        failover = sample_app(monkeypatch, *load("sc-failover-hub.json"))
+        apps.append(failover)
+        failover_function = sc_link_layer(failover).hub_function
+        await asyncio.wait_for(failover_function.listening.wait(), 5)
+
+        routers = []
+        for name in ("sc-router-1.json", "sc-router-2.json"):
+            objects, key = load(name)
+            sc_router.ipv4_port_address(
+                sc_router.network_port(objects, "ipv4"),
+                f"127.0.0.1/8:{free_port(socket.SOCK_DGRAM)}",
+            )
+            routers.append(sample_app(monkeypatch, objects, key))
+        apps.extend(routers)
+
+        # the nodes that fail over, retrying the primary hub quickly
+        nodes = [failover] + routers
+        for app in nodes:
+            connector = sc_link_layer(app).connector
+            await asyncio.wait_for(connector.connected.wait(), 5)
+            connector.minimum_reconnect_time = 0.1
+            connector.maximum_reconnect_time = 0.2
+
+        def on(state):
+            return all(
+                app.get_object_id(
+                    ObjectIdentifier("network-port,1")
+                ).scHubConnectorState
+                == state
+                for app in nodes
+            )
+
+        assert on(SCHubConnectorState.connectedToPrimary)
+        # the failover hub only has its own node, which is on the primary
+        assert [c.vmac for c in failover_function.connections] == []
+
+        # stop the primary hub, everyone moves to the failover hub
+        apps.remove(primary)
+        await close_apps([primary])
+        await wait_for(lambda: on(SCHubConnectorState.connectedToFailover), 5)
+        assert sorted(
+            c.vmac.hex() for c in failover_function.connections if c.is_connected()
+        ) == ["32b478429342", "524eb1cc9092", "628920a5dc6b"]
+
+        # the routers reach each other through the failover hub
+        i_ams = await routers[0].who_is(993, 993, timeout=0.5)
+        assert [str(i_am.iAmDeviceIdentifier) for i_am in i_ams] == ["device,993"]
+
+        # start the primary hub again, everyone moves back
+        primary = start_primary()
+        await wait_for(lambda: on(SCHubConnectorState.connectedToPrimary), 5)
+        await wait_for(
+            lambda: not any(c.is_connected() for c in failover_function.connections)
+        )
+        i_ams = await routers[1].who_is(992, 992, timeout=0.5)
+        assert [str(i_am.iAmDeviceIdentifier) for i_am in i_ams] == ["device,992"]
     finally:
         await close_apps(apps)
