@@ -146,12 +146,12 @@ class TestSCBVLLServiceAccessPoint(unittest.IsolatedAsyncioTestCase):
     async def test_must_understand_unicast_nak(self):
         capture, sap, codec, stub = self.build_stack()
 
-        # an unsupported destination option that must be understood
+        # an unknown (reserved) destination option that must be understood
         lpdu = EncapsulatedNPDU(xtob("0104cafe"))
         lpdu.bvlcMessageID = 0x1234
         lpdu.bvlcOriginatingVirtualAddress = SecureConnectAddress(xtob("010203040506"))
         lpdu.bvlcDestinationOptions = [
-            HeaderOption(option_type=5, must_understand=True)
+            HeaderOption(option_type=6, must_understand=True)
         ]
         await stub.inject(PDU(lpdu.encode().pduData))
 
@@ -162,7 +162,7 @@ class TestSCBVLLServiceAccessPoint(unittest.IsolatedAsyncioTestCase):
         assert isinstance(nak, Result)
         assert nak.result_function == EncapsulatedNPDU.bvlcFunction
         assert nak.result_code == 0x01
-        assert nak.error_header_marker == 0x45
+        assert nak.error_header_marker == 0x46
         assert nak.error_class == ErrorClass.communication
         assert nak.error_code == ErrorCode.headerNotUnderstood
         assert nak.bvlcMessageID == 0x1234
@@ -179,7 +179,7 @@ class TestSCBVLLServiceAccessPoint(unittest.IsolatedAsyncioTestCase):
             SecureConnectAddress.local_broadcast
         )
         lpdu.bvlcDestinationOptions = [
-            HeaderOption(option_type=5, must_understand=True)
+            HeaderOption(option_type=6, must_understand=True)
         ]
         await stub.inject(PDU(lpdu.encode().pduData))
 
@@ -194,7 +194,7 @@ class TestSCBVLLServiceAccessPoint(unittest.IsolatedAsyncioTestCase):
         lpdu = EncapsulatedNPDU(xtob("0104cafe"))
         lpdu.bvlcMessageID = 0x0005
         lpdu.bvlcOriginatingVirtualAddress = SecureConnectAddress(xtob("010203040506"))
-        lpdu.bvlcDestinationOptions = [HeaderOption(option_type=5)]
+        lpdu.bvlcDestinationOptions = [HeaderOption(option_type=6)]
         await stub.inject(PDU(lpdu.encode().pduData))
 
         assert len(capture.received) == 1
