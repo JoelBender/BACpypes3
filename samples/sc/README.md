@@ -249,6 +249,10 @@ python sc-direct.py --json sc-direct-b.json --peer 995 \
     --hub wss://hub.example.org:4443/
 ```
 
+To test direct connections against another BACnet/SC implementation, see
+[Direct connection behavior](#direct-connection-behavior) for the choices
+this implementation makes where Annex AB leaves them open.
+
 ### Routers between two IPv4 networks
 
 The hub only listens on `localhost`. To accept connections from other
@@ -349,6 +353,106 @@ LAN-Device
 
 Use `*:*` (a global broadcast) to reach other networks. `*` is a local
 broadcast, which stays on the BACnet/SC network.
+
+## Direct connection behavior
+
+Annex AB leaves several parts of direct connections to the implementation,
+starting with when to make one (Clause AB.4). These are the choices bacpypes3
+makes. They matter when you test the samples against your own implementation.
+The *initiating peer* opens the direct connection and the *accepting peer*
+accepts it.
+
+### When bacpypes3 is the initiating peer
+
+- **Only on request.** A direct connection is made only when the application
+  calls `SCNodeSwitch.connect(vmac)`, which is what `sc-direct.py --peer`
+  does. Sending a unicast never starts one, and neither does receiving
+  one from a node.
+- **Where the URIs come from.** `connect()` uses, in this order: the URIs
+  passed to it, the URIs configured for that VMAC (the `direct_connect_uris`
+  argument of `SCNodeLinkLayer`, a dict of VMAC to URIs, which takes
+  precedence over Address-Resolution, Clause AB.1.5.1), or the URIs in the
+  node's Address-Resolution-ACK, asked for through the hub. An empty
+  WebSocket-URIs field means there is nothing to connect to, and
+  `connect()` returns False. A NAK or no answer is the same.
+- **One attempt per URI.** The URIs are tried in order, one attempt each, and
+  `connect()` returns after the first one that connects. If the Connect-Accept
+  has a VMAC other than the one asked for, that connection is disconnected
+  and the next URI is tried.
+- **Reconnect timeout.** Attempts to the same VMAC, including attempts to
+  different URIs, are at least `SC_Minimum_Reconnect_Time` apart.
+- **No automatic reconnect.** When a direct connection closes, for any
+  reason, it is not opened again. Unicasts to that node go through the hub
+  until the application calls `connect()` again. The connection's entry in
+  `SC_Direct_Connect_Connection_Status` stays, as `not-connected`,
+  `disconnected-with-errors` or `failed-to-connect`.
+- **A duplicate VMAC.** If the accepting peer answers the Connect-Request
+  with a NAK of `node-duplicate-vmac`, the node chooses a new Random-48 VMAC
+  (Clause AB.6.2.2), and its *hub connection* is disconnected and connected
+  again with the new VMAC. So if your accepting peer sends this NAK, expect
+  the node to show up at the hub with a different VMAC.
+- **Heartbeats.** Like a hub connection, the direct connection sends a
+  Heartbeat-Request when it has been idle for `SC_Heartbeat_Timeout`.
+- **Disconnecting.** `SCNodeSwitch.disconnect(vmac)` sends a
+  Disconnect-Request and returns when the Disconnect-ACK arrives or the
+  disconnect wait timeout ends. Until then unicasts still go through the
+  direct connection.
+
+### When bacpypes3 is the accepting peer
+
+- **Address-Resolution.** A node that accepts direct connections answers an
+  Address-Resolution, through the hub or through a direct connection, with an
+  Address-Resolution-ACK. Its WebSocket-URIs field is
+  `SC_Direct_Connect_Accept_URIs` separated by spaces, an empty string if
+  there are none. A node that doesn't accept them answers with a NAK of
+  `optional-functionality-not-supported`. The Advertisement's direct
+  connection flag says which one it is.
+- **Subprotocol.** The node switch only accepts the direct connection
+  subprotocol, `dc.bsc.bacnet.org`. A WebSocket handshake with only the hub
+  subprotocol is refused.
+- **This node's VMAC.** The node itself counts as one of the node switch's
+  peers (Clause AB.6.2.1), so a Connect-Request with the accepting node's own
+  VMAC gets a NAK of `node-duplicate-vmac`. A Connect-Request with the VMAC of
+  another direct connection, from a different Device UUID, gets the same
+  NAK.
+- **A known Device UUID.** A Connect-Request from a Device UUID that already
+  has a direct connection *replaces* it, whether this node initiated or
+  accepted that connection (Clause AB.6.2.3). The old connection gets a
+  Disconnect-Request.
+- **One connection per pair of nodes** (Clause AB.4). If an initiated
+  connection comes up to a node that already has a direct connection, the
+  new one is closed and the existing one stays. Two nodes initiating to each
+  other at the same time is not arbitrated: depending on timing, the
+  replacement rule above and this one can leave one connection or none.
+  Call `connect()` again if none is left.
+- **Messages received.** An Encapsulated-NPDU on a direct connection is from
+  the connection's peer, and goes up the stack with the peer's VMAC as the
+  originating VMAC. A message with no destination VMAC, or this node's
+  VMAC, is accepted. A broadcast, or a message for any other VMAC, is
+  discarded (Clause AB.4.2.2). This node sends messages on a direct
+  connection with both VMACs omitted.
+- **Inactivity.** An accepted connection with no messages at all for 600
+  seconds is closed. That's the `inactivity_timeout` default of
+  `SCNodeSwitch`, and an initiating peer that sends heartbeats never reaches
+  it.
+- **Failed requests.** Rejected Connect-Requests are listed in
+  `SC_Failed_Connection_Requests`, along with those of the hub function if
+  the port has one.
+
+### Testing with your own implementation
+
+- **Certificates.** Your device has to trust `ca.pem`, and the sample
+  devices have to trust your issuer. Put your issuer's PEM certificate in the
+  second issuer certificate File object (`file,3`, empty in these samples),
+  and the sample device trusts both. Running `make-certs.py` empties it
+  again.
+- **bacpypes3 accepting.** Run `sc-direct.py` with `--binding :4444` and
+  `--accept-uri wss://<this host>:4444/`, and have your device resolve VMAC
+  `0203e6c09567` and connect to it.
+- **bacpypes3 initiating.** Run
+  `sc-direct.py --json sc-direct-b.json --peer <your device instance>`. Your
+  device has to answer the Who-Is, and the Address-Resolution with its accept
+  URIs, through the hub.
 
 ## Watching packets move through the stack
 
