@@ -245,6 +245,18 @@ class TestCommonErrors(NodeTestCase):
         assert self.replies() == []
         self.assert_still_connected()
 
+    async def test_oversized_message_discarded(self):
+        # longer than the maximum BVLC length, discarded without a NAK and
+        # the connection stays up (Clause AB.7.5.3)
+        await self.build(maximum_bvlc_length=32)
+        await self.inject("01080001" + REMOTE + "0120" + "00" * 21)  # 33 octets
+        assert self.capture.received == []
+        assert self.replies() == []
+        self.assert_still_connected()
+
+        await self.inject("01080002" + REMOTE + "0120")
+        assert len(self.capture.received) == 1
+
     async def test_unicast_for_another_node_dropped(self):
         await self.build()
         await self.inject("05080013" + REMOTE)  # a valid solicitation...

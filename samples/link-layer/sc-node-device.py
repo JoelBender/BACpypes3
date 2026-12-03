@@ -14,6 +14,11 @@ be provided as PEM files:
   --key    the matching private key
   --ca     the accepted issuer (CA) certificate(s)
 
+The hub's operational certificate must be directly signed by one of the --ca
+certificates, which can be an intermediate signing CA without its root.
+OpenSSL also checks the extended key usage, so operational certificates should
+allow both serverAuth and clientAuth, or carry no extended key usage at all.
+
 Example:
 --------
     python sc-node-device.py \\

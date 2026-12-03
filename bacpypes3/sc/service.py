@@ -44,7 +44,7 @@ from .bvll import (
     Result,
     EncapsulatedNPDU,
 )
-from .tls import require_wss
+from .tls import check_directly_signed, require_wss
 
 
 # some debugging
@@ -771,6 +771,16 @@ class HubConnectorState(enum.Enum):
 HUB_SUBPROTOCOL = "hub.bsc.bacnet.org"
 DIRECT_CONNECT_SUBPROTOCOL = "dc.bsc.bacnet.org"
 
+# WebSocket close status codes used (Clauses AB.7.5.3 and AB.7.5.5)
+WEBSOCKET_CLOSE_PROTOCOL_ERROR = 1002
+WEBSOCKET_CLOSE_DATA_NOT_ACCEPTED = 1003
+WEBSOCKET_CLOSE_POLICY_VIOLATION = 1008
+
+# the largest WebSocket message accepted before the connection is closed
+# with 1009, messages longer than the maximum BVLC length but within this
+# are discarded rather than ending the connection (Clause AB.7.5.3)
+WEBSOCKET_MAX_MESSAGE_SIZE = 1 << 20
+
 # hub connector states, matching the BACnetSCHubConnectorState enumeration
 # and the 'Hub Connection Status' of an Advertisement (Clause AB.2.8)
 HUB_CONNECTOR_NO_CONNECTION = 0
@@ -1063,13 +1073,23 @@ class SCHubConnector(Server[PDU]):
         checked here once (Clause AB.3.1.5), control messages are handled, and
         only valid Encapsulated-NPDU messages go up the stack.  Nothing a peer
         sends ends the connection other than through the state machine."""
+        # any received message counts as connection liveness
+        self._restart_heartbeat()
+
+        # longer than this node accepts, discarded and not processed
+        # (Clause AB.7.5.3)
+        if len(data) > self.maximum_bvlc_length:
+            SCHubConnector._warning(
+                "BVLC message of %d octets exceeds the maximum BVLC length %d, discarded",
+                len(data),
+                self.maximum_bvlc_length,
+            )
+            return
+
         # without a Message ID there is nothing to answer (Clause AB.3.1.5)
         if len(data) < 4:
             SCHubConnector._warning("BVLC message without a Message ID discarded")
             return
-
-        # any received message counts as connection liveness
-        self._restart_heartbeat()
 
         header = RawHeader(data)
         pdu = PDU(bytes(data))
@@ -1517,14 +1537,44 @@ class SCHubConnector(Server[PDU]):
         if _debug:
             SCHubConnector._debug("_connect %r", uri)
 
-        # BACnet/SC only permits TLS-secured connections
+        # BACnet/SC only permits TLS-secured connections with mutual
+        # authentication, the websockets default context has neither the
+        # operational certificate nor the issuers (Clauses AB.7.2, AB.7.4)
         require_wss(uri)
+        if self.ssl_context is None:
+            raise ValueError("BACnet/SC requires an SSL context with credentials")
 
-        return await websockets.connect(
+        conn = await websockets.connect(
             uri,
             subprotocols=[websockets.Subprotocol(HUB_SUBPROTOCOL)],
             ssl=self.ssl_context,
+            # the BACnet heartbeat keeps the connection alive, Ping and Pong
+            # are optional and not relied on (Clauses AB.6.3, AB.7.1)
+            ping_interval=None,
+            # BVLC messages are sent as they are (Clause AB.7.3)
+            compression=None,
+            max_size=max(self.maximum_bvlc_length, WEBSOCKET_MAX_MESSAGE_SIZE),
         )
+
+        # websockets rejects a different subprotocol but not a missing one,
+        # the hub must have selected it (Clauses AB.5.4, AB.7.1)
+        if conn.subprotocol != HUB_SUBPROTOCOL:
+            await conn.close(code=WEBSOCKET_CLOSE_PROTOCOL_ERROR)
+            raise websockets.exceptions.NegotiationError(
+                f"hub did not select the {HUB_SUBPROTOCOL!r} subprotocol"
+            )
+
+        # the hub certificate must be directly signed by a configured
+        # issuer (Clause AB.7.4 (d))
+        try:
+            check_directly_signed(
+                conn.transport.get_extra_info("ssl_object"), self.ssl_context
+            )
+        except Exception:
+            await conn.close(code=WEBSOCKET_CLOSE_POLICY_VIOLATION)
+            raise
+
+        return conn
 
     def _current_uri(self) -> str:
         return self._uris[self._uri_index % len(self._uris)]
@@ -1581,8 +1631,11 @@ class SCHubConnector(Server[PDU]):
         try:
             await self._fsm_ws_established()
             async for message in conn:
+                # only binary frames carry BVLC messages (Clause AB.7.5.3)
                 if isinstance(message, str):
-                    message = message.encode()
+                    SCHubConnector._warning("text frame received, closing")
+                    await conn.close(code=WEBSOCKET_CLOSE_DATA_NOT_ACCEPTED)
+                    break
                 await self._fsm_message(message)
                 if self._state == HubConnectorState.CONNECTED:
                     established = True

@@ -13,11 +13,29 @@ For initial bring-up the operational credentials are supplied as PEM file paths
 certificates).  Modelling the credentials as BACnet File objects
 (Operational_Certificate_File, Issuer_Certificate_Files,
 Certificate_Signing_Request_File) is deferred.
+
+Clause AB.7.4 asks for exactly four checks of the peer's operational
+certificate: well formed, within its validity window, not revoked (if that is
+known), and directly signed by one of the configured issuer certificates.
+OpenSSL does the verification, with these adjustments:
+
+- every configured issuer is a trust anchor (VERIFY_X509_PARTIAL_CHAIN), so a
+  signing CA that is an intermediate works without its root,
+- strict RFC 5280 profile checks (VERIFY_X509_STRICT) are off,
+- no hostname or subject matching,
+- "directly signed" is checked after the handshake by check_directly_signed(),
+  which needs Python 3.13 or later and is skipped on earlier versions.
+
+Known limitation: OpenSSL also checks the extended key usage, which is an
+additional check that Python's ssl module cannot turn off.  A hub's
+certificate must allow serverAuth and a node's certificate clientAuth, so
+operational certificates should carry both, or no extended key usage at all.
 """
 
 from __future__ import annotations
 
 import ssl
+from typing import Any
 from urllib.parse import urlparse
 
 from ..debugging import ModuleLogger, bacpypes_debugging
@@ -28,6 +46,10 @@ _log = ModuleLogger(globals())
 
 # the only permitted URI scheme for BACnet/SC connections
 WSS_SCHEME = "wss"
+
+# OpenSSL's X509_V_FLAG_PARTIAL_CHAIN, the ssl module has a name for it as of
+# Python 3.10
+VERIFY_X509_PARTIAL_CHAIN = getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0x80000)
 
 
 @bacpypes_debugging
@@ -78,7 +100,51 @@ def harden_ssl_context(
     if hasattr(ssl, "VERIFY_X509_STRICT"):
         context.verify_flags &= ~ssl.VERIFY_X509_STRICT
 
+    # the issuer certificate store holds the signing CAs that directly sign
+    # operational certificates (Clause AB.7.4.1), which need not be
+    # self-signed roots; without this flag Python before 3.13 rejects a peer
+    # signed by a configured intermediate CA
+    context.verify_flags |= VERIFY_X509_PARTIAL_CHAIN
+
     return context
+
+
+@bacpypes_debugging
+def check_directly_signed(ssl_object: Any, context: ssl.SSLContext) -> None:
+    """Raise an SSLCertVerificationError if the peer's operational certificate
+    is not directly signed by one of the issuer certificates configured in the
+    context (Clause AB.7.4 (d)).
+
+    OpenSSL accepts a certificate that reaches a configured issuer through
+    intermediate certificates the peer supplies.  The verified chain starts
+    with the peer's certificate, and the certificate after it is the one that
+    signed it, which must be a configured issuer.  A chain of one is a peer
+    certificate that is itself configured as an issuer.
+
+    The verified chain is only available as of Python 3.13; on earlier
+    versions the check is skipped.
+    """
+    if _debug:
+        check_directly_signed._debug("check_directly_signed %r", ssl_object)
+
+    get_verified_chain = getattr(ssl_object, "get_verified_chain", None)
+    if get_verified_chain is None:
+        if _debug:
+            check_directly_signed._debug("    - verified chain not available")
+        return
+
+    # DER-encoded certificates, the peer's first
+    chain = [bytes(certificate) for certificate in get_verified_chain()]
+    if _debug:
+        check_directly_signed._debug("    - verified chain length: %r", len(chain))
+    if len(chain) < 2:
+        return
+
+    issuers = set(context.get_ca_certs(binary_form=True))
+    if chain[1] not in issuers:
+        raise ssl.SSLCertVerificationError(
+            "peer certificate is not directly signed by a configured issuer"
+        )
 
 
 @bacpypes_debugging
