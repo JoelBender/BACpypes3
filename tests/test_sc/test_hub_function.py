@@ -498,16 +498,16 @@ def free_port(kind=socket.SOCK_STREAM):
         return sock.getsockname()[1]
 
 
-def load_sample(name, hub_port, failover_port=None):
+def load_sample(name, hub_port, failover_port=None, directory=SAMPLES):
     """Return the objects of a sample JSON file, using hub_port instead of
     4443 and failover_port (if given) instead of 4445, and the path of its
     private key."""
-    with open(os.path.join(SAMPLES, name)) as file:
+    with open(os.path.join(directory, name)) as file:
         text = file.read().replace("localhost:4443", f"127.0.0.1:{hub_port}")
     if failover_port is not None:
         text = text.replace("localhost:4445", f"127.0.0.1:{failover_port}")
     config = json.loads(text)
-    key = os.path.join(SAMPLES, config["BACpypes"]["sc_private_key"])
+    key = os.path.join(directory, config["BACpypes"]["sc_private_key"])
     return config["application"], key
 
 

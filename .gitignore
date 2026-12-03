@@ -72,3 +72,8 @@ claude-resume-session
 # BACnet/SC operational credentials - never commit private keys or certificates
 *.pem
 *.key
+
+# BACnet/SC CARI sample, samples/sc/cari.py
+samples/sc/*.pending
+cari-request.zip
+cari-response.zip

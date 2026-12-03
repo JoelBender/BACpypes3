@@ -69,6 +69,8 @@ In these samples the failover hub is a second hub device,
 | `direct-a.pem`, `direct-a-key.pem` | `sc-direct-a.json` | the accepting device's certificate and key |
 | `direct-b.pem`, `direct-b-key.pem` | `sc-direct-b.json` | the initiating device's certificate and key |
 | `make-certs.py` | | generates all of the PEM files and copies the certificates into the JSON files |
+| `cari.py` | | gets the certificates from a site CA instead, with CARI request and response files (Annex AA.2) |
+| `reference-comparison.md` | | how bacpypes3 differs from the Java BACnet/SC reference stack |
 
 ### How a JSON file describes a device
 
@@ -153,6 +155,60 @@ the File objects of each JSON file. The CA's private key is not kept, so every
 run replaces every certificate. TLS host name checking is off (the devices
 authenticate each other with their certificates and the CA), so the same
 certificates work wherever the hub runs.
+
+#### Certificates from a site CA
+
+On a real site the devices' certificates come from the site's certificate
+authority (CA). Annex AA.2 defines the file that goes to the CA and the one
+that comes back. It's the Certificate Authority Requirements Interchange
+(CARI) file, a zip file of a `cert1/` folder, sent by whatever means the site
+uses. `cari.py` makes the request for the sample devices, acts as a test CA,
+and installs the response:
+
+```bash
+python cari.py request              # writes cari-request.zip
+python cari.py sign cari-request.zip --new-ca   # the test CA, writes cari-response.zip
+python cari.py install cari-response.zip
+```
+
+- **request** generates a new private key and a certificate signing request
+  (CSR) for each device's secure-connect port. The CSR goes into the port's
+  certificate signing request File object (file,4) and into the request file
+  as `cert1/device-<instance>/port-<id>/csr-<name>.pem`, for example
+  `cert1/device-992/port-1/csr-sc-router-1.pem`. The CSR keeps the subject of
+  the device's current certificate. The routers get an empty `router/`
+  folder, and the two hub devices an empty `hub/` folder in their port
+  folder. The new key is kept as `<key file>.pending`, so the devices keep
+  working with their current certificates until the new ones are installed.
+  `--json` picks the devices, the default is all of them. `--include-keys`
+  also puts the private keys in the request file, which AA.2 allows, as
+  `key-<name>.pem`.
+- **sign** is a stand-in for the site CA. It writes the response file: the
+  request with an `opr-<name>.pem` certificate next to each CSR, the CA
+  certificate as `issuer/iss-1.pem`, `response-notes.txt`, and `errors.txt`
+  with a tab-separated line for each CSR it couldn't sign. Each certificate
+  has the device identity of Clause 17.3 as a Subject Alternative Name, made
+  from the folders: `bacnet://991`, `bacnet://992?router`,
+  `bacnet://990?hub`. bacpypes3 doesn't check it when it accepts a
+  connection, and by default Clause AB.7.4 doesn't allow that check.
+  `make-certs.py` doesn't keep its CA's private key, so the first `sign`
+  needs `--new-ca`. That writes `ca.pem` and `ca-key.pem`, which later runs
+  use. With a new CA, request and install every device, because the devices
+  only trust the CA in their issuer File objects.
+- **install** checks that each certificate is for the new private key and is
+  directly signed by one of the issuers (Clause AB.7.4.1). Then it copies the
+  certificate into the operational certificate File object (file,1),
+  `iss-1.pem` and `iss-2.pem` into the issuer File objects (file,2 and
+  file,3), and empties the CSR. It replaces the private key and the device's
+  PEM copy, and writes the issuers to `ca.pem`. A device whose CSR wasn't
+  signed is left as it is, with its pending key.
+
+To try your own CA, send it `cari-request.zip` and install the response it
+returns. Your CA has to sign the certificates *directly*, with no
+intermediate CA between them (Clause AB.7.4.1). If they have an extended key
+usage, it needs both serverAuth and clientAuth, because OpenSSL checks it. A
+device initiates connections, and a port with a hub function or a node switch
+also accepts them.
 
 ## Running the samples
 
