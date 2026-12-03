@@ -8,8 +8,9 @@ Clause 19.8.3.2 with a sample hub and node: the hub's application is
 "device A", it writes GENERATE_CSR_FILE to the node's Network Port, reads
 the CSR with AtomicReadFile, has it signed by a new CA, and writes the
 certificates with AtomicWriteFile, which sets Changes_Pending.  Then
-activate_changes() checks the certificate, swaps in the new key, and the
-node connects to the hub again with its new certificate.
+ReinitializeDevice ACTIVATE_CHANGES checks the certificate, swaps in the new
+key, and the node connects to the hub again with its new certificate.  The
+hub's own new issuer is activated with the activate_changes() API.
 """
 
 import asyncio
@@ -143,6 +144,11 @@ async def test_replace_operational_certificate(monkeypatch, samples, copy):
         with pytest.raises(CertificateError) as err:
             await node_app.activate_changes()
         assert err.value.errorCode == "unknownCertificateKey"
+
+        # the same from device A, a failed validation (Clause 16.4.1.3)
+        with pytest.raises(ErrorRejectAbortNack) as nack:
+            await hub_app.reinitialize_device(node, "activate-changes")
+        assert "invalid-configuration-data" in str(nack.value)
         assert node_port.changesPending
         assert node_link_layer.connector.ssl_context is old_context
 
@@ -156,9 +162,13 @@ async def test_replace_operational_certificate(monkeypatch, samples, copy):
         # 4. the operational certificate for the new key
         await write_file(hub_app, node, "file,1", certificate)
 
-        # 5. activate, the node reconnects with the new certificate
-        await node_app.activate_changes()
-        assert not node_port.changesPending
+        # 5. ReinitializeDevice ACTIVATE_CHANGES, the Result(+) comes back
+        # before the node reconnects with the new certificate
+        await hub_app.reinitialize_device(node, "activate-changes")
+        await wait_for(lambda: not node_port.changesPending, 5)
+        await wait_for(
+            lambda: node_link_layer.connector.ssl_context is not old_context, 5
+        )
         assert node_link_layer.connector.ssl_context is not old_context
         assert node_key.read_bytes() != old_key
         assert not (copy / "node-key.pem.pending").exists()

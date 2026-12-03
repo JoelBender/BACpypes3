@@ -14,7 +14,7 @@ import uuid
 from functools import partial
 from typing import TYPE_CHECKING
 from typing import Any as _Any
-from typing import Callable, Dict, List, Optional, Set, Tuple, Union, cast
+from typing import Awaitable, Callable, Dict, List, Optional, Set, Tuple, Union, cast
 
 # for computing protocol services supported
 from .apdu import (
@@ -78,7 +78,11 @@ from .service.cov import ChangeOfValueServices
 from .settings import settings
 
 # basic services
-from .service.device import WhoHasIHaveServices, WhoIsIAmServices
+from .service.device import (
+    ReinitializeDeviceServices,
+    WhoHasIHaveServices,
+    WhoIsIAmServices,
+)
 from .service.file import FileServices
 from .service.object import (
     ReadRangeServices,
@@ -302,6 +306,7 @@ class Application(
     ReadRangeServices,
     ChangeOfValueServices,
     FileServices,
+    ReinitializeDeviceServices,
 ):
     _debug: Callable[..., None]
     _warning: Callable[..., None]
@@ -1079,14 +1084,28 @@ class Application(
         certificate or new issuer certificates: the operational certificate
         is checked against the new private key from GENERATE_CSR_FILE, if
         there is one, and the one in use (Clause 12.56), a failed check
-        raises an ExecutionError with the SECURITY error class and nothing
-        changes.  Otherwise the new key replaces the one in use, and the
-        connections are re-established with the new credentials (Clause
-        AB.7.4.1.3).
+        raises an ExecutionError with the SECURITY error class.  Every port
+        is checked before any of them changes.  Then the new key replaces
+        the one in use, and the connections are re-established with the new
+        credentials (Clause AB.7.4.1.3).
         """
         if _debug:
             Application._debug("activate_changes")
 
+        for apply in self.prepare_changes():
+            await apply()
+
+    def prepare_changes(self) -> List[Callable[[], Awaitable[None]]]:
+        """
+        Check the pending changes of the network ports, raising an
+        ExecutionError if they can't be activated, and return a function
+        for each port that activates them.  Nothing changes until they are
+        called, ReinitializeDevice calls them after its Result(+) is sent.
+        """
+        if _debug:
+            Application._debug("prepare_changes")
+
+        changes: List[Callable[[], Awaitable[None]]] = []
         for objid, link_layer in list(self.link_layers.items()):
             obj = self.objectIdentifier.get(objid, None)
             if (obj is None) or (not obj.changesPending):
@@ -1094,20 +1113,27 @@ class Application(
             if (obj.networkType == NetworkType.secureConnect) and getattr(
                 obj, "_sc_private_key", None
             ):
-                await self._sc_activate_changes(obj, link_layer)
+                changes.append(self._sc_prepare_changes(obj, link_layer))
+        return changes
 
-    async def _sc_activate_changes(
+    def _sc_prepare_changes(
         self, obj: NetworkPortObject, link_layer: _Any
-    ) -> None:
+    ) -> Callable[[], Awaitable[None]]:
+        """Check the certificates of a secure-connect port and build the new
+        SSL contexts, return the function that uses them."""
         from .sc import certificate as sc_certificate
 
-        certificate = self._sc_file_data(
-            obj.operationalCertificateFile, "operationalCertificateFile"
-        )
-        issuers = [
-            self._sc_file_data(objid, "issuerCertificateFiles")
-            for objid in (obj.issuerCertificateFiles or [])
-        ]
+        try:
+            certificate = self._sc_file_data(
+                obj.operationalCertificateFile, "operationalCertificateFile"
+            )
+            issuers = [
+                self._sc_file_data(objid, "issuerCertificateFiles")
+                for objid in (obj.issuerCertificateFiles or [])
+            ]
+        except RuntimeError as err:
+            Application._warning("%s: %s", obj.objectIdentifier, err)
+            raise ExecutionError("property", "invalidConfigurationData") from err
 
         # the new key from GENERATE_CSR_FILE, if there is one, then the one
         # in use
@@ -1140,12 +1166,16 @@ class Application(
             Application._warning("%s: %s", obj.objectIdentifier, err)
             raise ExecutionError("security", "certificateInvalid") from err
 
-        if index == 0:
-            os.replace(key_path, private_key)
-        obj._sc_active_certificate = certificate
-        obj.changesPending = False
+        async def apply() -> None:
+            if _debug:
+                Application._debug("activate %r", obj.objectIdentifier)
+            if index == 0:
+                os.replace(key_path, private_key)
+            obj._sc_active_certificate = certificate
+            obj.changesPending = False
+            await link_layer.restart(ssl_context, server_ssl_context)
 
-        await link_layer.restart(ssl_context, server_ssl_context)
+        return apply
 
     def _sc_file_data(self, objid: ObjectIdentifier, property_name: str) -> bytes:
         """The data of a local File object referenced by a network port."""

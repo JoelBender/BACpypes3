@@ -235,19 +235,27 @@ replacing:
    certificates into file,2 and file,3, with AtomicWriteFile. To replace
    the whole file, first write File_Size 0. Writing these File objects sets
    the port's Changes_Pending property.
-4. The device activates the changes, see below. It checks the certificate
-   against the pending key, then the current key. It must also be directly
-   signed by one of the issuers and valid now. If a check fails, nothing
-   changes, and an error with the SECURITY class names the check that
-   failed. Otherwise the new key replaces the one in use, and every
+4. Device A sends ReinitializeDevice with ACTIVATE_CHANGES
+   (`await app.reinitialize_device(address, "activate-changes")`). The
+   device checks the certificate against the pending key, then the current
+   key. It must also be directly signed by one of the issuers and valid
+   now. If a check fails, nothing changes and the request fails with
+   PROPERTY / INVALID_CONFIGURATION_DATA (Clause 16.4). Otherwise the device
+   answers first, then the new key replaces the one in use, and every
    connection of the port is re-established with the new certificate
    (Clause AB.7.4.1.3).
 
-The spec activates changes with ReinitializeDevice (ACTIVATE_CHANGES or
-WARMSTART), which bacpypes3 doesn't connect to this yet. For now, the
-application calls `await app.activate_changes()`. A port that trusts the new
-CA needs it in an issuer File object before the devices switch to
-certificates from that CA. Do the hubs first, as
+An application can also activate its own changes with
+`await app.activate_changes()`. That raises an error with the SECURITY class
+that names the check that failed. bacpypes3 supports only ACTIVATE_CHANGES.
+COLDSTART, WARMSTART and the backup and restore states return SERVICES /
+OPTIONAL_FUNCTIONALITY_NOT_SUPPORTED. While a Network Port command is in
+progress the request returns DEVICE / CONFIGURATION_IN_PROGRESS. When the
+device object has a `_reinitialize_password` attribute, the request needs
+that password, like `_dcc_password` for DeviceCommunicationControl.
+
+A port that trusts the new CA needs it in an issuer File object before the
+devices switch to certificates from that CA. Do the hubs first, as
 `tests/test_sc/test_certificate_management.py` does.
 
 GENERATE_CSR_FILE is supported when the certificates are in File objects,
