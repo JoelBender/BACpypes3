@@ -10,7 +10,7 @@ import enum
 import uuid
 import websockets
 
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from ..debugging import ModuleLogger, bacpypes_debugging
 
@@ -50,531 +50,6 @@ from .tls import check_directly_signed, require_wss
 # some debugging
 _debug = 0
 _log = ModuleLogger(globals())
-
-
-if TYPE_CHECKING:
-    WebSocketQueue = asyncio.Queue[PDU]
-else:
-    WebSocketQueue = asyncio.Queue
-
-
-@bacpypes_debugging
-class WebSocketClient(Server[PDU]):
-    """
-    This generic WebSocket client attempts to establish and maintain a
-    connection to a server.  It is subclassed for direct connect and hub
-    connections.
-    """
-
-    _debug: Callable[..., None]
-    _exception: Callable[..., None]
-
-    uri: str
-    kwargs: Any
-
-    def __init__(self, switch: "SCNodeSwitch", uri: str, **kwargs: Any) -> None:
-        if _debug:
-            WebSocketClient._debug("__init__ %r %r %r", switch, uri, kwargs)
-
-        self.switch = switch
-        self.uri = uri
-        self.kwargs = kwargs
-
-        # EOF is set when processing is complete
-        self.eof = asyncio.Event()
-
-        # set the stop event to stop the task, wait for EOF to be done
-        self.stop = asyncio.Event()
-        self.stop.clear()
-
-        # create a task for the connection
-        # self.websocket_task = asyncio.create_task(self.websocket_loop())
-
-        # create the task and save it so it can be canceled
-        self.client_task = asyncio.ensure_future(self.websocket_loop())
-        if _debug:
-            SCNodeSwitch._debug("    - client_task: %r", self.client_task)
-
-        # queue for outbound messages
-        self.outgoing: WebSocketQueue = asyncio.Queue()
-
-    async def indication(self, pdu: PDU) -> None:
-        if _debug:
-            WebSocketClient._debug("indication %r", pdu)
-
-        # transfer the PDU to the outgoing queue
-        await self.outgoing.put(pdu.pduData)
-
-    async def websocket_loop(self) -> None:
-        """The websocket_loop runs as a task opening and maintaining a
-        connection to the server.  It waits for incoming messages and sends
-        them up the stack, for downstream messages and sends them to the server,
-        or for the stop event to be set.
-        """
-        if _debug:
-            WebSocketClient._debug("websocket_loop")
-
-        # loop around making new connections if necessary
-        while True:
-            try:
-                if _debug:
-                    WebSocketClient._debug("    - connection attempt")
-
-                async with websockets.connect(self.uri, **self.kwargs) as websocket:
-                    if _debug:
-                        WebSocketClient._debug("    - connected: %r", websocket)
-
-                    # loop around sending and receiving PDUs (bytes)
-                    while True:
-                        incoming: asyncio.Future = asyncio.ensure_future(
-                            websocket.recv()
-                        )
-                        outgoing: asyncio.Future = asyncio.ensure_future(
-                            self.outgoing.get()
-                        )
-
-                        stop_wait: asyncio.Future = asyncio.ensure_future(
-                            self.stop.wait()
-                        )
-
-                        if _debug:
-                            WebSocketClient._debug("    - waiting")
-                        done, pending = await asyncio.wait(
-                            [incoming, outgoing, stop_wait],
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-
-                        # cancel pending tasks to avoid leaking them
-                        for task in pending:
-                            task.cancel()
-
-                        # send incoming messages up the stack
-                        if incoming in done:
-                            try:
-                                pdu = incoming.result()
-                                if _debug:
-                                    WebSocketClient._debug("    - incoming: %r", pdu)
-                            except websockets.ConnectionClosedOK:
-                                if _debug:
-                                    WebSocketClient._debug("    - connection closed")
-                                break
-                            else:
-                                await self.switch.confirmation(PDU(pdu, source=self))
-
-                        # send downsteam messages to the server, None means stop
-                        if outgoing in done:
-                            try:
-                                pdu = outgoing.result()
-                                if _debug:
-                                    WebSocketClient._debug("    - outgoing: %r", pdu)
-                                if pdu is None:
-                                    self.stop.set()
-                                else:
-                                    await websocket.send(pdu)
-                            except websockets.ConnectionClosedOK:
-                                if _debug:
-                                    WebSocketClient._debug("    - connection closed")
-                                break
-
-                        if self.stop.is_set():
-                            if _debug:
-                                WebSocketClient._debug("    - stopping")
-                            break
-
-            except asyncio.CancelledError:
-                _log.warning("websocket_loop canceled")
-                break
-            except websockets.exceptions.ConnectionClosedOK:
-                if _debug:
-                    WebSocketClient._debug("    - connection closed")
-                _log.warning("websocket_loop connection closed")
-            except ConnectionRefusedError:
-                _log.warning("websocket_loop connection refused")
-                if None in self.outgoing._queue:  # type: ignore[attr-defined]
-                    self.stop.set()
-                else:
-                    await asyncio.sleep(5.0)
-            # except Exception as err:
-            #     _log.warning("websocket_loop exception: {!r}".format(err))
-            #     for filename, lineno, fn, _ in traceback.extract_stack()[:-1]:
-            #         _log.warning("    %-20s  %s:%s", fn, filename.split('/')[-1], lineno)
-
-            # if an EOF was received, do not try to reconnect
-            if self.stop.is_set():
-                break
-
-        # we're all done
-        self.eof.set()
-
-    async def close(self):
-        if _debug:
-            WebSocketClient._debug("close")
-
-        # tell the loop to stop, the connection is closed when the websocket
-        # context exits
-        self.stop.set()
-        if _debug:
-            WebSocketClient._debug("    - stop is set")
-
-        # wait for the end-of-file event
-        await self.eof.wait()
-        if _debug:
-            WebSocketClient._debug("   - eof: %r", self.eof)
-
-
-@bacpypes_debugging
-class SCDirectConnectClient(WebSocketClient):
-    """
-    This is the initiating side of a direct connection.
-    """
-
-    _debug: Callable[..., None]
-    _exception: Callable[..., None]
-
-    def __init__(self, switch: "SCNodeSwitch", uri: str, **kwargs: Any) -> None:
-        if _debug:
-            SCDirectConnectClient._debug("__init__")
-        WebSocketClient.__init__(
-            self,
-            switch,
-            uri,
-            subprotocols=[websockets.Subprotocol("dc.bsc.bacnet.org")],
-            **kwargs,
-        )
-
-
-@bacpypes_debugging
-class SCHubClient(WebSocketClient):
-    """
-    This is the initiating side of a hub connection.
-    """
-
-    _debug: Callable[..., None]
-    _exception: Callable[..., None]
-
-    def __init__(self, switch: "SCNodeSwitch", uri: str, **kwargs: Any) -> None:
-        if _debug:
-            SCHubClient._debug("__init__")
-        WebSocketClient.__init__(
-            self,
-            switch,
-            uri,
-            subprotocols=[websockets.Subprotocol("hub.bsc.bacnet.org")],
-            **kwargs,
-        )
-
-
-@bacpypes_debugging
-class WebSocketServer:
-    _debug: Callable[..., None]
-    _exception: Callable[..., None]
-
-    def __init__(self, switch: "SCNodeSwitch", websocket, path) -> None:
-        if _debug:
-            WebSocketServer._debug("__init__ %r %r %r", switch, websocket, path)
-
-        self.switch = switch
-        self.websocket = websocket
-        self.path = path
-
-        # EOF is set when processing is complete
-        self.eof = asyncio.Event()
-
-        # set the stop event to stop the task, wait for EOF to be done
-        self.stop = asyncio.Event()
-        self.stop.clear()
-        self.websocket_task = asyncio.create_task(self.websocket_loop())
-
-        self.outgoing: WebSocketQueue = asyncio.Queue()
-
-    async def indication(self, pdu: PDU) -> None:
-        if _debug:
-            WebSocketServer._debug("indication %r", pdu)
-
-        # transfer the PDU to the outgoing queue
-        await self.outgoing.put(pdu.pduData)
-
-    async def websocket_loop(self) -> None:
-        """The websocket_loop runs as a task opening and maintaining a
-        connection to the server.  It waits for incoming messages and sends
-        them up the stack, for downstream messages and sends them to the server,
-        or for the stop event to be set.
-        """
-        if _debug:
-            WebSocketServer._debug("websocket_loop")
-
-        # loop around sending and receiving PDUs (bytes)
-        while True:
-            try:
-                incoming: asyncio.Future = asyncio.ensure_future(self.websocket.recv())
-                outgoing: asyncio.Future = asyncio.ensure_future(self.outgoing.get())
-                stop_wait: asyncio.Future = asyncio.ensure_future(self.stop.wait())
-                done, pending = await asyncio.wait(
-                    [incoming, outgoing, stop_wait],
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-
-                # cancel pending tasks to avoid leaking them
-                for task in pending:
-                    task.cancel()
-
-                # send incoming messages up the stack
-                if incoming in done:
-                    try:
-                        pdu = incoming.result()
-                        if _debug:
-                            WebSocketServer._debug("    - incoming: %r", pdu)
-
-                        await self.switch.confirmation(PDU(pdu, source=self))
-                    except websockets.ConnectionClosedOK:
-                        if _debug:
-                            WebSocketServer._debug("    - connection closed")
-                        break
-
-                # send downsteam messages to the server, None means stop
-                if outgoing in done:
-                    try:
-                        pdu = outgoing.result()
-                        if _debug:
-                            WebSocketServer._debug("    - outgoing: %r", pdu)
-                        if pdu is None:
-                            self.stop.set()
-                        else:
-                            await self.websocket.send(pdu)
-                    except websockets.ConnectionClosedOK:
-                        if _debug:
-                            WebSocketServer._debug("    - connection closed")
-                        break
-
-                if self.stop.is_set():
-                    if _debug:
-                        WebSocketServer._debug("    - stopping")
-                    break
-
-            except asyncio.CancelledError:
-                WebSocketServer._exception("websocket_loop canceled")
-                break
-            except websockets.exceptions.ConnectionClosedOK:
-                if _debug:
-                    WebSocketServer._debug("    - connection closed")
-                WebSocketServer._exception("websocket_loop connection closed")
-                break
-            # except Exception as err:
-            #     _log.warning("websocket_loop exception: {!r}".format(err))
-            #     for filename, lineno, fn, _ in traceback.extract_stack()[:-1]:
-            #         _log.warning("    %-20s  %s:%s", fn, filename.split('/')[-1], lineno)
-
-            # if an EOF was received, do not try to reconnect
-            if self.stop.is_set():
-                break
-
-        # normal close
-        await self.websocket.close()
-        if _debug:
-            WebSocketServer._debug("    - loop finished")
-
-        # we're all done
-        self.eof.set()
-
-    async def close(self):
-        if _debug:
-            WebSocketServer._debug("close")
-
-        self.stop.set()
-        if _debug:
-            WebSocketServer._debug("    - stop is set")
-
-        await self.eof.wait()
-        if _debug:
-            WebSocketServer._debug("   - eof: %r", self.eof)
-
-
-@bacpypes_debugging
-class SCDirectConnectServer(WebSocketServer):
-    """
-    This is the listening side of a direct connection for a specific client.
-    """
-
-    pass
-
-
-@bacpypes_debugging
-class SCHubServer(WebSocketServer):
-    """
-    This is the listening side of a hub connection for a specific client.
-    """
-
-    pass
-
-
-@bacpypes_debugging
-class SCServiceAccessPoint(ServiceAccessPoint):
-    """
-    This Service Access Point interface is shared with both the direct connect
-    and hub service access points and provides the registration list for the
-    connect peers and hub clients.
-    """
-
-    _debug: Callable[..., None]
-    connected_servers: Set[WebSocketServer]
-
-    def __init__(self) -> None:
-        if _debug:
-            SCServiceAccessPoint._debug("__init__")
-        super().__init__()
-
-        # no connected servers
-        self.connected_servers = set()
-
-    async def register(self, server: WebSocketServer) -> None:
-        if _debug:
-            SCServiceAccessPoint._debug("register %r", server)
-
-        # add it to the set of connected servers
-        self.connected_servers.add(server)
-
-    async def unregister(self, server: WebSocketServer) -> None:
-        if _debug:
-            SCServiceAccessPoint._debug("unregister %r", server)
-
-        # remove it from the set of connected servers
-        self.connected_servers.remove(server)
-
-
-@bacpypes_debugging
-class SCDirectConnectServiceAccessPoint(SCServiceAccessPoint):
-    pass
-
-
-@bacpypes_debugging
-class SCHubServiceAccessPoint(SCServiceAccessPoint):
-    pass
-
-
-@bacpypes_debugging
-class SCNodeSwitch(Server[PDU]):
-    _debug: Callable[..., None]
-    _exception: Callable[..., None]
-
-    host: str
-    port: int
-    server_task: Optional[asyncio.Future]
-
-    def __init__(
-        self,
-        host: str = "localhost",
-        port: int = 8765,
-        dc_support: bool = False,
-        hub_support: bool = False,
-    ) -> None:
-        if _debug:
-            SCNodeSwitch._debug("__init__")
-        super().__init__()
-
-        self.host = host
-        self.port = port
-
-        # create the service access points
-        self.dc_sap = SCDirectConnectServiceAccessPoint()
-        self.hub_sap = SCHubServiceAccessPoint()
-
-        subprotocols: List[websockets.Subprotocol] = []
-        if dc_support:  # will this support incoming direct connections
-            subprotocols.append(websockets.Subprotocol("dc.bsc.bacnet.org"))
-        if hub_support:  # will this support incoming hub connections
-            subprotocols.append(websockets.Subprotocol("hub.bsc.bacnet.org"))
-
-        if not subprotocols:
-            self.server_task = None
-        else:
-            # this function will be turned into a task
-            start_server = websockets.serve(
-                self.dispatcher,
-                host,
-                port,
-                subprotocols=subprotocols,
-            )
-            if _debug:
-                SCNodeSwitch._debug("    - start_server: %r", start_server)
-
-            # create the task and save it so it can be canceled
-            self.server_task = asyncio.ensure_future(start_server)
-            if _debug:
-                SCNodeSwitch._debug("    - server_task: %r", self.server_task)
-
-    async def dispatcher(self, websocket, path) -> None:
-        if _debug:
-            SCNodeSwitch._debug(
-                "dispatcher %r %r %r", websocket, websocket.subprotocol, path
-            )
-
-        client_sap: SCServiceAccessPoint
-        client_server: WebSocketServer
-
-        if websocket.subprotocol == "dc.bsc.bacnet.org":
-            client_sap = self.dc_sap
-            client_server = SCDirectConnectServer(self, websocket, path)
-
-        elif websocket.subprotocol == "hub.bsc.bacnet.org":
-            client_sap = self.hub_sap
-            client_server = SCHubServer(self, websocket, path)
-
-        else:
-            await websocket.close(code=1002)
-            return
-
-        # register the server to its service access point
-        await client_sap.register(client_server)
-
-        # wait for the server to do its thing
-        await client_server.eof.wait()
-
-        # unregister the server from its service access point
-        await client_sap.unregister(client_server)
-
-    async def indication(self, pdu: PDU) -> None:
-        """
-        Downstream messages from the network layer.
-        """
-        if _debug:
-            SCNodeSwitch._debug("indication %r", pdu)
-        assert isinstance(pdu.pduDestination, (WebSocketClient, WebSocketServer))
-
-        # transfer the PDU to the client/server
-        await pdu.pduDestination.indication(pdu)
-
-    async def confirmation(self, pdu: PDU) -> None:
-        """
-        Upstream messages from one of the clients or servers.
-        """
-        if _debug:
-            SCNodeSwitch._debug("confirmation %r", pdu)
-
-        # send the message upstream
-        await self.response(pdu)
-
-    def connect_to_device(self, uri: str) -> SCDirectConnectClient:
-        """
-        Initiate a connection to another device.
-        """
-        return SCDirectConnectClient(self, uri)
-
-    def connect_to_hub(self, uri: str) -> SCHubClient:
-        """
-        Initiate a connection to a hub.
-        """
-        return SCHubClient(self, uri)
-
-    async def close(self) -> None:
-        """
-        This should shutdown all of the clients and servers.
-        """
-        if _debug:
-            SCNodeSwitch._debug("close")
-
-        # cancel the server task
-        if self.server_task:
-            self.server_task.cancel()
 
 
 @bacpypes_debugging
@@ -782,6 +257,29 @@ WEBSOCKET_CLOSE_POLICY_VIOLATION = 1008
 # are discarded rather than ending the connection (Clause AB.7.5.3)
 WEBSOCKET_MAX_MESSAGE_SIZE = 1 << 20
 
+# the error code for a received WebSocket close status code (Clause AB.7.5.5)
+WEBSOCKET_CLOSE_ERROR_CODES = {
+    1000: ErrorCode.websocketClosedByPeer,
+    1001: ErrorCode.websocketEndpointLeaves,
+    1002: ErrorCode.websocketProtocolError,
+    1003: ErrorCode.websocketDataNotAccepted,
+    1006: ErrorCode.websocketClosedAbnormally,
+    1007: ErrorCode.websocketDataInconsistent,
+    1008: ErrorCode.websocketDataAgainstPolicy,
+    1009: ErrorCode.websocketFrameTooLong,
+    1010: ErrorCode.websocketExtensionMissing,
+    1011: ErrorCode.websocketRequestUnavailable,
+}
+
+
+def websocket_close_error(code: Optional[int]) -> int:
+    """The error code for a WebSocket close status code, no code received is
+    an abnormal closure (Clause AB.7.5.5)."""
+    if code is None:
+        code = 1006
+    return WEBSOCKET_CLOSE_ERROR_CODES.get(code, ErrorCode.websocketError)
+
+
 # hub connector states, matching the BACnetSCHubConnectorState enumeration
 # and the 'Hub Connection Status' of an Advertisement (Clause AB.2.8)
 HUB_CONNECTOR_NO_CONNECTION = 0
@@ -837,6 +335,12 @@ class RawHeader:
     # cut off and cannot be read
     is_broadcast: Optional[bool]
 
+    # the 'Destination Virtual Address' if present and complete, and where
+    # the header options and payload start, so a hub can rewrite the
+    # addresses and forward the rest unaltered (Clauses AB.3.1.3, AB.5.3)
+    destination: Optional[bytes]
+    rest_offset: int
+
     def __init__(self, data: bytes) -> None:
         self.function = data[0]
         self.control_flags = data[1]
@@ -853,16 +357,158 @@ class RawHeader:
             offset += 6
 
         self.is_broadcast = False
+        self.destination = None
         if self.control_flags & 0x04:
             destination = bytes(data[offset : offset + 6])
             if len(destination) == 6:
+                self.destination = destination
                 self.is_broadcast = destination == SecureConnectAddress.local_broadcast
             else:
                 self.is_broadcast = None
+            offset += 6
+
+        self.rest_offset = offset
 
 
 @bacpypes_debugging
-class SCHubConnector(Server[PDU]):
+class BVLCPeer:
+    """
+    The checks and answers common to both ends of a BACnet/SC connection, the
+    hub connector (initiating peer) and the hub function's connections
+    (accepting peers): decoding, the Clause AB.3.1.4 and AB.3.1.5 checks of a
+    received message, and the BVLC-Result NAKs.  A subclass provides _send().
+    """
+
+    _debug: Callable[..., None]
+    _warning: Callable[..., None]
+
+    async def _send(self, lpdu: LPDU) -> None:
+        raise NotImplementedError("_send")
+
+    @staticmethod
+    def _decode(data: bytes) -> LPDU:
+        pdu = PDU(data)
+        lpci = LPCI.decode(pdu)
+        lpdu = pdu_types[lpci.bvlcFunction].decode(pdu)
+        LPCI.update(lpdu, lpci)
+        return lpdu
+
+    async def _decode_message(
+        self, data: bytes, header: RawHeader
+    ) -> Optional[Tuple[LPDU, int]]:
+        """Decode a received message, return it and the number of octets left
+        over, or reject it and return None (Clause AB.3.1.5)."""
+        pdu = PDU(bytes(data))
+        try:
+            lpci = LPCI.decode(pdu)
+            lpdu_class = pdu_types.get(lpci.bvlcFunction)
+            if lpdu_class is None:
+                raise BVLCDecodingError(
+                    f"unknown BVLC function {lpci.bvlcFunction}",
+                    ErrorCode.bvlcFunctionUnknown,
+                )
+            lpdu = lpdu_class.decode(pdu)
+            LPCI.update(lpdu, lpci)
+        except BVLCDecodingError as err:
+            await self._reject(header, err.error_code, str(err))
+            return None
+        except DecodingError as err:
+            await self._reject(header, ErrorCode.messageIncomplete, str(err))
+            return None
+
+        return lpdu, len(pdu.pduData)
+
+    async def _validate(self, lpdu: LPDU, header: RawHeader, leftover: int) -> bool:
+        """Check a decoded message, reject it and return False when it is not
+        acceptable (Clauses AB.3.1.4 and AB.3.1.5)."""
+        function = lpdu.bvlcFunction
+        if lpdu.bvlcControlFlags & 0xF0:
+            error_code, reason = ErrorCode.parameterOutOfRange, "reserved control flags"
+        elif lpdu.bvlcDataOptions and function != LPCI.encapsulatedNPDU:
+            error_code, reason = (
+                ErrorCode.parameterOutOfRange,
+                "unexpected data options",
+            )
+        elif (function in CONNECTION_FUNCTIONS) and (
+            (lpdu.bvlcOriginatingVirtualAddress is not None)
+            or (lpdu.bvlcDestinationVirtualAddress is not None)
+        ):
+            error_code, reason = ErrorCode.parameterOutOfRange, "unexpected VMAC"
+        elif leftover:
+            error_code, reason = ErrorCode.unexpectedData, f"{leftover} extra octets"
+        elif (function == LPCI.encapsulatedNPDU) and (not lpdu.pduData):
+            error_code, reason = ErrorCode.payloadExpected, "no NPDU"
+        elif isinstance(lpdu, Advertisement) and (
+            (lpdu.hub_connection_status > 2) or (lpdu.accept_direct_connections > 1)
+        ):
+            error_code, reason = ErrorCode.parameterOutOfRange, "advertisement value"
+        else:
+            # no destination options are supported, those that must be
+            # understood make the message unusable, the BVLL entity checks
+            # Encapsulated-NPDU messages itself (Clause AB.3.1.4)
+            if function != LPCI.encapsulatedNPDU:
+                for option in lpdu.bvlcDestinationOptions:
+                    if option.must_understand:
+                        await self._reject(
+                            header,
+                            ErrorCode.headerNotUnderstood,
+                            f"header option type {option.option_type}",
+                            option.header_marker,
+                        )
+                        return False
+            return True
+
+        await self._reject(header, error_code, reason)
+        return False
+
+    async def _reject(
+        self,
+        header: RawHeader,
+        error_code: int,
+        reason: str,
+        error_header_marker: int = 0,
+    ) -> None:
+        """Discard a message that is in error and answer it with a NAK when
+        that is allowed (Clause AB.3.1.5)."""
+        BVLCPeer._warning(
+            "BVLC message %d (function %d) discarded, %s: %s",
+            header.message_id,
+            header.function,
+            ErrorCode(error_code),
+            reason,
+        )
+        await self._nak(header, error_code, error_header_marker)
+
+    async def _nak(
+        self, header: RawHeader, error_code: int, error_header_marker: int = 0
+    ) -> None:
+        """Send a BVLC-Result NAK, but never for a broadcast, a response
+        message, or when the originating node cannot be determined (Clauses
+        AB.2, AB.3.1.1 and AB.3.1.2)."""
+        if (
+            (header.function in RESPONSE_FUNCTIONS)
+            or (header.is_broadcast is not False)
+            or (not header.addressable)
+        ):
+            return
+
+        nak = Result(
+            result_function=header.function,
+            result_code=0x01,
+            error_header_marker=error_header_marker,
+            error_class=ErrorClass.communication,
+            error_code=error_code,
+        )
+        nak.bvlcMessageID = header.message_id
+        if header.origin is not None:
+            nak.bvlcDestinationVirtualAddress = VirtualAddress(header.origin)
+        if _debug:
+            BVLCPeer._debug("    - nak: %r", nak)
+        await self._send(nak)
+
+
+@bacpypes_debugging
+class SCHubConnector(BVLCPeer, Server[PDU]):
     """
     BACnet/SC hub connector (see Clauses AB.1.1.2 and AB.5).
 
@@ -984,14 +630,6 @@ class SCHubConnector(Server[PDU]):
         data = lpdu.encode().pduData
         await conn.send(bytes(data))
 
-    @staticmethod
-    def _decode(data: bytes) -> LPDU:
-        pdu = PDU(data)
-        lpci = LPCI.decode(pdu)
-        lpdu = pdu_types[lpci.bvlcFunction].decode(pdu)
-        LPCI.update(lpdu, lpci)
-        return lpdu
-
     #
     #   timers
     #
@@ -1108,23 +746,10 @@ class SCHubConnector(Server[PDU]):
             )
             return
 
-        pdu = PDU(bytes(data))
-        try:
-            lpci = LPCI.decode(pdu)
-            lpdu_class = pdu_types.get(lpci.bvlcFunction)
-            if lpdu_class is None:
-                raise BVLCDecodingError(
-                    f"unknown BVLC function {lpci.bvlcFunction}",
-                    ErrorCode.bvlcFunctionUnknown,
-                )
-            lpdu = lpdu_class.decode(pdu)
-            LPCI.update(lpdu, lpci)
-        except BVLCDecodingError as err:
-            await self._reject(header, err.error_code, str(err))
+        decoded = await self._decode_message(data, header)
+        if decoded is None:
             return
-        except DecodingError as err:
-            await self._reject(header, ErrorCode.messageIncomplete, str(err))
-            return
+        lpdu, leftover = decoded
         if _debug:
             SCHubConnector._debug("_fsm_message %r", lpdu)
 
@@ -1140,7 +765,7 @@ class SCHubConnector(Server[PDU]):
                 SCHubConnector._debug("    - not for this node, dropped")
             return
 
-        if not await self._validate(lpdu, header, len(pdu.pduData)):
+        if not await self._validate(lpdu, header, leftover):
             return
 
         if isinstance(lpdu, EncapsulatedNPDU):
@@ -1169,94 +794,6 @@ class SCHubConnector(Server[PDU]):
             # are not expected, dropping them is a local matter (AB.2.16)
             if _debug:
                 SCHubConnector._debug("    - unhandled: %r", lpdu)
-
-    async def _validate(self, lpdu: LPDU, header: RawHeader, leftover: int) -> bool:
-        """Check a decoded message, reject it and return False when it is not
-        acceptable (Clauses AB.3.1.4 and AB.3.1.5)."""
-        function = lpdu.bvlcFunction
-        if lpdu.bvlcControlFlags & 0xF0:
-            error_code, reason = ErrorCode.parameterOutOfRange, "reserved control flags"
-        elif lpdu.bvlcDataOptions and function != LPCI.encapsulatedNPDU:
-            error_code, reason = (
-                ErrorCode.parameterOutOfRange,
-                "unexpected data options",
-            )
-        elif (function in CONNECTION_FUNCTIONS) and (
-            (lpdu.bvlcOriginatingVirtualAddress is not None)
-            or (lpdu.bvlcDestinationVirtualAddress is not None)
-        ):
-            error_code, reason = ErrorCode.parameterOutOfRange, "unexpected VMAC"
-        elif leftover:
-            error_code, reason = ErrorCode.unexpectedData, f"{leftover} extra octets"
-        elif (function == LPCI.encapsulatedNPDU) and (not lpdu.pduData):
-            error_code, reason = ErrorCode.payloadExpected, "no NPDU"
-        elif isinstance(lpdu, Advertisement) and (
-            (lpdu.hub_connection_status > 2) or (lpdu.accept_direct_connections > 1)
-        ):
-            error_code, reason = ErrorCode.parameterOutOfRange, "advertisement value"
-        else:
-            # no destination options are supported, those that must be
-            # understood make the message unusable, the BVLL entity checks
-            # Encapsulated-NPDU messages itself (Clause AB.3.1.4)
-            if function != LPCI.encapsulatedNPDU:
-                for option in lpdu.bvlcDestinationOptions:
-                    if option.must_understand:
-                        await self._reject(
-                            header,
-                            ErrorCode.headerNotUnderstood,
-                            f"header option type {option.option_type}",
-                            option.header_marker,
-                        )
-                        return False
-            return True
-
-        await self._reject(header, error_code, reason)
-        return False
-
-    async def _reject(
-        self,
-        header: RawHeader,
-        error_code: int,
-        reason: str,
-        error_header_marker: int = 0,
-    ) -> None:
-        """Discard a message that is in error and answer it with a NAK when
-        that is allowed (Clause AB.3.1.5)."""
-        SCHubConnector._warning(
-            "BVLC message %d (function %d) discarded, %s: %s",
-            header.message_id,
-            header.function,
-            ErrorCode(error_code),
-            reason,
-        )
-        await self._nak(header, error_code, error_header_marker)
-
-    async def _nak(
-        self, header: RawHeader, error_code: int, error_header_marker: int = 0
-    ) -> None:
-        """Send a BVLC-Result NAK, but never for a broadcast, a response
-        message, or when the originating node cannot be determined (Clauses
-        AB.2, AB.3.1.1 and AB.3.1.2)."""
-        if (
-            (header.function in RESPONSE_FUNCTIONS)
-            or (header.is_broadcast is not False)
-            or (not header.addressable)
-        ):
-            return
-
-        nak = Result(
-            result_function=header.function,
-            result_code=0x01,
-            error_header_marker=error_header_marker,
-            error_class=ErrorClass.communication,
-            error_code=error_code,
-        )
-        nak.bvlcMessageID = header.message_id
-        if header.origin is not None:
-            nak.bvlcDestinationVirtualAddress = VirtualAddress(header.origin)
-        if _debug:
-            SCHubConnector._debug("    - nak: %r", nak)
-        await self._send(nak)
 
     async def _forward_npdu(self, data: bytes) -> None:
         """Pass a valid Encapsulated-NPDU up the stack once the connection is

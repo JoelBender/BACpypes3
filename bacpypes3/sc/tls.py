@@ -34,8 +34,10 @@ operational certificates should carry both, or no extended key usage at all.
 
 from __future__ import annotations
 
+import os
 import ssl
-from typing import Any
+import tempfile
+from typing import Any, Sequence
 from urllib.parse import urlparse
 
 from ..debugging import ModuleLogger, bacpypes_debugging
@@ -178,5 +180,54 @@ def create_ssl_context(
 
     # this node's operational certificate and matching private key
     context.load_cert_chain(certfile=operational_certificate, keyfile=private_key)
+
+    return context
+
+
+@bacpypes_debugging
+def create_ssl_context_from_pem(
+    operational_certificate: bytes,
+    private_key: str,
+    issuer_certificates: Sequence[bytes],
+    *,
+    server_side: bool = False,
+) -> ssl.SSLContext:
+    """Build an SSL context for a BACnet/SC connection from the contents of
+    the File objects referenced by a Network Port (Clause 12.56): the PEM
+    operational certificate and the PEM issuer certificates, empty ones are
+    skipped.  The private key is not a BACnet object, it stays a PEM file.
+
+    :param operational_certificate: this node's operational certificate (PEM)
+    :param private_key: path to the matching private key
+    :param issuer_certificates: the accepted issuer certificates (PEM)
+    :param server_side: build a context for accepting connections (hub side)
+    """
+    if _debug:
+        create_ssl_context_from_pem._debug(
+            "create_ssl_context_from_pem %r server_side=%r", private_key, server_side
+        )
+
+    if not operational_certificate:
+        raise ValueError("no operational certificate")
+    issuers = "\n".join(
+        bytes(issuer).decode("ascii") for issuer in issuer_certificates if issuer
+    )
+    if not issuers:
+        raise ValueError("no issuer certificates")
+
+    # only the configured issuers, not the system certificate store
+    purpose = ssl.Purpose.CLIENT_AUTH if server_side else ssl.Purpose.SERVER_AUTH
+    context = ssl.create_default_context(purpose=purpose, cadata=issuers)
+
+    harden_ssl_context(context, server_side=server_side)
+
+    # the ssl module only loads a certificate chain from a file
+    fd, path = tempfile.mkstemp(suffix=".pem")
+    try:
+        with os.fdopen(fd, "wb") as certificate_file:
+            certificate_file.write(bytes(operational_certificate))
+        context.load_cert_chain(certfile=path, keyfile=private_key)
+    finally:
+        os.unlink(path)
 
     return context

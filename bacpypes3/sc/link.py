@@ -10,8 +10,9 @@ IPv4 NormalLinkLayer and is the object the NetworkServiceAccessPoint binds to.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
 
 from ..debugging import bacpypes_debugging, ModuleLogger
 
@@ -20,6 +21,9 @@ from ..pdu import SecureConnectAddress
 
 from .bvll import BVLLCodec
 from .service import SCBVLLServiceAccessPoint, SCHubConnector
+
+if TYPE_CHECKING:
+    from .hub import SCHubFunction
 
 # some debugging
 _debug = 0
@@ -38,6 +42,7 @@ class SCNodeLinkLayer(SCBVLLServiceAccessPoint):
     """
 
     _debug: Any
+    _exception: Any
 
     codec: BVLLCodec
     connector: SCHubConnector
@@ -45,6 +50,11 @@ class SCNodeLinkLayer(SCBVLLServiceAccessPoint):
     # called with the new VMAC after a collision, so the owner (e.g. the
     # application) can update its references to the address
     on_vmac_change: Optional[Callable[[SecureConnectAddress], None]] = None
+
+    # the hub function of the network port, if it performs one; the local
+    # node connects to it like any other node (Clause AB.5.3)
+    hub_function: Optional[SCHubFunction] = None
+    _start_task: Optional[asyncio.Future] = None
 
     def __init__(
         self,
@@ -95,15 +105,33 @@ class SCNodeLinkLayer(SCBVLLServiceAccessPoint):
             self.on_vmac_change(vmac)
 
     def start(self) -> None:
-        """Start maintaining the hub connection."""
+        """Start the hub function, if there is one, then start maintaining
+        the hub connection."""
         if _debug:
             SCNodeLinkLayer._debug("start")
+        if self.hub_function is None:
+            self.connector.start()
+        elif self._start_task is None:
+            self._start_task = asyncio.ensure_future(self._start_with_hub())
+
+    async def _start_with_hub(self) -> None:
+        assert self.hub_function is not None
+        try:
+            await self.hub_function.start()
+        except Exception as err:
+            SCNodeLinkLayer._exception("hub function did not start: %r", err)
         self.connector.start()
 
     async def close(self) -> None:
+        """Disconnect the local node, then stop the hub function."""
         if _debug:
             SCNodeLinkLayer._debug("close")
+        if self._start_task is not None:
+            await asyncio.gather(self._start_task, return_exceptions=True)
+            self._start_task = None
         await self.connector.close()
+        if self.hub_function is not None:
+            await self.hub_function.close()
 
 
 # Network Port properties that configure the hub connector, the connector

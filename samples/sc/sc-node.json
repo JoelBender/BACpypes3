@@ -1,0 +1,105 @@
+{
+    "BACpypes": {
+        "color": false,
+        "sc_private_key": "node-key.pem"
+    },
+    "application": [
+        {
+            "object-identifier": "device,991",
+            "object-name": "SC-Node",
+            "vendor-identifier": 999,
+            "device-uuid": "3af64b3dd37a47c2ac2f337dfbeecdb6",
+            "max-apdu-length-accepted": 1476
+        },
+        {
+            "object-identifier": "network-port,1",
+            "object-name": "NetworkPort-1",
+            "network-type": "secure-connect",
+            "protocol-level": "bacnet-application",
+            "network-number": 0,
+            "network-number-quality": "unknown",
+            "apdu-length": 1476,
+            "mac-address": "12c96f460a7e",
+            "max-bvlc-length-accepted": 1497,
+            "max-npdu-length-accepted": 1476,
+            "sc-primary-hub-uri": "wss://localhost:4443/",
+            "sc-failover-hub-uri": "",
+            "sc-minimum-reconnect-time": 2,
+            "sc-maximum-reconnect-time": 30,
+            "sc-connect-wait-timeout": 10,
+            "sc-disconnect-wait-timeout": 10,
+            "sc-heartbeat-timeout": 60,
+            "operational-certificate-file": "file,1",
+            "issuer-certificate-files": [
+                "file,2",
+                "file,3"
+            ],
+            "certificate-signing-request-file": "file,4"
+        },
+        {
+            "object-identifier": "file,1",
+            "object-name": "SC-Node Operational Certificate",
+            "file-type": "application/x-pem-file",
+            "archive": false,
+            "read-only": false,
+            "file-access-method": "stream-access",
+            "file-data": [
+                "-----BEGIN CERTIFICATE-----",
+                "MIICFzCCAb2gAwIBAgIUTzde1tyUTQhbd8Jij++PJFX3eagwCgYIKoZIzj0EAwIw",
+                "TjEaMBgGA1UECgwRQkFDcHlwZXMzIHNhbXBsZXMxMDAuBgNVBAMMJ0JBQ25ldC9T",
+                "QyBzYW1wbGUgc2lnbmluZyBDQSAodGVzdCBvbmx5KTAeFw0yNjEyMDIxNzQyMjFa",
+                "Fw0zNjExMzAxNzQyMjFaMEgxGjAYBgNVBAoMEUJBQ3B5cGVzMyBzYW1wbGVzMSow",
+                "KAYDVQQDDCFCQUNuZXQvU0Mgc2FtcGxlIG5vZGUgKHRlc3Qgb25seSkwWTATBgcq",
+                "hkjOPQIBBggqhkjOPQMBBwNCAAQPdm2pdGj7Wax6a1TOI0IQ/EMABtmQGft3do4A",
+                "ZEnA8drDy8mAOdkTYOJYLZRGI2sd9piATRNs39IAldc85ghqo38wfTAMBgNVHRMB",
+                "Af8EAjAAMA4GA1UdDwEB/wQEAwIDiDAdBgNVHSUEFjAUBggrBgEFBQcDAQYIKwYB",
+                "BQUHAwIwHQYDVR0OBBYEFGys8+Luro+9X1ZZZrCFHWa6wd95MB8GA1UdIwQYMBaA",
+                "FHhaskdY894q4K8fJBKmGtI65cjyMAoGCCqGSM49BAMCA0gAMEUCIQD+vDO1vYHW",
+                "A8SkqGoaPZJIK5ULw6wjdRcKfxdqSfvGqQIgbP2a1XJxlfPP8oT6GKITMBfgOhUR",
+                "XymX47rXzckzxfs=",
+                "-----END CERTIFICATE-----"
+            ]
+        },
+        {
+            "object-identifier": "file,2",
+            "object-name": "SC-Node Issuer Certificate 1",
+            "file-type": "application/x-pem-file",
+            "archive": false,
+            "read-only": false,
+            "file-access-method": "stream-access",
+            "file-data": [
+                "-----BEGIN CERTIFICATE-----",
+                "MIIB4zCCAYmgAwIBAgIUZ42+8hKmDjFms5u0ns7SRpI8/IcwCgYIKoZIzj0EAwIw",
+                "TjEaMBgGA1UECgwRQkFDcHlwZXMzIHNhbXBsZXMxMDAuBgNVBAMMJ0JBQ25ldC9T",
+                "QyBzYW1wbGUgc2lnbmluZyBDQSAodGVzdCBvbmx5KTAeFw0yNjEyMDIxNzQyMjFa",
+                "Fw0zNjExMzAxNzQyMjFaME4xGjAYBgNVBAoMEUJBQ3B5cGVzMyBzYW1wbGVzMTAw",
+                "LgYDVQQDDCdCQUNuZXQvU0Mgc2FtcGxlIHNpZ25pbmcgQ0EgKHRlc3Qgb25seSkw",
+                "WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQt0QcXWrUieCfJ3WIiHqONWg4kV6/K",
+                "mQvxqfvVLiEQKGKlolxpu3aMb2MePlQVC7aQXslknFpIfMOC0bGXyPPxo0UwQzAS",
+                "BgNVHRMBAf8ECDAGAQH/AgEAMA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUeFqy",
+                "R1jz3irgrx8kEqYa0jrlyPIwCgYIKoZIzj0EAwIDSAAwRQIgQ6tPGk2r2KL+UKGc",
+                "YIpfLUkfVP92pkzaNwtVTMKZ6oACIQD0rk+MlBe6+0XNnW2BrBRGALQBFXRSdlMH",
+                "5KJiR/2Jzw==",
+                "-----END CERTIFICATE-----"
+            ]
+        },
+        {
+            "object-identifier": "file,3",
+            "object-name": "SC-Node Issuer Certificate 2",
+            "file-type": "application/x-pem-file",
+            "archive": false,
+            "read-only": false,
+            "file-access-method": "stream-access",
+            "file-data": []
+        },
+        {
+            "object-identifier": "file,4",
+            "object-name": "SC-Node Certificate Signing Request",
+            "file-type": "application/x-pem-file",
+            "archive": false,
+            "read-only": false,
+            "file-access-method": "stream-access",
+            "file-data": []
+        }
+    ]
+}

@@ -422,3 +422,148 @@ def test_args_sc_and_foreign():
         SimpleArgumentParser().parse_args(
             ["--sc-hub", "wss://hub.example.org/", "--foreign", "10.0.0.1"]
         )
+
+
+#
+#   File objects with the credentials (Clause 12.56)
+#
+
+
+def pem(path):
+    with open(path) as file:
+        return file.read()
+
+
+def sc_json(pki, **port):
+    """A device, a secure-connect network port and its File objects as JSON,
+    the File objects listed after the port they belong to."""
+    return [
+        {
+            "object-identifier": "device,1",
+            "object-name": "dev",
+            "vendor-identifier": 999,
+            "device-uuid": DEVICE_UUID.hex,
+        },
+        {
+            "object-identifier": "network-port,1",
+            "object-name": "sc",
+            "network-type": "secure-connect",
+            "protocol-level": "bacnet-application",
+            "network-number": 0,
+            "network-number-quality": "unknown",
+            "mac-address": VMAC.addrAddr.hex(),
+            "sc-primary-hub-uri": "wss://localhost:4443/",
+            "operational-certificate-file": "file,1",
+            "issuer-certificate-files": ["file,2", "file,3"],
+            "certificate-signing-request-file": "file,4",
+            **port,
+        },
+        {
+            "object-identifier": "file,1",
+            "object-name": "certificate",
+            "file-data": pem(pki["node.pem"]).splitlines(),
+        },
+        {
+            "object-identifier": "file,2",
+            "object-name": "issuer 1",
+            "file-data": pem(pki["int.pem"]),
+        },
+        {"object-identifier": "file,3", "object-name": "issuer 2", "file-data": []},
+        {"object-identifier": "file,4", "object-name": "csr"},
+    ]
+
+
+async def test_file_objects_from_json(pki, sc_settings):
+    from bacpypes3.local.file import FileObject
+
+    sc_settings.sc_private_key = pki["node-key.pem"]
+    app = Application.from_json(sc_json(pki))
+
+    certificate = app.get_object_id(ObjectIdentifier("file,1"))
+    assert isinstance(certificate, FileObject)
+    assert certificate.data == pem(pki["node.pem"]).encode()
+    assert certificate.fileSize == len(certificate.data)
+    assert app.get_object_id(ObjectIdentifier("file,2")).data == (
+        pem(pki["int.pem"]).encode()
+    )
+    for objid in ("file,3", "file,4"):
+        empty = app.get_object_id(ObjectIdentifier(objid))
+        assert empty.data == b""
+        assert empty.fileSize == 0
+
+    app.close()
+
+
+async def test_credentials_from_file_objects(pki, sc_settings):
+    import ssl
+
+    sc_settings.sc_private_key = pki["node-key.pem"]
+    app = Application.from_json(sc_json(pki))
+
+    ssl_context = app.link_layers[
+        ObjectIdentifier("network-port,1")
+    ].connector.ssl_context
+    assert isinstance(ssl_context, ssl.SSLContext)
+
+    # only the configured issuer, not the system certificate store
+    issuers = ssl_context.get_ca_certs(binary_form=True)
+    assert issuers == [ssl.PEM_cert_to_DER_cert(pem(pki["int.pem"]))]
+    app.close()
+
+
+async def test_file_objects_need_private_key(pki, sc_settings):
+    with pytest.raises(RuntimeError, match="private key"):
+        Application.from_json(sc_json(pki))
+
+
+async def test_missing_file_object(pki, sc_settings):
+    sc_settings.sc_private_key = pki["node-key.pem"]
+    objects = [obj for obj in sc_json(pki) if obj["object-identifier"] != "file,1"]
+    with pytest.raises(RuntimeError, match="no local File object"):
+        Application.from_json(objects)
+
+
+async def test_hub_function_enabled(pki, sc_settings):
+    from bacpypes3.basetypes import SCConnectionState, SCHubFunctionConnection
+
+    sc_settings.sc_private_key = pki["node-key.pem"]
+    app = Application.from_json(
+        sc_json(
+            pki,
+            **{
+                "sc-hub-function-enable": True,
+                "sc-hub-function-binding": "localhost:4443",
+            },
+        )
+    )
+    port = app.get_object_id(ObjectIdentifier("network-port,1"))
+    hub_function = app.link_layers[port.objectIdentifier].hub_function
+    assert hub_function is not None
+    assert (hub_function.host, hub_function.port) == ("localhost", 4443)
+    assert hub_function.local_vmac() == VMAC
+    assert hub_function.device_uuid == DEVICE_UUID
+
+    # required with the hub function (Table 12-71.8)
+    assert list(port.scHubFunctionAcceptUris) == []
+    assert list(port.scHubFunctionConnectionStatus) == []
+    assert list(port.scFailedConnectionRequests) == []
+
+    # status changes reach the properties
+    hub_function.on_status_change(
+        [
+            SCHubFunctionConnection(
+                connectionState=SCConnectionState.connected,
+                peerVMAC=b"\x02" * 6,
+                peerUUID=b"\x01" * 16,
+            )
+        ],
+        [],
+    )
+    assert len(port.scHubFunctionConnectionStatus) == 1
+    app.close()
+
+
+async def test_hub_function_needs_binding(pki, sc_settings):
+    sc_settings.sc_private_key = pki["node-key.pem"]
+    with pytest.raises(RuntimeError, match="binding"):
+        Application.from_json(sc_json(pki, **{"sc-hub-function-enable": True}))

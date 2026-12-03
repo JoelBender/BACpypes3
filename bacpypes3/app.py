@@ -390,8 +390,17 @@ class Application(
         # bind the top layers
         bind(app, app.asap, app.nsap)
 
-        # add the objects
-        for obj in objects:
+        # add the objects, the device object first and network ports last, so
+        # the objects a network port refers to, like File objects with the
+        # BACnet/SC credentials, are already there
+        for obj in sorted(
+            objects,
+            key=lambda obj: (
+                0
+                if isinstance(obj, DeviceObject)
+                else (2 if isinstance(obj, NetworkPortObject) else 1)
+            ),
+        ):
             app.add_object(obj)
 
         # return the built application
@@ -476,9 +485,14 @@ class Application(
             if not object_class:
                 raise RuntimeError("unsupported object type: " + object_type)
 
-            new_object = cast(Object, json_to_sequence(obj, object_class))
+            # the conversion takes the properties it knows, what is left over
+            # can be used by the object, e.g., the data of a File object
+            extra = dict(obj)
+            new_object = cast(Object, json_to_sequence(extra, object_class))
             if _debug:
                 Application._debug("    - new_object: %r", new_object)
+            if extra and hasattr(new_object, "from_json_extra"):
+                new_object.from_json_extra(extra)
 
             object_list.append(new_object)
 
@@ -724,7 +738,7 @@ class Application(
             elif obj.networkType == NetworkType.secureConnect:
                 # imported here so 'websockets' remains an optional dependency
                 from .sc.link import SCNodeLinkLayer, connector_options
-                from .sc.tls import create_ssl_context, require_wss
+                from .sc.tls import require_wss
 
                 # the device UUID comes from the device object
                 if self.device_object is None:
@@ -780,32 +794,8 @@ class Application(
                 if failover_hub_uri:
                     require_wss(failover_hub_uri)
 
-                # BACnet/SC requires mutual TLS.  The context can be supplied
-                # on the network port object (a leading underscore stores it
-                # as plain data outside the property system), otherwise it is
-                # built from the PEM files in the settings.  Modelling the
-                # credentials as File objects is not supported yet.
-                ssl_context = getattr(obj, "_ssl_context", None)
-                if ssl_context is None:
-                    credentials = (
-                        settings.sc_operational_certificate,
-                        settings.sc_private_key,
-                        settings.sc_issuer_certificates,
-                    )
-                    if not all(credentials):
-                        raise RuntimeError(
-                            "BACnet/SC requires the operational certificate,"
-                            " private key and issuer certificates, use --sc-cert,"
-                            " --sc-key and --sc-ca or the BACPYPES_SC_* environment"
-                            " variables"
-                        )
-                    try:
-                        ssl_context = create_ssl_context(*credentials)
-                    except (OSError, ValueError) as err:
-                        raise RuntimeError(
-                            "BACnet/SC credentials (certificate %r, key %r, issuer"
-                            " certificates %r): %s" % (*credentials, err)
-                        ) from err
+                # BACnet/SC requires mutual TLS (Clause AB.7.4)
+                ssl_context = self._sc_ssl_context(obj, server_side=False)
 
                 # timeouts and message lengths configured on the port
                 link_layer = SCNodeLinkLayer(
@@ -843,6 +833,12 @@ class Application(
                     _obj.scHubConnectorState = SCHubConnectorState(code)
 
                 link_layer.connector.on_connector_state_change = _update_connector_state
+
+                # the port can also perform the hub function (Clause AB.5.3)
+                if obj.scHubFunctionEnable:
+                    link_layer.hub_function = self._sc_hub_function(
+                        obj, link_layer, device_uuid
+                    )
 
                 self.link_layers[obj.objectIdentifier] = link_layer
 
@@ -908,6 +904,117 @@ class Application(
             if link_layer:
                 self._close_link_layer(link_layer)
                 del self.link_layers[obj.objectIdentifier]
+
+    def _sc_ssl_context(self, obj: NetworkPortObject, server_side: bool) -> _Any:
+        """
+        The SSL context for a secure-connect network port, for initiating
+        connections or, with server_side, accepting them for the hub function.
+        In order:
+
+        - a context supplied on the object, `_ssl_context` or
+          `_hub_ssl_context` (a leading underscore stores it as plain data
+          outside the property system),
+        - the File objects referenced by Operational_Certificate_File and
+          Issuer_Certificate_Files (Clause 12.56), with the private key file
+          from the settings, the key is not a BACnet object,
+        - the PEM files in the settings.
+        """
+        from .sc.tls import create_ssl_context, create_ssl_context_from_pem
+
+        ssl_context = getattr(
+            obj, "_hub_ssl_context" if server_side else "_ssl_context", None
+        )
+        if ssl_context is not None:
+            return ssl_context
+
+        if obj.operationalCertificateFile:
+            certificate = self._sc_file_data(
+                obj.operationalCertificateFile, "operationalCertificateFile"
+            )
+            issuers = [
+                self._sc_file_data(objid, "issuerCertificateFiles")
+                for objid in (obj.issuerCertificateFiles or [])
+            ]
+            if not settings.sc_private_key:
+                raise RuntimeError(
+                    "BACnet/SC requires the private key for the operational"
+                    " certificate, use --sc-key or BACPYPES_SC_PRIVATE_KEY"
+                )
+            try:
+                return create_ssl_context_from_pem(
+                    certificate,
+                    settings.sc_private_key,
+                    issuers,
+                    server_side=server_side,
+                )
+            except (OSError, ValueError) as err:
+                raise RuntimeError(
+                    f"BACnet/SC credentials of {obj.objectIdentifier} (private"
+                    f" key {settings.sc_private_key!r}): {err}"
+                ) from err
+
+        credentials = (
+            settings.sc_operational_certificate,
+            settings.sc_private_key,
+            settings.sc_issuer_certificates,
+        )
+        if not all(credentials):
+            raise RuntimeError(
+                "BACnet/SC requires the operational certificate, private key and"
+                " issuer certificates, as File objects referenced by the network"
+                " port, or use --sc-cert, --sc-key and --sc-ca or the"
+                " BACPYPES_SC_* environment variables"
+            )
+        try:
+            return create_ssl_context(*credentials, server_side=server_side)
+        except (OSError, ValueError) as err:
+            raise RuntimeError(
+                "BACnet/SC credentials (certificate %r, key %r, issuer"
+                " certificates %r): %s" % (*credentials, err)
+            ) from err
+
+    def _sc_file_data(self, objid: ObjectIdentifier, property_name: str) -> bytes:
+        """The data of a local File object referenced by a network port."""
+        file_object = self.objectIdentifier.get(objid, None)
+        data = getattr(file_object, "data", None)
+        if data is None:
+            raise RuntimeError(f"{property_name}: no local File object {objid}")
+        return bytes(data)
+
+    def _sc_hub_function(
+        self, obj: NetworkPortObject, link_layer: _Any, device_uuid: uuid.UUID
+    ) -> _Any:
+        """Create the hub function of a secure-connect network port and keep
+        the hub function properties up to date (Clause 12.56)."""
+        from .sc.hub import SCHubFunction
+
+        connector = link_layer.connector
+        try:
+            hub_function = SCHubFunction(
+                self._sc_ssl_context(obj, server_side=True),
+                str(obj.scHubFunctionBinding or ""),
+                device_uuid,
+                local_vmac=lambda: link_layer.local_vmac,
+                maximum_bvlc_length=connector.maximum_bvlc_length,
+                maximum_npdu_length=connector.maximum_npdu_length,
+                connect_wait_timeout=connector.connect_wait_timeout,
+                disconnect_wait_timeout=connector.disconnect_wait_timeout,
+            )
+        except ValueError as err:
+            raise RuntimeError(f"{obj.objectIdentifier} hub function: {err}") from err
+
+        # required with the hub function (Table 12-71.8)
+        if obj.scHubFunctionAcceptUris is None:
+            obj.scHubFunctionAcceptUris = []
+        obj.scHubFunctionConnectionStatus = []
+        obj.scFailedConnectionRequests = []
+
+        def _update_status(connection_status, failed_requests, _obj=obj):
+            _obj.scHubFunctionConnectionStatus = connection_status
+            _obj.scFailedConnectionRequests = failed_requests
+
+        hub_function.on_status_change = _update_status
+        return hub_function
 
     def _close_link_layer(self, link_layer) -> None:
         """Close a link layer.  Some link layers (e.g. BACnet/SC) close
