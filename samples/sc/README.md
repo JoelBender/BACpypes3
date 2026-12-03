@@ -151,8 +151,10 @@ python make-certs.py            # needs the 'cryptography' package
 
 This generates a new CA and a new certificate and key for every device, all
 directly signed by the CA (Clause AB.7.4.1), and copies the certificates into
-the File objects of each JSON file. The CA's private key is not kept, so every
-run replaces every certificate. TLS host name checking is off (the devices
+the File objects of each JSON file. Each certificate has the device identity
+of Clause 17.3 as a Subject Alternative Name, the same one `cari.py` gives it
+(see below). The CA's private key is not kept, so every run replaces every
+certificate. TLS host name checking is off (the devices
 authenticate each other with their certificates and the CA), so the same
 certificates work wherever the hub runs.
 

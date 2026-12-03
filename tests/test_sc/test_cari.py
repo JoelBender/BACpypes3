@@ -298,3 +298,15 @@ def test_install_checks_key_and_issuer(cari, copy, capsys):
 def test_invalid_files(cari, entries, message):
     with pytest.raises(cari.CARIError, match=message):
         cari.CARIFile.from_bytes(zip_of(entries)).ports()
+
+
+def test_sample_certificates_have_identity(cari):
+    """make-certs.py gives the sample certificates the same device identity
+    that the CARI test CA does (Clause 17.3)."""
+    make_certs = load_sample_module("make-certs.py")
+    for json_name in cari.SAMPLE_JSON:
+        device = cari.Device(os.path.join(SAMPLES, json_name))
+        expected = cari.bacnet_uri(device.instance, device.router, device.hub)
+        assert make_certs.device_identity(json_name) == expected
+        certificate = device.operational_certificate()
+        assert cari.identity_uris(certificate) == [expected], json_name

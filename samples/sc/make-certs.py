@@ -18,6 +18,12 @@ the File objects of the device's JSON file:
     direct-a.pem, direct-a-key.pem  sc-direct-a.json, accepts direct connections
     direct-b.pem, direct-b-key.pem  sc-direct-b.json, initiates direct connections
 
+Each operational certificate has the device identity of Clause 17.3 as a
+Subject Alternative Name URI, made from the JSON file: 'bacnet://<instance>',
+with '?router' for a device with more than one network port and '?hub' for a
+port with the hub function enabled, e.g. 'bacnet://992?router'.  This is the
+same as cari.py.
+
 These are for testing only, the private keys are not protected.  The CA's
 private key is not kept, running this again replaces every certificate.
 
@@ -53,6 +59,28 @@ DEVICES = (
     ("sc-direct-a.json", "direct-a"),
     ("sc-direct-b.json", "direct-b"),
 )
+
+
+def device_identity(filename: str) -> str:
+    """The device identity URI of a sample device (Clause 17.3), with the
+    permission to relay identities: 'router' if the device has more than one
+    network port, 'hub' if its secure-connect port hosts a hub function."""
+    with open(os.path.join(HERE, filename)) as file:
+        objects = json.load(file)["application"]
+
+    (device,) = [o for o in objects if o["object-identifier"].startswith("device,")]
+    instance = int(device["object-identifier"].split(",")[1])
+    ports = [o for o in objects if o["object-identifier"].startswith("network-port,")]
+    router = len(ports) > 1
+    hub = any(
+        o.get("network-type") == "secure-connect" and o.get("sc-hub-function-enable")
+        for o in ports
+    )
+
+    parameters = [name for name, flag in (("router", router), ("hub", hub)) if flag]
+    if parameters:
+        return f"bacnet://{instance}?" + "&".join(parameters)
+    return f"bacnet://{instance}"
 
 
 def name(common_name: str) -> x509.Name:
@@ -99,7 +127,7 @@ def make_ca(days: int):
     return certificate, key
 
 
-def make_operational(common_name: str, ca_certificate, ca_key, days: int):
+def make_operational(common_name: str, uri: str, ca_certificate, ca_key, days: int):
     key = ec.generate_private_key(ec.SECP256R1())
     now = datetime.datetime.now(datetime.timezone.utc)
     certificate = (
@@ -129,6 +157,10 @@ def make_operational(common_name: str, ca_certificate, ca_key, days: int):
             x509.ExtendedKeyUsage(
                 [ExtendedKeyUsageOID.SERVER_AUTH, ExtendedKeyUsageOID.CLIENT_AUTH]
             ),
+            critical=False,
+        )
+        .add_extension(
+            x509.SubjectAlternativeName([x509.UniformResourceIdentifier(uri)]),
             critical=False,
         )
         .add_extension(
@@ -216,7 +248,11 @@ def main() -> None:
 
     for json_filename, device in DEVICES:
         certificate, key = make_operational(
-            f"BACnet/SC sample {device} (test only)", ca_certificate, ca_key, args.days
+            f"BACnet/SC sample {device} (test only)",
+            device_identity(json_filename),
+            ca_certificate,
+            ca_key,
+            args.days,
         )
         write(f"{device}.pem", certificate_pem(certificate))
         write(f"{device}-key.pem", key_pem(key))
