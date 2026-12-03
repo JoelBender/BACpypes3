@@ -26,6 +26,7 @@ from bacpypes3.pdu import (
     Address,
     LocalBroadcast,
     SecureConnectAddress,
+    VirtualAddress,
 )
 from bacpypes3.sc.bvll import (
     AddressResolution,
@@ -34,6 +35,7 @@ from bacpypes3.sc.bvll import (
     ConnectRequest,
     DisconnectACK,
     DisconnectRequest,
+    EncapsulatedNPDU,
     Result,
 )
 from bacpypes3.sc.link import SCNodeLinkLayer
@@ -358,6 +360,107 @@ async def test_accepting_peer_discards_broadcast(nodes, pki):
     await asyncio.sleep(0.1)
     assert a.capture.received == []
     await raw.close()
+
+
+def direct_npdu(payload=b"\x01\x20", message_id=0x0606):
+    """An NPDU without VMACs, as on a direct connection (Clause AB.4.2)."""
+    lpdu = EncapsulatedNPDU(payload)
+    lpdu.bvlcMessageID = message_id
+    return lpdu
+
+
+def spoofed_npdu(origin, message_id=0x0505):
+    """An NPDU that claims to come from another node."""
+    lpdu = direct_npdu(message_id=message_id)
+    lpdu.bvlcOriginatingVirtualAddress = VirtualAddress(origin)
+    return lpdu
+
+
+def assert_origin_nak(nak, message_id=0x0505):
+    """The NAK of a message with an originating VMAC on a direct connection,
+    it goes back on the connection without VMACs (Clauses AB.3.1.5 and
+    AB.4.2.2)."""
+    assert isinstance(nak, Result)
+    assert nak.result_code == 0x01
+    assert nak.result_function == EncapsulatedNPDU.bvlcFunction
+    assert nak.bvlcMessageID == message_id
+    assert nak.error_code == ErrorCode.parameterOutOfRange
+    assert nak.bvlcOriginatingVirtualAddress is None
+    assert nak.bvlcDestinationVirtualAddress is None
+
+
+async def test_accepting_peer_rejects_originating_vmac(nodes, pki):
+    """The connection peer is the only node a message on a direct connection
+    comes from, one that names an originating node is rejected, whether
+    it is the peer itself or another node (Clause AB.4.2.2)."""
+    a, _ = nodes
+    raw = RawDirect(VMAC_C)
+    assert isinstance(await raw.connect(a, pki), ConnectAccept)
+
+    for origin in (VMAC_B, VMAC_C):
+        await raw.send(spoofed_npdu(origin))
+        assert_origin_nak(await raw.recv())
+
+    # with a destination too
+    lpdu = spoofed_npdu(VMAC_B)
+    lpdu.bvlcDestinationVirtualAddress = VirtualAddress(VMAC_A)
+    await raw.send(lpdu)
+    assert_origin_nak(await raw.recv())
+
+    # still connected, and the same NPDU without the VMAC is accepted
+    await raw.send(direct_npdu())
+    await wait_for(lambda: a.capture.received)
+    (pdu,) = a.capture.received
+    assert pdu.pduSource.addrAddr == VMAC_C
+    await raw.close()
+
+
+async def test_initiating_peer_rejects_originating_vmac(nodes, pki):
+    """The initiating peer of a direct connection rejects a message that
+    names an originating node too (Clause AB.4.2.2)."""
+    _, b = nodes
+    naks = asyncio.Queue()
+
+    # an accepting peer that claims its NPDU comes from node A
+    async def handler(ws):
+        request = decode(await ws.recv())
+        assert isinstance(request, ConnectRequest)
+        accept = ConnectAccept(
+            vmac_address=VirtualAddress(VMAC_C),
+            device_uuid=uuid.uuid4(),
+            maximum_bvlc_length=1497,
+            maximum_npdu_length=1476,
+        )
+        accept.bvlcMessageID = request.bvlcMessageID
+        await ws.send(bytes(accept.encode().pduData))
+        await ws.send(bytes(spoofed_npdu(VMAC_A).encode().pduData))
+        naks.put_nowait(decode(await ws.recv()))
+        await ws.send(bytes(direct_npdu(b"\x01\x00").encode().pduData))
+        await ws.wait_closed()
+
+    server = await websockets.serve(
+        handler,
+        "127.0.0.1",
+        0,
+        ssl=server_context(pki),
+        subprotocols=[websockets.Subprotocol(DIRECT_CONNECT_SUBPROTOCOL)],
+    )
+    try:
+        port = server.sockets[0].getsockname()[1]
+        assert await b.switch.connect(
+            SecureConnectAddress(VMAC_C), [f"wss://127.0.0.1:{port}/"]
+        )
+        assert_origin_nak(await asyncio.wait_for(naks.get(), 5))
+
+        # only the NPDU without an originating VMAC went up, from the peer
+        await wait_for(lambda: b.capture.received)
+        (pdu,) = b.capture.received
+        assert pdu.pduSource.addrAddr == VMAC_C
+        assert pdu.pduData == b"\x01\x00"
+        await b.switch.disconnect(SecureConnectAddress(VMAC_C))
+    finally:
+        server.close()
+        await server.wait_closed()
 
 
 async def test_accepting_peer_known_uuid(nodes, pki):

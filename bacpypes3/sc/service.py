@@ -616,9 +616,11 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
         self._resolutions: Dict[int, Tuple[bytes, asyncio.Future]] = {}
 
         # while connected to the failover hub the primary hub is retried, a
-        # WebSocket connection to it is handed over to the run loop
+        # connection to it that has been accepted is handed over to the run
+        # loop with its Connect-Accept
         self._primary_task: Optional[Task] = None
         self._primary_conn: Any = None
+        self._primary_accept: Optional[ConnectAccept] = None
 
         # lifecycle
         self._closing = False
@@ -700,6 +702,15 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
         if _debug:
             SCHubConnector._debug("_fsm_ws_established")
 
+        await self._send(self._connect_request())
+
+        self._state = HubConnectorState.AWAITING_ACCEPT
+        self._start_timer(
+            "connect_wait", self.connect_wait_timeout, self._fsm_connect_wait_timeout
+        )
+
+    def _connect_request(self) -> ConnectRequest:
+        """A Connect-Request with a new Message ID (Clause AB.2.10)."""
         request = ConnectRequest(
             vmac_address=VirtualAddress(self.vmac.addrAddr),
             device_uuid=self.device_uuid,
@@ -708,12 +719,7 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
         )
         request.bvlcMessageID = self._next_message_id()
         request.bvlcDestinationOptions = [HelloHeaderOption(capabilities=0)]
-        await self._send(request)
-
-        self._state = HubConnectorState.AWAITING_ACCEPT
-        self._start_timer(
-            "connect_wait", self.connect_wait_timeout, self._fsm_connect_wait_timeout
-        )
+        return request
 
     async def _fsm_connect_wait_timeout(self) -> None:
         if _debug:
@@ -766,7 +772,7 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
         if _debug:
             SCHubConnector._debug("_fsm_message %r", lpdu)
 
-        if not self._accept_destination(header, lpdu):
+        if not await self._accept_destination(header, lpdu):
             return
 
         if not await self._validate(lpdu, header, leftover):
@@ -800,7 +806,7 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
             if _debug:
                 SCHubConnector._debug("    - unhandled: %r", lpdu)
 
-    def _accept_destination(self, header: RawHeader, lpdu: LPDU) -> bool:
+    async def _accept_destination(self, header: RawHeader, lpdu: LPDU) -> bool:
         """Broadcasts of other messages and unicasts for another node are
         dropped (Clauses AB.3.1.2 and AB.5.4)."""
         if header.is_broadcast:
@@ -1153,9 +1159,10 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
 
     async def _retry_primary(self) -> None:
         """While connected to the failover hub, keep trying to connect to the
-        primary hub respecting the reconnect timeout.  When the WebSocket
-        connection succeeds, disconnect from the failover hub and hand the
-        new connection to the run loop (Clause AB.5.2)."""
+        primary hub respecting the reconnect timeout.  The failover hub
+        connection is kept until the primary hub has accepted the
+        Connect-Request, then it is terminated and the new connection is
+        handed to the run loop (Clause AB.5.2)."""
         if _debug:
             SCHubConnector._debug("_retry_primary")
 
@@ -1176,13 +1183,102 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
                 delay = min(delay * 2, self.maximum_reconnect_time)
                 continue
 
-            # primary is back, drop the failover hub connection
+            # the BACnet/SC connection to the primary hub, the failover hub
+            # connection is still in use
+            try:
+                answer = await self._primary_handshake(conn)
+            except BaseException:
+                # e.g. cancelled because the failover hub connection ended
+                await self._close_quietly(conn)
+                raise
+
+            if isinstance(answer, ConnectAccept):
+                # primary is back, drop the failover hub connection
+                if _debug:
+                    SCHubConnector._debug("    - primary hub accepted")
+                self._primary_conn = conn
+                self._primary_accept = answer
+                self._primary_task = None
+                await self._disconnect()
+                break
+
+            await self._close_quietly(conn)
+            if (answer is not None) and (
+                answer.error_code == ErrorCode.nodeDuplicateVmac
+            ):
+                # the failover hub knows this node by the VMAC that is in use
+                # at the primary hub, so connect again with a new one
+                self._primary_task = None
+                await self.vmac_collision()
+                break
+            delay = min(delay * 2, self.maximum_reconnect_time)
+
+    async def _primary_handshake(self, conn: Any) -> Optional[LPDU]:
+        """Send a Connect-Request on a WebSocket connection to the primary
+        hub while the failover hub connection is still the active one, and
+        wait at most the connect wait timeout for the answer (Clause
+        AB.6.2.2).  Return the Connect-Accept, the BVLC-Result NAK, or None
+        when there is no answer.  Nothing else is expected before the
+        Connect-Accept, other messages are discarded."""
+        if _debug:
+            SCHubConnector._debug("_primary_handshake")
+
+        request = self._connect_request()
+        message_id = request.bvlcMessageID
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.connect_wait_timeout
+        try:
+            await conn.send(bytes(request.encode().pduData))
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError()
+                data = await asyncio.wait_for(conn.recv(), remaining)
+
+                # only binary frames carry BVLC messages (Clause AB.7.5.3)
+                if isinstance(data, str):
+                    SCHubConnector._warning("text frame received, closing")
+                    await conn.close(code=WEBSOCKET_CLOSE_DATA_NOT_ACCEPTED)
+                    return None
+                if (len(data) < 4) or (len(data) > self.maximum_bvlc_length):
+                    continue
+                try:
+                    lpdu = self._decode(bytes(data))
+                except Exception as err:
+                    if _debug:
+                        SCHubConnector._debug("    - discarded: %r", err)
+                    continue
+
+                if lpdu.bvlcMessageID != message_id:
+                    pass
+                elif isinstance(lpdu, ConnectAccept):
+                    return lpdu
+                elif (
+                    isinstance(lpdu, Result)
+                    and (lpdu.result_function == LPCI.connectRequest)
+                    and (lpdu.result_code == 0x01)
+                ):
+                    SCHubConnector._warning(
+                        "Connect-Request to the primary hub rejected: %s",
+                        ErrorCode(lpdu.error_code),
+                    )
+                    return lpdu
+                if _debug:
+                    SCHubConnector._debug("    - discarded: %r", lpdu)
+
+        except asyncio.TimeoutError:
+            SCHubConnector._warning("no Connect-Accept from the primary hub")
+        except Exception as err:
             if _debug:
-                SCHubConnector._debug("    - primary hub reachable")
-            self._primary_conn = conn
-            self._primary_task = None
-            await self._disconnect()
-            break
+                SCHubConnector._debug("    - primary hub connection ended: %r", err)
+        return None
+
+    @staticmethod
+    async def _close_quietly(conn: Any) -> None:
+        try:
+            await conn.close()
+        except Exception:
+            pass
 
     async def _close_connection(self) -> None:
         """Close the active WebSocket connection (if any) and return to IDLE."""
@@ -1204,7 +1300,11 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
         self.peer_vmac = None
         self.peer_uuid = None
         self.peer_capabilities = None
-        self._set_connector_state(HUB_CONNECTOR_NO_CONNECTION)
+
+        # the primary hub has already accepted the connection that the run
+        # loop is about to use, so the node is not without a hub
+        if self._primary_conn is None:
+            self._set_connector_state(HUB_CONNECTOR_NO_CONNECTION)
 
         conn = self._conn
         self._conn = None
@@ -1287,7 +1387,9 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
         while not self._closing:
             # a connection to the primary hub made while on the failover hub
             conn = self._primary_conn
+            accept = self._primary_accept
             self._primary_conn = None
+            self._primary_accept = None
             if conn is not None:
                 self._uri_index = 0
             else:
@@ -1304,19 +1406,26 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
                         backoff = min(backoff * 2, self.maximum_reconnect_time)
                     continue
 
-            established = await self._session(conn)
+            established = await self._session(conn, accept)
             if established:
                 backoff = self.minimum_reconnect_time
             if not await self._next_attempt(established=established, backoff=backoff):
                 backoff = min(backoff * 2, self.maximum_reconnect_time)
 
-    async def _session(self, conn: Any) -> bool:
+    async def _session(self, conn: Any, accept: Optional[ConnectAccept] = None) -> bool:
         """Run the BACnet/SC connection over an established WebSocket
-        connection until it ends, return True if it was accepted."""
+        connection until it ends, return True if it was accepted.  With the
+        Connect-Accept of a connection that has already been accepted the
+        Connect-Request is not sent again."""
         self._conn = conn
         established = False
         try:
-            await self._fsm_ws_established()
+            if accept is None:
+                await self._fsm_ws_established()
+            else:
+                self._state = HubConnectorState.AWAITING_ACCEPT
+                await self._handle_connect_accept(accept)
+                established = True
             async for message in conn:
                 # only binary frames carry BVLC messages (Clause AB.7.5.3)
                 if isinstance(message, str):
@@ -1375,10 +1484,9 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
         # a connection to the primary hub that was not used yet
         if self._primary_conn is not None:
             conn, self._primary_conn = self._primary_conn, None
-            try:
-                await conn.close()
-            except Exception:
-                pass
+            self._primary_accept = None
+            await self._close_quietly(conn)
+            self._set_connector_state(HUB_CONNECTOR_NO_CONNECTION)
 
         if self._run_task is not None:
             self._run_task.cancel()

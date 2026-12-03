@@ -22,6 +22,7 @@ message through the hub (Clause AB.4.1).
 from __future__ import annotations
 
 import asyncio
+import copy
 import ssl
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -71,6 +72,16 @@ from .service import (
 # some debugging
 _debug = 0
 _log = ModuleLogger(globals())
+
+
+def without_vmacs(header: RawHeader) -> RawHeader:
+    """The header of a message received on a direct connection, for its NAK.
+    The NAK goes back on the same connection without VMACs, whatever the
+    message claimed (Clause AB.4.2.2)."""
+    header = copy.copy(header)
+    header.origin = None
+    header.addressable = True
+    return header
 
 
 def connect_error_code(err: BaseException) -> int:
@@ -172,12 +183,21 @@ class DirectConnector(SCHubConnector):
     #   received messages
     #
 
-    def _accept_destination(self, header: RawHeader, lpdu: LPDU) -> bool:
-        """A broadcast from a direct connection is discarded, and a unicast
-        has to be for this node (Clause AB.4.2.2)."""
+    async def _accept_destination(self, header: RawHeader, lpdu: LPDU) -> bool:
+        """A broadcast from a direct connection is discarded, a message that
+        names its originating node is rejected, the peer is the only node it
+        can come from, and a unicast has to be for this node (Clause
+        AB.4.2.2)."""
         if header.is_broadcast is not False:
             if _debug:
                 DirectConnector._debug("    - broadcast discarded")
+            return False
+        if lpdu.bvlcOriginatingVirtualAddress is not None:
+            await self._reject(
+                without_vmacs(header),
+                ErrorCode.parameterOutOfRange,
+                "originating VMAC on a direct connection",
+            )
             return False
         destination = lpdu.bvlcDestinationVirtualAddress
         if (destination is not None) and (
@@ -303,11 +323,20 @@ class DirectConnection(AcceptedConnection):
         return self.acceptor.switch  # type: ignore[attr-defined]
 
     async def _connected_raw(self, header: RawHeader, data: bytes) -> bool:
-        """A broadcast from a direct connection is discarded, and a unicast
-        has to be for this node (Clause AB.4.2.2)."""
+        """A broadcast from a direct connection is discarded, a message that
+        names its originating node is rejected, the peer is the only node it
+        can come from, and a unicast has to be for this node (Clause
+        AB.4.2.2)."""
         if header.is_broadcast is not False:
             if _debug:
                 DirectConnection._debug("    - broadcast discarded")
+            return True
+        if header.control_flags & ORIGINATING_VMAC_FLAG:
+            await self._reject(
+                without_vmacs(header),
+                ErrorCode.parameterOutOfRange,
+                "originating VMAC on a direct connection",
+            )
             return True
         if (header.destination is not None) and (
             header.destination != self.switch.local_vmac().addrAddr
@@ -605,17 +634,18 @@ class SCNodeSwitch(Client[PDU], Server[PDU]):
     async def _deliver(self, peer_vmac: bytes, data: bytes) -> None:
         """A message from a direct connection goes up to the BVLL entity with
         the connection peer as the originating node and no destination,
-        which is this node (Clause AB.4.2.2)."""
+        which is this node (Clause AB.4.2.2).  The connection peer is the
+        only node a message on it can come from, one that names another
+        originating node has already been rejected."""
         if _debug:
             SCNodeSwitch._debug("_deliver: direct from %s", peer_vmac.hex())
         header = RawHeader(data)
-        origin = header.origin or peer_vmac
         flags = (header.control_flags | ORIGINATING_VMAC_FLAG) & ~DESTINATION_VMAC_FLAG
         await self.response(
             PDU(
                 bytes((data[0], flags))
                 + data[2:4]
-                + origin
+                + peer_vmac
                 + data[header.rest_offset :]
             )
         )

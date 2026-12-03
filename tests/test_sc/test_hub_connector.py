@@ -259,19 +259,35 @@ class TestHubConnectorFSM(unittest.IsolatedAsyncioTestCase):
 
 
 class ScriptedConn(FakeConn):
-    """A WebSocket connection to a hub that accepts the Connect-Request and
-    (optionally) acknowledges a Disconnect-Request."""
+    """A WebSocket connection to a hub that accepts the Connect-Request, or
+    NAKs it with an error code, or does not answer it when nak is True, and
+    (optionally) acknowledges a Disconnect-Request.  Every message sent is
+    also appended to the shared log with the connection."""
 
-    def __init__(self, ack_disconnect=True):
+    def __init__(self, ack_disconnect=True, nak=None, log=None):
         super().__init__()
         self.ack_disconnect = ack_disconnect
+        self.nak = nak
+        self.log = log
         self.queue = asyncio.Queue()
 
     async def send(self, data):
         self.sent.append(bytes(data))
         lpdu = decode(data)
+        if self.log is not None:
+            self.log.append((self, type(lpdu)))
         if isinstance(lpdu, ConnectRequest):
-            self.queue.put_nowait(connect_accept_bytes(lpdu.bvlcMessageID))
+            if self.nak is None:
+                self.queue.put_nowait(connect_accept_bytes(lpdu.bvlcMessageID))
+            elif self.nak is not True:
+                nak = Result(
+                    result_function=ConnectRequest.bvlcFunction,
+                    result_code=0x01,
+                    error_class=ErrorClass.communication,
+                    error_code=self.nak,
+                )
+                nak.bvlcMessageID = lpdu.bvlcMessageID
+                self.queue.put_nowait(nak.encode().pduData)
         elif isinstance(lpdu, DisconnectRequest) and self.ack_disconnect:
             ack = DisconnectACK()
             ack.bvlcMessageID = lpdu.bvlcMessageID
@@ -292,6 +308,12 @@ class ScriptedConn(FakeConn):
         message = await self.queue.get()
         if message is None:
             raise StopAsyncIteration
+        return message
+
+    async def recv(self):
+        message = await self.queue.get()
+        if message is None:
+            raise ConnectionError("closed")
         return message
 
     def sent_types(self):
@@ -400,8 +422,9 @@ class TestHubConnectorRun(unittest.IsolatedAsyncioTestCase):
         assert connector.states == [HUB_CONNECTOR_CONNECTED_FAILOVER]
 
     async def test_primary_restored(self):
-        failover_conn = ScriptedConn()
-        primary_conn = ScriptedConn()
+        log = []
+        failover_conn = ScriptedConn(log=log)
+        primary_conn = ScriptedConn(log=log)
         self.connector = connector = ScriptedConnector(
             {
                 "wss://primary/": [
@@ -419,15 +442,155 @@ class TestHubConnectorRun(unittest.IsolatedAsyncioTestCase):
         await wait_for(
             lambda: connector.states[-1:] == [HUB_CONNECTOR_CONNECTED_PRIMARY]
         )
+        await wait_for(lambda: connector.connected.is_set())
+
+        # make before break, the primary hub accepted the connection before
+        # the failover hub connection was terminated, and the node was never
+        # without a hub connection
+        assert log == [
+            (failover_conn, ConnectRequest),
+            (primary_conn, ConnectRequest),
+            (failover_conn, DisconnectRequest),
+        ]
+        assert connector.states == [
+            HUB_CONNECTOR_CONNECTED_FAILOVER,
+            HUB_CONNECTOR_CONNECTED_PRIMARY,
+        ]
+        assert failover_conn.closed
+        assert not primary_conn.closed
+        assert connector._conn is primary_conn
+        assert connector.peer_vmac.addrAddr == xtob("010203040506")
+
+        # the adopted connection is used
+        primary_conn.sent.clear()
+        npdu = EncapsulatedNPDU(xtob("0120"))
+        npdu.bvlcMessageID = 9
+        await connector.indication(npdu.encode())
+        assert primary_conn.sent_types() == [EncapsulatedNPDU]
+
+    async def test_primary_rejects_keeps_failover(self):
+        failover_conn = ScriptedConn()
+        rejecting_conn = ScriptedConn(nak=ErrorCode.parameterOutOfRange)
+        silent_conn = ScriptedConn(nak=True)
+        primary_conn = ScriptedConn()
+        self.connector = connector = ScriptedConnector(
+            {
+                "wss://primary/": [
+                    OSError("primary down"),
+                    rejecting_conn,
+                    silent_conn,
+                    primary_conn,
+                ],
+                "wss://failover/": [failover_conn],
+            },
+            connect_wait_timeout=0.05,
+        )
+        connector.start()
+
+        # a NAK or no answer from the primary hub leaves the failover hub
+        # connection in use, the primary is retried until it accepts
+        await wait_for(lambda: connector._conn is primary_conn)
+        await wait_for(lambda: connector.connected.is_set())
+        assert rejecting_conn.closed
+        assert silent_conn.closed
+        assert failover_conn.sent_types() == [ConnectRequest, DisconnectRequest]
+        assert connector.states == [
+            HUB_CONNECTOR_CONNECTED_FAILOVER,
+            HUB_CONNECTOR_CONNECTED_PRIMARY,
+        ]
+        assert connector.attempts == [
+            "wss://primary/",
+            "wss://failover/",
+            "wss://primary/",
+            "wss://primary/",
+            "wss://primary/",
+        ]
+
+    async def test_primary_duplicate_vmac(self):
+        failover_conn = ScriptedConn()
+        second_failover_conn = ScriptedConn()
+        primary_conn = ScriptedConn()
+        changes = []
+        self.connector = connector = ScriptedConnector(
+            {
+                "wss://primary/": [
+                    OSError("primary down"),
+                    ScriptedConn(nak=ErrorCode.nodeDuplicateVmac),
+                    primary_conn,
+                ],
+                "wss://failover/": [failover_conn, second_failover_conn],
+            },
+            on_vmac_change=changes.append,
+        )
+        original = connector.vmac
+        connector.start()
+
+        # the VMAC is in use at the primary hub, the node chooses a new one
+        # and connects again, primary first (Clause AB.6.2.2)
+        await wait_for(lambda: connector._conn is primary_conn)
+        await wait_for(lambda: connector.connected.is_set())
+        assert changes == [connector.vmac]
+        assert connector.vmac != original
+        assert failover_conn.sent_types() == [ConnectRequest, DisconnectRequest]
+        assert decode(primary_conn.sent[0]).vmac_address.addrAddr == (
+            connector.vmac.addrAddr
+        )
+        assert second_failover_conn.sent == []
         assert connector.states == [
             HUB_CONNECTOR_CONNECTED_FAILOVER,
             HUB_CONNECTOR_NO_CONNECTION,
             HUB_CONNECTOR_CONNECTED_PRIMARY,
         ]
-        assert failover_conn.sent_types() == [ConnectRequest, DisconnectRequest]
+
+    async def test_failover_lost_during_primary_handshake(self):
+        failover_conn = ScriptedConn()
+        silent_conn = ScriptedConn(nak=True)
+        primary_conn = ScriptedConn()
+        self.connector = connector = ScriptedConnector(
+            {
+                "wss://primary/": [
+                    OSError("primary down"),
+                    silent_conn,
+                    primary_conn,
+                ],
+                "wss://failover/": [failover_conn],
+            },
+            connect_wait_timeout=5,
+        )
+        connector.start()
+        await wait_for(lambda: silent_conn.sent)
+
+        # the failover hub goes away while the primary has not answered, the
+        # half made connection is closed and the primary is tried again
+        failover_conn.lost()
+        await wait_for(lambda: connector._conn is primary_conn)
+        await wait_for(lambda: connector.connected.is_set())
+        assert silent_conn.closed
+        assert connector.states == [
+            HUB_CONNECTOR_CONNECTED_FAILOVER,
+            HUB_CONNECTOR_NO_CONNECTION,
+            HUB_CONNECTOR_CONNECTED_PRIMARY,
+        ]
+
+    async def test_close_during_handover(self):
+        failover_conn = ScriptedConn(ack_disconnect=False)
+        primary_conn = ScriptedConn()
+        self.connector = connector = ScriptedConnector(
+            {
+                "wss://primary/": [OSError("primary down"), primary_conn],
+                "wss://failover/": [failover_conn],
+            },
+            disconnect_wait_timeout=5,
+        )
+        connector.start()
+
+        # the primary hub accepted, the failover hub does not acknowledge
+        # the Disconnect-Request, and the application closes
+        await wait_for(lambda: connector._primary_conn is primary_conn)
+        await connector.close()
+        assert primary_conn.closed
         assert failover_conn.closed
-        assert primary_conn.sent_types() == [ConnectRequest]
-        assert connector._conn is primary_conn
+        assert connector.states[-1] == HUB_CONNECTOR_NO_CONNECTION
 
     async def test_lost_connection_retries_primary_first(self):
         first_conn = ScriptedConn()

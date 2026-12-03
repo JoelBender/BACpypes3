@@ -414,14 +414,21 @@ connected to wss://localhost:4445/ as 0x12c96f460a7e
 While on the failover hub, each node keeps trying the primary hub. The first
 attempt is after `sc-minimum-reconnect-time` (2 seconds), and the time between
 attempts doubles up to `sc-maximum-reconnect-time` (30 seconds). Start the
-primary hub again. On each node's next attempt it connects, disconnects from
-the failover hub, and is back on the primary hub (Clause AB.5.2):
+primary hub again. On each node's next attempt the primary hub accepts its
+Connect-Request, then the node disconnects from the failover hub and is back
+on the primary hub (Clause AB.5.2). The failover hub connection stays in use
+until the primary hub has accepted, so the node is never without a hub:
 
 ```
 hub connector: connected-to-failover wss://localhost:4445/
-hub connector: no-hub-connection
 hub connector: connected-to-primary wss://localhost:4443/
 ```
+
+If the primary hub answers the Connect-Request with a NAK, or doesn't answer
+within `sc-connect-wait-timeout`, the node stays on the failover hub and tries
+again later. A NAK of `node-duplicate-vmac` is the exception: the node chooses
+a new VMAC, disconnects from the failover hub, and connects again with it,
+primary hub first.
 
 Some things to know when trying this:
 
@@ -557,6 +564,12 @@ accepts it.
   VMAC, is accepted. A broadcast, or a message for any other VMAC, is
   discarded (Clause AB.4.2.2). This node sends messages on a direct
   connection with both VMACs omitted.
+- **An originating VMAC.** A message on a direct connection that has an
+  originating VMAC, even the peer's own, gets a NAK of
+  `parameter-out-of-range` without VMACs, and isn't processed (Clauses
+  AB.3.1.5 and AB.4.2.2). The connection stays up. This is the same whether
+  bacpypes3 initiated or accepted the connection. Other implementations may
+  use `header-encoding-error` for this.
 - **Inactivity.** An accepted connection with no messages at all for 600
   seconds is closed. That's the `inactivity_timeout` default of
   `SCNodeSwitch`, and an initiating peer that sends heartbeats never reaches
@@ -579,6 +592,11 @@ accepts it.
   `sc-direct.py --json sc-direct-b.json --peer <your device instance>`. Your
   device has to answer the Who-Is, and the Address-Resolution with its accept
   URIs, through the hub.
+- **Compared with the reference stack.**
+  [reference-comparison.md](reference-comparison.md) lists where bacpypes3
+  and the Java BACnet/SC reference stack (BSCref 3.1) behave differently,
+  including the error codes each one sends, and notes on testing one against
+  the other.
 
 ## Watching packets move through the stack
 
@@ -856,18 +874,27 @@ DEBUG:bacpypes3.sc.service.SCHubConnector:_connect 'wss://localhost:4443/'
 DEBUG:bacpypes3.sc.service.SCHubConnector:    - primary still unavailable: ConnectionRefusedError(111, "Connect call failed ('127.0.0.1', 4443)")
 ```
 
-When the primary hub is back, the WebSocket connection to it succeeds first.
-Then the connector disconnects from the failover hub with a
-Disconnect-Request, and sends its Connect-Request on the new connection:
+When the primary hub is back, the connector sends its Connect-Request on the
+new connection while the failover hub connection is still the one in use.
+Only after the Connect-Accept does it disconnect from the failover hub with a
+Disconnect-Request. Then the run loop takes over the primary hub connection,
+without sending a second Connect-Request:
 
 ```
 DEBUG:bacpypes3.sc.service.SCHubConnector:_connect 'wss://localhost:4443/'
-DEBUG:bacpypes3.sc.service.SCHubConnector:    - primary hub reachable
+DEBUG:bacpypes3.sc.service.SCHubConnector:_primary_handshake
+DEBUG:bacpypes3.sc.service.SCHubConnector:    - primary hub accepted
 DEBUG:bacpypes3.sc.service.SCHubConnector:_disconnect
-hub connector: no-hub-connection
+DEBUG:bacpypes3.sc.service.SCHubConnector:_fsm_message <bacpypes3.sc.bvll.DisconnectACK object at ...>
+DEBUG:bacpypes3.sc.service.SCHubConnector:_close_connection
 DEBUG:bacpypes3.sc.service.SCHubConnector:_handle_connect_accept <bacpypes3.sc.bvll.ConnectAccept object at ...>
 hub connector: connected-to-primary wss://localhost:4443/
 ```
+
+Messages from the primary hub that arrive before the run loop takes over wait
+in the WebSocket connection. Messages the node sends while the
+Disconnect-Request is waiting for its ACK are dropped, as on any connection
+that is being disconnected.
 
 ### A router between BACnet/SC and BACnet/IP
 
