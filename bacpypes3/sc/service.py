@@ -8,7 +8,7 @@ import asyncio
 import enum
 import uuid
 from asyncio.tasks import Task
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
 import websockets
 
@@ -505,6 +505,54 @@ class BVLCPeer:
         await self._send(nak)
 
 
+class _RetiringHub(BVLCPeer):
+    """Finish a standby disconnect without sending its control messages on the primary."""
+
+    def __init__(self, conn: Any) -> None:
+        self.conn = conn
+
+    async def _send(self, lpdu: LPDU) -> None:
+        await self.conn.send(bytes(lpdu.encode().pduData))
+
+    async def disconnect(self, message_id: int, maximum_length: int) -> None:
+        request = DisconnectRequest()
+        request.bvlcMessageID = message_id
+        await self._send(request)
+        async for data in self.conn:
+            if isinstance(data, str):
+                await self.conn.close(code=WEBSOCKET_CLOSE_DATA_NOT_ACCEPTED)
+                return
+            if not 4 <= len(data) <= maximum_length:
+                continue
+            header = RawHeader(data)
+            if header.function not in (
+                LPCI.disconnectACK, LPCI.disconnectRequest, LPCI.result
+            ):
+                continue
+            decoded = await self._decode_message(data, header)
+            if decoded is None:
+                continue
+            reply, leftover = decoded
+            if not await self._validate(reply, header, leftover):
+                continue
+            if isinstance(reply, DisconnectRequest):
+                ack = DisconnectACK()
+                ack.bvlcMessageID = reply.bvlcMessageID
+                await self._send(ack)
+                return
+            if reply.bvlcMessageID == message_id and (
+                isinstance(reply, DisconnectACK)
+                or (
+                    isinstance(reply, Result)
+                    and reply.bvlcOriginatingVirtualAddress is None
+                    and reply.bvlcDestinationVirtualAddress is None
+                    and reply.result_code == 1
+                    and reply.result_function == LPCI.disconnectRequest
+                )
+            ):
+                return
+
+
 @bacpypes_debugging
 class SCHubConnector(BVLCPeer, Server[PDU]):
     """
@@ -621,6 +669,8 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
         self._primary_task: Optional[Task] = None
         self._primary_conn: Any = None
         self._primary_accept: Optional[ConnectAccept] = None
+        self._failover_read: Optional[Task] = None
+        self._last_primary_attempt: Optional[float] = None
 
         # lifecycle
         self._closing = False
@@ -1176,6 +1226,7 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
             if self._closing or self._state != HubConnectorState.CONNECTED:
                 break
             try:
+                self._last_primary_attempt = asyncio.get_running_loop().time()
                 conn = await self._connect(self._uris[0])
             except Exception as err:
                 if _debug:
@@ -1193,13 +1244,17 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
                 raise
 
             if isinstance(answer, ConnectAccept):
-                # primary is back, drop the failover hub connection
+                if self._closing or self._state != HubConnectorState.CONNECTED:
+                    await self._close_quietly(conn)
+                    return
+                # Wake the receive loop without interrupting a message handler.
                 if _debug:
                     SCHubConnector._debug("    - primary hub accepted")
                 self._primary_conn = conn
                 self._primary_accept = answer
                 self._primary_task = None
-                await self._disconnect()
+                if self._failover_read is not None:
+                    self._failover_read.cancel()
                 break
 
             await self._close_quietly(conn)
@@ -1279,6 +1334,38 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
             await conn.close()
         except Exception:
             pass
+
+    async def _failover_messages(self, conn: Any) -> AsyncIterator[Any]:
+        """Wake the standby reader for promotion without cancelling application work."""
+        messages = conn.__aiter__()
+        while self._primary_conn is None:
+            self._failover_read = asyncio.ensure_future(messages.__anext__())
+            try:
+                message = await self._failover_read
+            except StopAsyncIteration:
+                return
+            except asyncio.CancelledError:
+                if self._primary_conn is None or self._closing:
+                    raise
+                return
+            finally:
+                self._failover_read = None
+            yield message
+
+    async def _retire_failover(self, conn: Any) -> None:
+        """Finish only this socket's disconnect exchange after switching hubs."""
+        try:
+            await asyncio.wait_for(
+                _RetiringHub(conn).disconnect(
+                    self._next_message_id(), self.maximum_bvlc_length
+                ),
+                self.disconnect_wait_timeout,
+            )
+        except Exception as err:
+            if _debug:
+                SCHubConnector._debug("    - failover disconnect ended: %r", err)
+        finally:
+            await self._close_quietly(conn)
 
     async def _close_connection(self) -> None:
         """Close the active WebSocket connection (if any) and return to IDLE."""
@@ -1385,28 +1472,33 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
         backoff = self.minimum_reconnect_time
         self._uri_index = 0
         while not self._closing:
-            # a connection to the primary hub made while on the failover hub
-            conn = self._primary_conn
-            accept = self._primary_accept
-            self._primary_conn = None
-            self._primary_accept = None
-            if conn is not None:
-                self._uri_index = 0
-            else:
-                uri = self._current_uri()
-                self._state = HubConnectorState.AWAITING_WEBSOCKET
-                try:
-                    conn = await self._connect(uri)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as err:
-                    SCHubConnector._warning("connect to %s failed: %r", uri, err)
-                    self._state = HubConnectorState.IDLE
-                    if not await self._next_attempt(established=False, backoff=backoff):
-                        backoff = min(backoff * 2, self.maximum_reconnect_time)
-                    continue
+            uri = self._current_uri()
+            self._state = HubConnectorState.AWAITING_WEBSOCKET
+            try:
+                if self._uri_index == 0:
+                    self._last_primary_attempt = asyncio.get_running_loop().time()
+                conn = await self._connect(uri)
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:
+                SCHubConnector._warning("connect to %s failed: %r", uri, err)
+                self._state = HubConnectorState.IDLE
+                if not await self._next_attempt(established=False, backoff=backoff):
+                    backoff = min(backoff * 2, self.maximum_reconnect_time)
+                continue
 
-            established = await self._session(conn, accept)
+            established = await self._session(conn)
+            if self._primary_conn is not None and not self._closing:
+                primary, accept = self._primary_conn, self._primary_accept
+                self._primary_conn = self._primary_accept = None
+                self._uri_index = 0
+                retiring = asyncio.ensure_future(self._retire_failover(conn))
+                try:
+                    established = await self._session(primary, accept)
+                finally:
+                    if not retiring.done():
+                        await self._close_quietly(conn)
+                    await retiring
             if established:
                 backoff = self.minimum_reconnect_time
             if not await self._next_attempt(established=established, backoff=backoff):
@@ -1426,7 +1518,8 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
                 self._state = HubConnectorState.AWAITING_ACCEPT
                 await self._handle_connect_accept(accept)
                 established = True
-            async for message in conn:
+            messages = self._failover_messages(conn) if self._uri_index else conn
+            async for message in messages:
                 # only binary frames carry BVLC messages (Clause AB.7.5.3)
                 if isinstance(message, str):
                     SCHubConnector._warning("text frame received, closing")
@@ -1441,6 +1534,9 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
             if _debug:
                 SCHubConnector._debug("    - connection ended: %r", err)
         finally:
+            if self._primary_conn is not None and not self._closing:
+                # The run loop owns the old socket until retirement finishes.
+                self._conn = None
             await self._close_connection()
 
         return established
@@ -1451,14 +1547,13 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
         if self._closing:
             return True
 
-        # primary is back, use it right away
-        if self._primary_conn is not None:
-            return True
-
         # a lost connection is retried on the primary hub first
         if established:
             self._uri_index = 0
-            await asyncio.sleep(self.minimum_reconnect_time)
+            if self._last_primary_attempt is not None:
+                elapsed = asyncio.get_running_loop().time() - self._last_primary_attempt
+                if elapsed < self.minimum_reconnect_time:
+                    await asyncio.sleep(self.minimum_reconnect_time - elapsed)
             return True
 
         # primary failed, try the failover hub right away
@@ -1488,6 +1583,7 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
             await self._close_quietly(conn)
             self._set_connector_state(HUB_CONNECTOR_NO_CONNECTION)
 
-        if self._run_task is not None:
-            self._run_task.cancel()
-            self._run_task = None
+        task, self._run_task = self._run_task, None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)

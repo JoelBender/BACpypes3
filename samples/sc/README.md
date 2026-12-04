@@ -124,6 +124,10 @@ names it, relative to the JSON file:
 The applications read that name themselves. `--sc-key` or the
 `BACPYPES_SC_PRIVATE_KEY` environment variable takes precedence.
 
+On Windows, install the `cryptography` extra to include `pywin32`. Generated
+key files use a protected access control list granting access to the writing
+account. Run the sample and its key enrollment under the same account.
+
 ### Addresses and network numbers
 
 | Device | Instance | VMAC | Networks |

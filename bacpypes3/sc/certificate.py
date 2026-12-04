@@ -88,10 +88,63 @@ def public_key_bytes(key: Any) -> bytes:
 def write_private_key(path: str, data: bytes) -> None:
     """Write a private key readable only by its owner, also when the file
     already exists."""
+    if os.name == "nt":
+        _write_windows_private_key(path, data)
+        return
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "wb") as file:
         file.write(data)
     os.chmod(path, 0o600)
+
+
+def _write_windows_private_key(path: str, data: bytes) -> None:
+    """Create a protected sibling before publishing the key at its final path."""
+    from contextlib import closing
+    from uuid import uuid4
+
+    import ntsecuritycon
+    import pywintypes
+    import win32api
+    import win32file
+    import win32security as security
+
+    with closing(security.OpenProcessToken(win32api.GetCurrentProcess(), security.TOKEN_QUERY)) as token:
+        user, _ = security.GetTokenInformation(token, security.TokenUser)
+    sid = security.ConvertSidToStringSid(user)
+    attributes = pywintypes.SECURITY_ATTRIBUTES()
+    attributes.bInheritHandle = False
+    attributes.SECURITY_DESCRIPTOR = security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+        f"O:{sid}D:P(A;;FA;;;{sid})", security.SDDL_REVISION_1
+    )
+    temporary = os.path.join(os.path.dirname(path), f".bacnet-key-{uuid4().hex}.tmp")
+    handle = win32file.CreateFile(
+        temporary, win32file.GENERIC_WRITE, 0, attributes, win32file.CREATE_NEW,
+        win32file.FILE_ATTRIBUTE_NORMAL, None,
+    )
+    try:
+        with closing(handle):
+            # Some filesystems accept security attributes without enforcing them.
+            actual = security.GetSecurityInfo(
+                handle, security.SE_FILE_OBJECT,
+                security.OWNER_SECURITY_INFORMATION | security.DACL_SECURITY_INFORMATION,
+            )
+            acl = actual.GetSecurityDescriptorDacl()
+            owner_ace = ((security.ACCESS_ALLOWED_ACE_TYPE, 0), ntsecuritycon.FILE_ALL_ACCESS, user)
+            if (
+                actual.GetSecurityDescriptorOwner() != user
+                or acl is None
+                or acl.GetAceCount() != 1
+                or acl.GetAce(0) != owner_ace
+                or not actual.GetSecurityDescriptorControl()[0] & security.SE_DACL_PROTECTED
+            ):
+                raise PermissionError("filesystem did not apply owner-only access to the private key")
+            _, written = win32file.WriteFile(handle, data)
+            if written != len(data):
+                raise OSError("incomplete private key write")
+        os.replace(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise
 
 
 def load_certificate(data: Union[bytes, str]) -> Optional[x509.Certificate]:

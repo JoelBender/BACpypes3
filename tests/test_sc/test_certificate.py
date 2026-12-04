@@ -144,14 +144,46 @@ def test_check_errors(pki, change, error_code):
     assert err.value.errorCode == error_code
 
 
-def test_write_private_key(tmp_path):
+@pytest.mark.parametrize("existing", [False, True])
+def test_write_private_key(tmp_path, existing):
     path = str(tmp_path / "key.pem")
-    with open(path, "wb") as file:
-        file.write(b"old")
-    os.chmod(path, 0o644)
+    if existing:
+        with open(path, "wb") as file:
+            file.write(b"old")
+        os.chmod(path, 0o644)
     write_private_key(path, b"new")
     assert (tmp_path / "key.pem").read_bytes() == b"new"
-    assert os.stat(path).st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        assert os.stat(path).st_mode & 0o777 == 0o600
+        return
+
+    from contextlib import closing
+
+    import ntsecuritycon
+    import win32api
+    import win32security as security
+
+    with closing(security.OpenProcessToken(win32api.GetCurrentProcess(), security.TOKEN_QUERY)) as token:
+        user, _ = security.GetTokenInformation(token, security.TokenUser)
+    info = security.GetFileSecurity(
+        path, security.OWNER_SECURITY_INFORMATION | security.DACL_SECURITY_INFORMATION
+    )
+    assert info.GetSecurityDescriptorOwner() == user
+    assert info.GetSecurityDescriptorControl()[0] & security.SE_DACL_PROTECTED
+    acl = info.GetSecurityDescriptorDacl()
+    assert acl.GetAceCount() == 1
+    assert acl.GetAce(0) == ((security.ACCESS_ALLOWED_ACE_TYPE, 0), ntsecuritycon.FILE_ALL_ACCESS, user)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows file sharing")
+def test_locked_private_key_survives_failed_replacement(tmp_path):
+    path = tmp_path / "key.pem"
+    write_private_key(str(path), b"old")
+    with path.open("rb") as reader:
+        with pytest.raises(PermissionError):
+            write_private_key(str(path), b"new")
+        assert reader.read() == b"old"
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_cari_request_round_trip(pki):

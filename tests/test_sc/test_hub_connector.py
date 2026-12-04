@@ -456,7 +456,7 @@ class TestHubConnectorRun(unittest.IsolatedAsyncioTestCase):
             HUB_CONNECTOR_CONNECTED_FAILOVER,
             HUB_CONNECTOR_CONNECTED_PRIMARY,
         ]
-        assert failover_conn.closed
+        await wait_for(lambda: failover_conn.closed)
         assert not primary_conn.closed
         assert connector._conn is primary_conn
         assert connector.peer_vmac.addrAddr == xtob("010203040506")
@@ -467,6 +467,53 @@ class TestHubConnectorRun(unittest.IsolatedAsyncioTestCase):
         npdu.bvlcMessageID = 9
         await connector.indication(npdu.encode())
         assert primary_conn.sent_types() == [EncapsulatedNPDU]
+
+    async def test_primary_carries_traffic_before_failover_disconnect_ack(self):
+        failover = ScriptedConn(ack_disconnect=False)
+        primary = ScriptedConn()
+        self.connector = connector = ScriptedConnector(
+            {
+                "wss://primary/": [OSError("primary down"), primary],
+                "wss://failover/": [failover],
+            },
+            disconnect_wait_timeout=1,
+        )
+        capture = UpstreamCapture()
+        bind(capture, connector)
+        connector.start()
+        await wait_for(lambda: DisconnectRequest in failover.sent_types())
+
+        npdu = EncapsulatedNPDU(xtob("0120"))
+        npdu.bvlcMessageID = 9
+        message = npdu.encode()
+        await connector.indication(message)
+        assert primary.sent_types() == [ConnectRequest, EncapsulatedNPDU]
+        assert not failover.closed
+        primary.queue.put_nowait(message.pduData)
+        await wait_for(lambda: len(capture.received) == 1)
+        assert bytes(capture.received[0].pduData) == bytes(message.pduData)
+
+        ack = DisconnectACK()
+        ack.bvlcMessageID = decode(failover.sent[-1]).bvlcMessageID
+        failover.queue.put_nowait(ack.encode().pduData)
+        await wait_for(lambda: failover.closed)
+        assert connector._conn is primary and connector.connected.is_set()
+
+    async def test_retiring_failover_timeout_leaves_primary_connected(self):
+        failover = ScriptedConn(ack_disconnect=False)
+        primary = ScriptedConn()
+        self.connector = connector = ScriptedConnector(
+            {
+                "wss://primary/": [OSError("primary down"), primary],
+                "wss://failover/": [failover],
+            },
+        )
+        connector.start()
+        await wait_for(lambda: DisconnectRequest in failover.sent_types())
+        assert connector._conn is primary and not failover.closed
+        await wait_for(lambda: failover.closed)
+        assert connector._conn is primary and connector.connected.is_set()
+        assert not primary.closed
 
     async def test_primary_rejects_keeps_failover(self):
         failover_conn = ScriptedConn()
@@ -586,7 +633,7 @@ class TestHubConnectorRun(unittest.IsolatedAsyncioTestCase):
 
         # the primary hub accepted, the failover hub does not acknowledge
         # the Disconnect-Request, and the application closes
-        await wait_for(lambda: connector._primary_conn is primary_conn)
+        await wait_for(lambda: DisconnectRequest in failover_conn.sent_types())
         await connector.close()
         assert primary_conn.closed
         assert failover_conn.closed
@@ -613,6 +660,26 @@ class TestHubConnectorRun(unittest.IsolatedAsyncioTestCase):
 
         assert connector.attempts == ["wss://primary/", "wss://primary/"]
         assert failover_conn.sent == []
+
+    async def test_reconnect_interval_runs_from_last_primary_attempt(self):
+        first, second, third = ScriptedConn(), ScriptedConn(), ScriptedConn()
+        self.connector = connector = ScriptedConnector(
+            {"wss://primary/": [first, second, third]},
+            minimum_reconnect_time=0.4, maximum_reconnect_time=0.4,
+        )
+        connector.start()
+        await wait_for(connector.connected.is_set)
+        await asyncio.sleep(0.45)
+        first.lost()
+        await wait_for(
+            lambda: connector._conn is second and connector.connected.is_set(), 0.2
+        )
+        start = time.monotonic()
+        second.lost()
+        await wait_for(
+            lambda: connector._conn is third and connector.connected.is_set()
+        )
+        assert time.monotonic() - start >= 0.37
 
 
 if __name__ == "__main__":

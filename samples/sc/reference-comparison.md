@@ -76,16 +76,14 @@ bacpypes3.
    - The reference keeps two `SCConnection`s and switches traffic to the primary as soon as it is
      connected.
    - bacpypes3 sends its Connect-Request on the new primary connection while the failover
-     connection is still in use. After the Connect-Accept, it disconnects from the failover and
-     takes over the primary connection without a second Connect-Request. The node is never
-     reported as `no-hub-connection` in between. Messages it sends while the failover's
-     Disconnect-Request waits for its ACK are dropped.
+     connection is still in use. After the Connect-Accept, the primary carries application
+     traffic while the old connection completes its disconnect exchange.
    - If the primary NAKs the Connect-Request or doesn't answer, bacpypes3 stays on the failover.
      A NAK of NODE_DUPLICATE_VMAC makes it choose a new VMAC, disconnect from the failover, and
      connect again, primary first.
 8. **Losing an established primary.** The reference retries the primary immediately. bacpypes3
-   waits `minimum_reconnect_time` first. Both try the primary before the failover, as AB.5.2
-   requires.
+   retries as soon as the minimum interval since its last primary connection attempt has
+   elapsed. Both try the primary before the failover, as AB.5.2 requires.
 9. **Announcements.** On every *primary* connection, the reference connector itself sends
    I-Am-Router-To-Network and Network-Number-Is, but not on a failover connection. The bacpypes3
    library sends neither; that code is commented out. The `sc-router.py` sample announces on both
