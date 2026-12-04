@@ -12,6 +12,7 @@ signed by an issuer, expired, in that order.
 
 import datetime
 import os
+import sys
 
 import pytest
 
@@ -173,6 +174,28 @@ def test_write_private_key(tmp_path, existing):
     acl = info.GetSecurityDescriptorDacl()
     assert acl.GetAceCount() == 1
     assert acl.GetAce(0) == ((security.ACCESS_ALLOWED_ACE_TYPE, 0), ntsecuritycon.FILE_ALL_ACCESS, user)
+
+
+def test_write_private_key_without_pywin32(tmp_path, monkeypatch):
+    # without pywin32 the key is not written unprotected, the error says
+    # what is missing and how to install it
+    for name in (
+        "ntsecuritycon",
+        "pywintypes",
+        "win32api",
+        "win32file",
+        "win32security",
+    ):
+        monkeypatch.setitem(sys.modules, name, None)
+    path = tmp_path / "key.pem"
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "name", "nt")
+        with pytest.raises(
+            ImportError, match=r"pywin32 .*bacpypes3\[cryptography\]"
+        ) as err:
+            write_private_key(str(path), b"new")
+    assert err.value.name == "ntsecuritycon"
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows file sharing")

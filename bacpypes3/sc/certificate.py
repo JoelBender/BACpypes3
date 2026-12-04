@@ -97,16 +97,31 @@ def write_private_key(path: str, data: bytes) -> None:
     os.chmod(path, 0o600)
 
 
+def _windows_security() -> tuple[Any, Any, Any, Any, Any]:
+    """The pywin32 modules that restrict a private key file to its owner,
+    the key is not written without them."""
+    try:
+        import ntsecuritycon
+        import pywintypes
+        import win32api
+        import win32file
+        import win32security
+    except ImportError as err:
+        raise ImportError(
+            "pywin32 is needed on Windows to write a private key readable"
+            " only by its owner, it is installed with the cryptography"
+            ' extra: pip install "bacpypes3[cryptography]"',
+            name=err.name,
+        ) from err
+    return ntsecuritycon, pywintypes, win32api, win32file, win32security
+
+
 def _write_windows_private_key(path: str, data: bytes) -> None:
     """Create a protected sibling before publishing the key at its final path."""
     from contextlib import closing
     from uuid import uuid4
 
-    import ntsecuritycon
-    import pywintypes
-    import win32api
-    import win32file
-    import win32security as security
+    ntsecuritycon, pywintypes, win32api, win32file, security = _windows_security()
 
     with closing(security.OpenProcessToken(win32api.GetCurrentProcess(), security.TOKEN_QUERY)) as token:
         user, _ = security.GetTokenInformation(token, security.TokenUser)
