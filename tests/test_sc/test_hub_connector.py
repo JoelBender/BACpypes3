@@ -517,6 +517,27 @@ class TestHubConnectorRun(unittest.IsolatedAsyncioTestCase):
         assert connector._conn is primary and connector.connected.is_set()
         assert not primary.closed
 
+    async def test_cancel_while_primary_pending_is_not_swallowed(self):
+        failover = ScriptedConn()
+        self.connector = connector = ScriptedConnector(
+            {
+                "wss://primary/": [OSError("primary down")],
+                "wss://failover/": [failover],
+            },
+        )
+        connector.start()
+        await wait_for(lambda: connector.connected.is_set())
+
+        # the primary hub has just accepted and the failover hub connection
+        # is waiting for a message when the run task is cancelled, that is
+        # not the promotion and the run task ends
+        connector._primary_conn = ScriptedConn()
+        connector._primary_accept = decode(connect_accept_bytes(1))
+        task = connector._run_task
+        task.cancel()
+        await asyncio.wait({task}, timeout=1.0)
+        assert task.cancelled()
+
     async def test_primary_rejects_keeps_failover(self):
         failover_conn = ScriptedConn()
         rejecting_conn = ScriptedConn(nak=ErrorCode.parameterOutOfRange)

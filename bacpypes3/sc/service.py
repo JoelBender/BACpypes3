@@ -669,7 +669,7 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
         self._primary_task: Optional[Task] = None
         self._primary_conn: Any = None
         self._primary_accept: Optional[ConnectAccept] = None
-        self._failover_read: Optional[Task] = None
+        self._promotion: Optional[asyncio.Future] = None
         self._last_primary_attempt: Optional[float] = None
 
         # lifecycle
@@ -1247,14 +1247,16 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
                 if self._closing or self._state != HubConnectorState.CONNECTED:
                     await self._close_quietly(conn)
                     return
-                # Wake the receive loop without interrupting a message handler.
+                # hand the connection to the run loop, the failover hub
+                # connection stops waiting for its next message
                 if _debug:
                     SCHubConnector._debug("    - primary hub accepted")
                 self._primary_conn = conn
                 self._primary_accept = answer
                 self._primary_task = None
-                if self._failover_read is not None:
-                    self._failover_read.cancel()
+                promotion = self._promotion
+                if (promotion is not None) and (not promotion.done()):
+                    promotion.set_result(None)
                 break
 
             await self._close_quietly(conn)
@@ -1336,21 +1338,43 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
             pass
 
     async def _failover_messages(self, conn: Any) -> AsyncIterator[Any]:
-        """Wake the standby reader for promotion without cancelling application work."""
+        """The messages received on the failover hub connection until the
+        primary hub has accepted the node.  The wait for the next message
+        ends when _retry_primary() completes the promotion future, a message
+        handler that is running is not interrupted.  The read is never
+        cancelled from outside, so a CancelledError here is always a
+        cancellation of the run task and is passed on."""
         messages = conn.__aiter__()
-        while self._primary_conn is None:
-            self._failover_read = asyncio.ensure_future(messages.__anext__())
-            try:
-                message = await self._failover_read
-            except StopAsyncIteration:
-                return
-            except asyncio.CancelledError:
-                if self._primary_conn is None or self._closing:
+        promotion = self._promotion = asyncio.get_running_loop().create_future()
+        try:
+            while self._primary_conn is None:
+                read = asyncio.ensure_future(messages.__anext__())
+                try:
+                    await asyncio.wait(
+                        {read, promotion}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                except BaseException:
+                    read.cancel()
                     raise
-                return
-            finally:
-                self._failover_read = None
-            yield message
+                if not read.done():
+                    # promoted, let the read finish before the connection is
+                    # read again to retire it
+                    read.cancel()
+                    await asyncio.wait({read})
+                if read.cancelled():
+                    return
+                try:
+                    message = read.result()
+                except StopAsyncIteration:
+                    return
+                # a message that arrived with the promotion is still handled
+                yield message
+        finally:
+            # a generator that is finalized late leaves a newer one alone
+            if self._promotion is promotion:
+                self._promotion = None
+            if not promotion.done():
+                promotion.cancel()
 
     async def _retire_failover(self, conn: Any) -> None:
         """Finish only this socket's disconnect exchange after switching hubs."""
