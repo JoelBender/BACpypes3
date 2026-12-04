@@ -446,7 +446,9 @@ class TestHubConnectorRun(unittest.IsolatedAsyncioTestCase):
 
         # make before break, the primary hub accepted the connection before
         # the failover hub connection was terminated, and the node was never
-        # without a hub connection
+        # without a hub connection; the failover Disconnect-Request is sent
+        # by the retiring task, possibly after the primary is in use
+        await wait_for(lambda: len(log) == 3)
         assert log == [
             (failover_conn, ConnectRequest),
             (primary_conn, ConnectRequest),
@@ -540,6 +542,7 @@ class TestHubConnectorRun(unittest.IsolatedAsyncioTestCase):
         await wait_for(lambda: connector.connected.is_set())
         assert rejecting_conn.closed
         assert silent_conn.closed
+        await wait_for(lambda: DisconnectRequest in failover_conn.sent_types())
         assert failover_conn.sent_types() == [ConnectRequest, DisconnectRequest]
         assert connector.states == [
             HUB_CONNECTOR_CONNECTED_FAILOVER,
