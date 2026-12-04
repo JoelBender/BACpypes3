@@ -164,7 +164,9 @@ def test_write_private_key(tmp_path, existing):
     import win32api
     import win32security as security
 
-    with closing(security.OpenProcessToken(win32api.GetCurrentProcess(), security.TOKEN_QUERY)) as token:
+    with closing(
+        security.OpenProcessToken(win32api.GetCurrentProcess(), security.TOKEN_QUERY)
+    ) as token:
         user, _ = security.GetTokenInformation(token, security.TokenUser)
     info = security.GetFileSecurity(
         path, security.OWNER_SECURITY_INFORMATION | security.DACL_SECURITY_INFORMATION
@@ -173,7 +175,11 @@ def test_write_private_key(tmp_path, existing):
     assert info.GetSecurityDescriptorControl()[0] & security.SE_DACL_PROTECTED
     acl = info.GetSecurityDescriptorDacl()
     assert acl.GetAceCount() == 1
-    assert acl.GetAce(0) == ((security.ACCESS_ALLOWED_ACE_TYPE, 0), ntsecuritycon.FILE_ALL_ACCESS, user)
+    assert acl.GetAce(0) == (
+        (security.ACCESS_ALLOWED_ACE_TYPE, 0),
+        ntsecuritycon.FILE_ALL_ACCESS,
+        user,
+    )
 
 
 def test_write_private_key_without_pywin32(tmp_path, monkeypatch):

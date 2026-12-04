@@ -123,36 +123,54 @@ def _write_windows_private_key(path: str, data: bytes) -> None:
 
     ntsecuritycon, pywintypes, win32api, win32file, security = _windows_security()
 
-    with closing(security.OpenProcessToken(win32api.GetCurrentProcess(), security.TOKEN_QUERY)) as token:
+    with closing(
+        security.OpenProcessToken(win32api.GetCurrentProcess(), security.TOKEN_QUERY)
+    ) as token:
         user, _ = security.GetTokenInformation(token, security.TokenUser)
     sid = security.ConvertSidToStringSid(user)
     attributes = pywintypes.SECURITY_ATTRIBUTES()
     attributes.bInheritHandle = False
-    attributes.SECURITY_DESCRIPTOR = security.ConvertStringSecurityDescriptorToSecurityDescriptor(
-        f"O:{sid}D:P(A;;FA;;;{sid})", security.SDDL_REVISION_1
+    attributes.SECURITY_DESCRIPTOR = (
+        security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+            f"O:{sid}D:P(A;;FA;;;{sid})", security.SDDL_REVISION_1
+        )
     )
     temporary = os.path.join(os.path.dirname(path), f".bacnet-key-{uuid4().hex}.tmp")
     handle = win32file.CreateFile(
-        temporary, win32file.GENERIC_WRITE, 0, attributes, win32file.CREATE_NEW,
-        win32file.FILE_ATTRIBUTE_NORMAL, None,
+        temporary,
+        win32file.GENERIC_WRITE,
+        0,
+        attributes,
+        win32file.CREATE_NEW,
+        win32file.FILE_ATTRIBUTE_NORMAL,
+        None,
     )
     try:
         with closing(handle):
             # Some filesystems accept security attributes without enforcing them.
             actual = security.GetSecurityInfo(
-                handle, security.SE_FILE_OBJECT,
-                security.OWNER_SECURITY_INFORMATION | security.DACL_SECURITY_INFORMATION,
+                handle,
+                security.SE_FILE_OBJECT,
+                security.OWNER_SECURITY_INFORMATION
+                | security.DACL_SECURITY_INFORMATION,
             )
             acl = actual.GetSecurityDescriptorDacl()
-            owner_ace = ((security.ACCESS_ALLOWED_ACE_TYPE, 0), ntsecuritycon.FILE_ALL_ACCESS, user)
+            owner_ace = (
+                (security.ACCESS_ALLOWED_ACE_TYPE, 0),
+                ntsecuritycon.FILE_ALL_ACCESS,
+                user,
+            )
             if (
                 actual.GetSecurityDescriptorOwner() != user
                 or acl is None
                 or acl.GetAceCount() != 1
                 or acl.GetAce(0) != owner_ace
-                or not actual.GetSecurityDescriptorControl()[0] & security.SE_DACL_PROTECTED
+                or not actual.GetSecurityDescriptorControl()[0]
+                & security.SE_DACL_PROTECTED
             ):
-                raise PermissionError("filesystem did not apply owner-only access to the private key")
+                raise PermissionError(
+                    "filesystem did not apply owner-only access to the private key"
+                )
             _, written = win32file.WriteFile(handle, data)
             if written != len(data):
                 raise OSError("incomplete private key write")
