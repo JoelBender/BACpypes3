@@ -4,6 +4,10 @@ Day-to-day use is in `README.md`. This file covers install details, output
 files, command options, the RDF encoding used by bacpypes3 0.1.0, and changes
 that could go upstream.
 
+The BACnet RDF data model used throughout is csml2rdf's `bacnet.ttl`
+(namespace `http://data.ashrae.org/bacnet/2024#`). For agent context, see
+`priority-array.md` and `text-to-sparql.md` in this directory.
+
 ## Install
 
 The RDF encoding used here needs the fixes in
@@ -69,7 +73,7 @@ python bacnet_site_scan.py --address <ip/prefix>
 python completeness_report.py
 python sparql_demos.py
 python sparql_demos.py --shacl
-python sparql_demos.py --csml bacnet.ttl      # csml2rdf ontology shapes
+python sparql_demos.py --csml bacnet.ttl      # csml2rdf data model shapes
 python upgrade_ttl_2024.py --ttl old.ttl --out old_2024.ttl
 python test_completeness_report.py
 ```
@@ -182,7 +186,7 @@ the device clock / object identifiers as csml2rdf strings). The queries use
 `PREFIX bacnet: <http://data.ashrae.org/bacnet/2024#>`; an older scan in
 `http://data.ashrae.org/bacnet/` is moved to 2024# in memory on load. See
 the comments in that file for real returns and what a row does and does not
-mean. `--csml bacnet.ttl` also validates against the csml2rdf ontology
+mean. `--csml bacnet.ttl` also validates against the csml2rdf RDF data model
 shapes (download `bacnet.ttl` from
 [JoelBender/csml2rdf](https://github.com/JoelBender/csml2rdf)).
 
@@ -212,7 +216,7 @@ and `PropertyValue` values as real RDF instead of Python text.
 [BACpypes3 #193](https://github.com/JoelBender/BACpypes3/pull/193) was
 squash-merged into upstream `main` on 2026-11-11 at 8:55 AM CT as
 [`0af7992`](https://github.com/JoelBender/BACpypes3/commit/0af7992192d5ae46bb953c65262273fbcba08df5).
-It lines the RDF output up with the csml2rdf ontology
+It lines the RDF output up with the csml2rdf RDF data model
 ([JoelBender/csml2rdf `bacnet.ttl`](https://github.com/JoelBender/csml2rdf/blob/main/bacnet.ttl)).
 It changes only the RDF output:
 
@@ -258,7 +262,7 @@ encoding refresh, not a new live scan.
 
 `python sparql_demos.py --csml bacnet.ttl` re-run 2026-11-11 against
 merged BACpypes3 `main` (`0af7992`) and csml2rdf `main` `bacnet.ttl`
-(`ed3351d`, pyshacl 0.40.2; ontology merged into the data so enumeration
+(`ed3351d`, pyshacl 0.40.2; bacnet.ttl merged into the data so enumeration
 classes resolve): 146 results on scan nodes, none of them a datatype
 result. All 72 object identifiers and the local-date / local-time strings
 pass their datatypes, and only one fails a pattern (instance 0, below).
@@ -273,7 +277,7 @@ pass their datatypes, and only one fails a pattern (instance 0, below).
 | 3 | MinCount | `object-list` | stored as `bacnet:contains`, not read as a list |
 | 3 | MinCount | `out-of-service` | not in the scan for those objects |
 | 3 | MinCount | network-port `protocol-level`, `changes-pending`, `network-type` | not read |
-| 2 | Class | `reliability` | proprietary value `Reliability.74` is not in the ontology |
+| 2 | Class | `reliability` | proprietary value `Reliability.74` is not in `bacnet.ttl` |
 | 1 | Class | `time-of-device-restart` | the TimeStamp blank node has no `rdf:type` |
 | 1 | Pattern | `object-identifier` | `device,0`, see below |
 
@@ -337,7 +341,7 @@ below is kept for builds without it.
 |---|---|
 | **Where** | `bacpypes3/rdf/core.py` → `DeviceGraph.create_object` |
 | **Today** | `create_device` already adds `(device_iri, RDF.type, BACNET.Device)`. `create_object` writes `bacnet:object-type` and `bacnet:object-identifier` and `bacnet:contains`, but **no** `rdf:type`. |
-| **Should emit** | `(object_iri, RDF.type, BACNET.Object)` (the `BACNET.Object` term already resolves). Optionally also a more specific class if/when the ontology defines per-type classes. |
+| **Should emit** | `(object_iri, RDF.type, BACNET.Object)` (the `BACNET.Object` term already resolves). Optionally also a more specific class if/when the RDF data model defines per-type classes. |
 | **Why** | Downstream SPARQL / SHACL expect `?obj a bacnet:Object`. Without the type triple, `sh:targetClass bacnet:Object` and simple `a bacnet:Object` queries miss every object even though `object-type` is present. |
 | **Sample workaround** | `type_as_object()` in `bacnet_site_scan.py` adds the triple after every `create_object` call when the library did not. |
 

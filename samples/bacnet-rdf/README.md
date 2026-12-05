@@ -12,9 +12,10 @@ without a live network.
 
 RDF represents data as triples: a subject, a predicate, and an object. Subjects
 and predicates are IRIs; objects may be IRIs or literals. A set of triples is a
-graph. Turtle is a compact text form of that graph. This sample uses the BACnet
-vocabulary at `http://data.ashrae.org/bacnet/2024#`, which is the encoding used
-by bacpypes3 0.1.0 and the csml2rdf ontology.
+graph. Turtle is a compact text form of that graph. The BACnet RDF data model
+used here is csml2rdf's `bacnet.ttl`, in the namespace
+`http://data.ashrae.org/bacnet/2024#`. It is what bacpypes3 0.1.0 and later
+write.
 
 The following is an illustrative fragment in the same form the scanner writes
 (not a dump of the checked-in sample):
@@ -127,6 +128,13 @@ reach it are first-class nodes in the sample's `scan:` namespace.
     scan:reachable true .
 ```
 
+## Notes for agents
+
+Two files in `docs/` are written for people and agents that query this graph:
+`docs/priority-array.md` explains how the priority array works and how it
+appears here, and `docs/text-to-sparql.md` walks from a question to a SPARQL
+query to a live BACpypes3 read, using the identifiers the graph records.
+
 ## Install and run
 
 bacpypes3 0.1.0 or later is required (earlier PyPI releases lack the RDF
@@ -158,6 +166,6 @@ command options, and upgrading an older Turtle file are documented in
 - SPARQL 1.1 Query Language: https://www.w3.org/TR/sparql11-query/
 - rdflib documentation: https://rdflib.readthedocs.io/en/stable/
 - pySHACL: https://github.com/RDFLib/pySHACL
-- csml2rdf (BACnet ontology, including `bacnet.ttl`): https://github.com/JoelBender/csml2rdf
+- csml2rdf, the BACnet RDF data model (`bacnet.ttl`): https://github.com/JoelBender/csml2rdf
 - BACpypes3 documentation: https://bacpypes3.readthedocs.io/
 - Command options and encoding notes for this sample: `docs/NOTES.md`
