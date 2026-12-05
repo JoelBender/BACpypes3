@@ -72,18 +72,30 @@ python completeness_report.py --shacl
 python sparql_demos.py --shacl
 ```
 
-Both use pyshacl, or pyshifty if that package is installed. A typical report
-looks like:
+Both use pyshacl, or pyshifty if that package is installed. Against the
+checked-in sample graph, `python completeness_report.py --shacl` does not
+conform: 48 focus nodes failed, all on `bacnet:description` (2 missing, 46
+blank). A trimmed excerpt, with device identifiers replaced:
 
 ```
 SHACL engine: pyshacl
 SHACL conforms: False
-SHACL focus nodes with violations: 4
-
-Constraint Violation in PatternConstraintComponent:
-    Focus Node: <bacnet://1000/analog-input,1>
-    Result Path: bacnet:description
-    Message: description is missing or blank
+SHACL focus nodes with violations: 48
+Validation Report
+Conforms: False
+Results (48):
+Constraint Violation in MinCountConstraintComponent (http://www.w3.org/ns/shacl#MinCountConstraintComponent):
+	Severity: sh:Violation
+	Focus Node: <bacnet://2000/device,2000>
+	Result Path: bacnet:description
+	Message: description is missing or blank
+Constraint Violation in PatternConstraintComponent (http://www.w3.org/ns/shacl#PatternConstraintComponent):
+	Severity: sh:Violation
+	Focus Node: <bacnet://1000/analog-value,1>
+	Value Node: Literal("")
+	Result Path: bacnet:description
+	Message: description is missing or blank
+...
 ```
 
 Non-conformance is common on a real site. Add `--strict` with `--shacl` if you
