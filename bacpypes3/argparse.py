@@ -264,6 +264,9 @@ class ArgumentParser(argparse.ArgumentParser):
         --debug [DEBUG [DEBUG ...]]     attach a handler to loggers
         --color                         debug in color
         --route-aware                   turn on route aware
+        --reuse-port                    share the UDP port (SO_REUSEPORT)
+        --endpoint-retry-interval SECS  delay between socket bind attempts
+        --endpoint-retry-count N        give up after N failed binds (0 = never)
     """
 
     _debug: Callable[..., None]
@@ -306,6 +309,27 @@ class ArgumentParser(argparse.ArgumentParser):
             "--route-aware",
             help="turn on route aware",
             action="store_true",
+            default=None,
+        )
+
+        # socket binding options
+        self.add_argument(
+            "--reuse-port",
+            help="allow other sockets to share the UDP port (SO_REUSEPORT)",
+            action="store_true",
+            default=None,
+        )
+        self.add_argument(
+            "--endpoint-retry-interval",
+            type=float,
+            help="seconds between attempts to bind a socket",
+            default=None,
+        )
+        self.add_argument(
+            "--endpoint-retry-count",
+            type=int,
+            help="give up after this many failed attempts to bind a socket, "
+            "0 means keep trying",
             default=None,
         )
 
@@ -388,6 +412,20 @@ class ArgumentParser(argparse.ArgumentParser):
             if _debug:
                 ArgumentParser._debug("    - route_aware: %r", result_args.route_aware)
             settings.route_aware = result_args.route_aware
+
+        # check for socket binding options
+        for setting_name in (
+            "reuse_port",
+            "endpoint_retry_interval",
+            "endpoint_retry_count",
+        ):
+            setting_value = getattr(result_args, setting_name)
+            if setting_value is not None:
+                if _debug:
+                    ArgumentParser._debug(
+                        "    - %s: %r", setting_name, setting_value
+                    )
+                settings[setting_name] = setting_value
 
     def interpret_debugging(self, result_args: argparse.Namespace) -> None:
         """Take the result of parsing the args and interpret them."""
