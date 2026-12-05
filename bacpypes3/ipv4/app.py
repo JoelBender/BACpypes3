@@ -108,6 +108,10 @@ class NormalApplication(
         # add the device object
         self.add_object(device_object)
 
+    async def ready(self) -> None:
+        """Wait for the link layer socket(s) to be bound."""
+        await self.normal.server.ready()
+
     def close(self):
         if _debug:
             NormalApplication._debug("close")

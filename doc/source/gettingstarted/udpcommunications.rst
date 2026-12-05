@@ -29,3 +29,62 @@ the same time they need to be configured with different ports.
     There are some BACnet routing and networking issues related to using these higher unoffical
     ports, but that is a topic for another tutorial.
 
+
+Port In Use
+-----------
+
+On Linux the unicast socket is opened *exclusively* by default, so if another
+process still has the port (for example the previous instance of your
+application hasn't finished shutting down) binding fails with
+``[Errno 98] Address already in use``.  The broadcast socket is always shared
+because every socket sharing a port gets its own copy of a broadcast, which
+lets several applications on the same subnet (on different IP addresses of a
+multi-homed host) listen for broadcasts on the same port.
+
+To share the unicast socket as well, use ``--reuse-port`` (or the
+``BACPYPES_REUSE_PORT`` environment variable, or the ``reuse_port`` setting).
+This is rarely what you want: both applications bind successfully and the
+kernel splits the unicast traffic between them, each peer address going to
+one or the other.  Windows does not support ``SO_REUSEPORT`` and ignores this
+setting.
+
+Retrying
+--------
+
+The sockets are bound by tasks that retry when binding fails, which covers
+both a port that is still in use and an interface that isn't up yet during
+boot.  The first failure is reported on stderr::
+
+    bacpypes3: cannot bind UDP 10.0.1.71:47808: [Errno 98] Address already in use, retrying every 1.0s
+
+The retry behavior is controlled by two settings, each of which can be given
+on the command line, as an environment variable, or in a configuration file:
+
+=============================  ====================================  =======
+Command line                   Environment variable                  Default
+=============================  ====================================  =======
+``--endpoint-retry-interval``  ``BACPYPES_ENDPOINT_RETRY_INTERVAL``  1.0
+``--endpoint-retry-count``     ``BACPYPES_ENDPOINT_RETRY_COUNT``     0
+=============================  ====================================  =======
+
+A retry count of zero means keep trying forever.  The application can wait
+for the sockets to be bound with ``await app.ready()``; with a non-zero retry
+count it raises the ``OSError`` when the retries have been exhausted, so the
+application can back off and try again, or give up:
+
+.. code-block:: python
+
+    while True:
+        app = Application.from_args(args)
+        try:
+            await app.ready()
+            break
+        except OSError as err:
+            sys.stderr.write(f"socket error: {err}, restarting in 5s\n")
+            app.close()
+            await asyncio.sleep(5)
+
+See ``samples/endpoint-retry.py`` for a complete example.  The
+``IPv4DatagramServer`` and ``IPv6DatagramServer`` classes also accept
+``retry_interval`` and ``retry_count`` keyword arguments (and
+``IPv4DatagramServer`` accepts ``reuse_port``) which override the settings.

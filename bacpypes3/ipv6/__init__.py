@@ -2,6 +2,7 @@
 IPv6
 """
 
+import sys
 import asyncio
 import socket
 import struct
@@ -10,6 +11,7 @@ import functools
 from typing import Any, Callable, List, Tuple, Optional, cast
 
 from ..debugging import ModuleLogger, bacpypes_debugging
+from ..settings import settings
 
 from ..comm import Server
 from ..pdu import LocalBroadcast, IPv6Address, IPv6LinkLocalMulticastAddress, PDU
@@ -17,9 +19,6 @@ from ..pdu import LocalBroadcast, IPv6Address, IPv6LinkLocalMulticastAddress, PD
 # some debugging
 _debug = 0
 _log = ModuleLogger(globals())
-
-# move this to settings sometime
-BACPYPES_ENDPOINT_RETRY_INTERVAL = 1.0
 
 
 @bacpypes_debugging
@@ -53,6 +52,10 @@ class IPv6DatagramServer(Server[PDU]):
     _debug: Callable[..., None]
     _exception: Callable[..., None]
     _transport_tasks: List[Any]
+    _endpoint_error: Optional[BaseException]
+
+    retry_interval: float
+    retry_count: int
 
     interface_index: int
     local_address: Tuple[str, int, int, int]
@@ -62,9 +65,33 @@ class IPv6DatagramServer(Server[PDU]):
     def __init__(
         self,
         address: IPv6Address,
+        *,
+        retry_interval: Optional[float] = None,
+        retry_count: Optional[int] = None,
     ) -> None:
+        """
+        Create the UDP endpoint for an address.  The socket is bound by a
+        task that keeps retrying when the bind fails, for example the
+        interface is not up yet or the port is still in use.  The
+        `retry_interval` and `retry_count` parameters default to the
+        `endpoint_retry_interval` and `endpoint_retry_count` settings; a
+        `retry_count` of zero means keep trying.  Use `await server.ready()`
+        to wait for the socket, it raises the OSError when the retries have
+        been exhausted.
+        """
         if _debug:
             IPv6DatagramServer._debug("__init__ %r", address)
+
+        # socket binding options
+        self.retry_interval = (
+            settings.endpoint_retry_interval
+            if retry_interval is None
+            else retry_interval
+        )
+        self.retry_count = (
+            settings.endpoint_retry_count if retry_count is None else retry_count
+        )
+        self._endpoint_error = None
 
         # grab the loop to create tasks and endpoints
         loop: asyncio.events.AbstractEventLoop = asyncio.get_running_loop()
@@ -85,28 +112,9 @@ class IPv6DatagramServer(Server[PDU]):
         if _debug:
             IPv6DatagramServer._debug("    - interface_index: %r", self.interface_index)
 
-        # create a local socket
-        local_socket = socket.socket(family=socket.AF_INET6, type=socket.SOCK_DGRAM)
-        if _debug:
-            IPv6DatagramServer._debug("    - local_socket: %r", local_socket)
-
-        # join the IANA assigned link-local multicast group
-        # TODO allow multiple/configurable multicast groups
-        for group in ["ff02::bac0"]:
-            local_socket.setsockopt(
-                socket.IPPROTO_IPV6,
-                socket.IPV6_JOIN_GROUP,
-                struct.pack(
-                    "16sI",
-                    socket.inet_pton(socket.AF_INET6, group),
-                    self.interface_index,
-                ),
-            )
-        local_socket.bind(address.addrTuple)
-
         # easy call to create a local endpoint
         local_endpoint_task = loop.create_task(
-            self.retrying_create_datagram_endpoint(loop, local_socket)
+            self.retrying_create_datagram_endpoint(loop, address.addrTuple)
         )
         if _debug:
             IPv6DatagramServer._debug(
@@ -119,9 +127,48 @@ class IPv6DatagramServer(Server[PDU]):
         # keep a list of things that need to complete before sending stuff
         self._transport_tasks = [local_endpoint_task]
 
+    def create_socket(self, addrTuple: Tuple[str, int, int, int]) -> socket.socket:
+        """
+        Create a socket bound to the address and joined to the multicast
+        group(s), closing it if any of that fails.
+        """
+        local_socket = socket.socket(family=socket.AF_INET6, type=socket.SOCK_DGRAM)
+        if _debug:
+            IPv6DatagramServer._debug("create_socket %r", local_socket)
+
+        try:
+            # join the IANA assigned link-local multicast group
+            # TODO allow multiple/configurable multicast groups
+            for group in ["ff02::bac0"]:
+                local_socket.setsockopt(
+                    socket.IPPROTO_IPV6,
+                    socket.IPV6_JOIN_GROUP,
+                    struct.pack(
+                        "16sI",
+                        socket.inet_pton(socket.AF_INET6, group),
+                        self.interface_index,
+                    ),
+                )
+            local_socket.bind(addrTuple)
+        except BaseException:
+            local_socket.close()
+            raise
+
+        return local_socket
+
     async def retrying_create_datagram_endpoint(
-        self, loop: asyncio.events.AbstractEventLoop, local_socket: socket.socket
+        self,
+        loop: asyncio.events.AbstractEventLoop,
+        addrTuple: Tuple[str, int, int, int],
     ):
+        """
+        Repeat attempts to create the socket and datagram endpoint, sometimes
+        during boot the interface isn't ready or the port is still in use by
+        another process.  The first failure is reported on stderr; after
+        `retry_count` failed attempts (if it is not zero) the OSError is
+        raised.
+        """
+
         # Factory that wires .server on the protocol BEFORE the socket can
         # deliver anything — see the matching comment in ipv4/__init__.py.
         def protocol_factory() -> "IPv6DatagramProtocol":
@@ -129,24 +176,67 @@ class IPv6DatagramServer(Server[PDU]):
             protocol.server = self
             return protocol
 
+        attempt = 0
         while True:
             try:
-                return await loop.create_datagram_endpoint(
-                    protocol_factory,
-                    sock=local_socket,
-                )
-            except OSError:
+                local_socket = self.create_socket(addrTuple)
+                try:
+                    return await loop.create_datagram_endpoint(
+                        protocol_factory,
+                        sock=local_socket,
+                    )
+                except BaseException:
+                    local_socket.close()
+                    raise
+            except OSError as err:
+                attempt += 1
                 if _debug:
                     IPv6DatagramServer._debug(
-                        "    - Could not create datagram endpoint, retrying..."
+                        "    - could not create datagram endpoint %r (%d): %r",
+                        addrTuple,
+                        attempt,
+                        err,
                     )
-                await asyncio.sleep(BACPYPES_ENDPOINT_RETRY_INTERVAL)
+                giving_up = self.retry_count and (attempt >= self.retry_count)
+                if giving_up:
+                    sys.stderr.write(
+                        f"bacpypes3: cannot bind UDP [{addrTuple[0]}]:{addrTuple[1]}:"
+                        f" {err}, giving up after {attempt} attempt(s)\n"
+                    )
+                    raise
+                if attempt == 1:
+                    sys.stderr.write(
+                        f"bacpypes3: cannot bind UDP [{addrTuple[0]}]:{addrTuple[1]}:"
+                        f" {err}, retrying every {self.retry_interval}s\n"
+                    )
+                await asyncio.sleep(self.retry_interval)
+
+    async def ready(self) -> None:
+        """
+        Wait for the socket to be bound.  If binding failed (the retry count
+        was exhausted) the OSError is raised, every time.
+        """
+        if self._transport_tasks:
+            if _debug:
+                IPv6DatagramServer._debug(
+                    "ready, waiting for tasks: %r", self._transport_tasks
+                )
+            await asyncio.gather(*self._transport_tasks)
+            self._transport_tasks = []
 
     def set_local_transport_protocol(self, address, task):
         if _debug:
             IPv6DatagramServer._debug(
                 "set_local_transport_protocol %r, %r", address, task
             )
+
+        # closed before it finished, or the retries were exhausted, in which
+        # case the exception is raised by ready()
+        if task.cancelled():
+            return
+        if task.exception() is not None:
+            self._endpoint_error = task.exception()
+            return
 
         # get the results of creating the datagram endpoint
         transport, protocol = task.result()
@@ -167,13 +257,7 @@ class IPv6DatagramServer(Server[PDU]):
             IPv6DatagramServer._debug("indication %r", pdu)
 
         # wait for set_local_transport_protocol to have been called
-        if self._transport_tasks:
-            if _debug:
-                IPv6DatagramServer._debug(
-                    "    - waiting for tasks: %r", self._transport_tasks
-                )
-            await asyncio.gather(*self._transport_tasks)
-            self._transport_tasks = []
+        await self.ready()
 
         # downstream packets can have a specific or local broadcast address
         if isinstance(pdu.pduDestination, LocalBroadcast):
@@ -205,6 +289,11 @@ class IPv6DatagramServer(Server[PDU]):
     def close(self) -> None:
         if _debug:
             IPv6DatagramServer._debug("close")
+
+        # stop trying to create the endpoint
+        for task in self._transport_tasks:
+            if not task.done():
+                task.cancel()
 
         # close the transport
         if self.transport:
