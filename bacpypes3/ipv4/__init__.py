@@ -199,11 +199,13 @@ class IPv4DatagramServer(Server[PDU]):
             # so it is always shared, which allows multiple stacks on the
             # same subnet (like a multi-homed host).
             if need_broadcast_endpoint:
+                # bind_socket is deliberately not reused here: it is bound to
+                # address.addrTuple, but this endpoint needs address.addrBroadcastTuple,
+                # and one socket cannot back two transports.
                 broadcast_endpoint_task = loop.create_task(
                     self.retrying_create_datagram_endpoint(
                         loop,
                         address.addrBroadcastTuple,
-                        bind_socket=bind_socket,
                         reuse_port=True,
                     )
                 )
