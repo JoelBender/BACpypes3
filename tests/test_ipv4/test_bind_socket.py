@@ -123,3 +123,58 @@ async def test_link_layer_socket(monkeypatch, link_layer_class):
         assert calls == [{"sock": caller_socket}]
     finally:
         link_layer.close()
+
+
+@pytest.mark.parametrize(
+    "link_layer_class, no_broadcast, expected_endpoints",
+    [
+        # the defaults: only a foreign device skips the broadcast socket
+        (NormalLinkLayer, None, 2),
+        (ForeignLinkLayer, None, 1),
+        (BBMDLinkLayer, None, 2),
+        # explicitly off
+        (NormalLinkLayer, True, 1),
+        (ForeignLinkLayer, True, 1),
+        (BBMDLinkLayer, True, 1),
+        # explicitly on
+        (NormalLinkLayer, False, 2),
+        (ForeignLinkLayer, False, 2),
+        (BBMDLinkLayer, False, 2),
+    ],
+)
+async def test_link_layer_no_broadcast(
+    monkeypatch, link_layer_class, no_broadcast, expected_endpoints
+):
+    """The link layers pass no_broadcast to the datagram server."""
+    # Linux-style platform, so a subnet address needs a broadcast socket
+    monkeypatch.setattr(ipv4, "os", SimpleNamespace(name="posix"))
+    address = IPv4Address("192.0.2.1/24:47808")
+
+    calls = []
+
+    async def create_endpoint(factory, **kwargs):
+        calls.append(kwargs)
+        endpoint_socket = Mock(spec=socket.socket)
+        endpoint_socket.getsockname.return_value = kwargs["local_addr"]
+        transport = Mock(spec=asyncio.DatagramTransport)
+        transport.get_extra_info.return_value = endpoint_socket
+        protocol = factory()
+        protocol.connection_made(transport)
+        return transport, protocol
+
+    monkeypatch.setattr(
+        asyncio.get_running_loop(), "create_datagram_endpoint", create_endpoint
+    )
+    kwargs = {} if no_broadcast is None else {"no_broadcast": no_broadcast}
+    link_layer = link_layer_class(address, **kwargs)
+    try:
+        await link_layer.server.ready()
+        assert len(calls) == expected_endpoints
+        if expected_endpoints == 1:
+            assert link_layer.server.broadcast_address is None
+            assert link_layer.server.broadcast_transport is None
+        else:
+            assert calls[1]["local_addr"] == address.addrBroadcastTuple
+            assert link_layer.server.broadcast_transport is not None
+    finally:
+        link_layer.close()

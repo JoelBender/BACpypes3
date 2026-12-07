@@ -57,20 +57,23 @@ For example::
 
     $ python3 -m bacpypes3 --address 192.168.0.10
 
-When building the stack in code, ``IPv4DatagramServer`` also accepts
-``no_broadcast=True``, which skips the broadcast socket even when the address
-has a subnet mask (``ForeignApplication`` uses this):
+When building the stack in code, ``IPv4DatagramServer`` and the link layer
+classes (``NormalLinkLayer``, ``ForeignLinkLayer``, ``BBMDLinkLayer``) also
+accept ``no_broadcast=True``, which skips the broadcast socket even when the
+address has a subnet mask:
 
 .. code-block:: python
 
-    from bacpypes3.ipv4 import IPv4DatagramServer
+    from bacpypes3.ipv4.link import NormalLinkLayer
     from bacpypes3.pdu import IPv4Address
 
-    server = IPv4DatagramServer(IPv4Address("192.168.0.10/24"), no_broadcast=True)
+    link_layer = NormalLinkLayer(IPv4Address("192.168.0.10/24"), no_broadcast=True)
 
-The link layer classes (``NormalLinkLayer``, ``ForeignLinkLayer``,
-``BBMDLinkLayer``) and ``Application.from_args`` do not take ``no_broadcast``,
-use one of the address forms above instead.
+A foreign device sends its broadcasts to its BBMD and drops the broadcasts it
+receives, so ``ForeignLinkLayer`` (like ``ForeignApplication``) defaults to
+``no_broadcast=True``; ``NormalLinkLayer`` and ``BBMDLinkLayer`` default to
+``False``.  ``Application.from_args`` does not take ``no_broadcast``, use one
+of the address forms above instead.
 
 A socket provided with ``bind_socket`` is only ever used for unicast, so to
 supply your own socket *and* have no broadcast socket, combine it with one of
