@@ -9,6 +9,7 @@ import pytest
 
 from bacpypes3 import ipv4
 from bacpypes3.ipv4.app import NormalApplication
+from bacpypes3.ipv4.link import BBMDLinkLayer, ForeignLinkLayer, NormalLinkLayer
 from bacpypes3.object import DeviceObject
 from bacpypes3.pdu import IPv4Address, LocalBroadcast
 
@@ -92,3 +93,33 @@ async def test_normal_application_socket_ownership(
 
     for _, transport, _ in endpoints:
         transport.close.assert_called()
+
+
+@pytest.mark.parametrize(
+    "link_layer_class", [NormalLinkLayer, ForeignLinkLayer, BBMDLinkLayer]
+)
+async def test_link_layer_socket(monkeypatch, link_layer_class):
+    """Every IPv4 link layer hands a caller's socket to its datagram server."""
+    address = IPv4Address("192.0.2.1:47808")
+    caller_socket = Mock(spec=socket.socket)
+    caller_socket.getsockname.return_value = address.addrTuple
+
+    calls = []
+
+    async def create_endpoint(factory, **kwargs):
+        calls.append(kwargs)
+        transport = Mock(spec=asyncio.DatagramTransport)
+        transport.get_extra_info.return_value = caller_socket
+        protocol = factory()
+        protocol.connection_made(transport)
+        return transport, protocol
+
+    monkeypatch.setattr(
+        asyncio.get_running_loop(), "create_datagram_endpoint", create_endpoint
+    )
+    link_layer = link_layer_class(address, bind_socket=caller_socket)
+    try:
+        await link_layer.server.ready()
+        assert calls == [{"sock": caller_socket}]
+    finally:
+        link_layer.close()

@@ -85,7 +85,9 @@ class ForeignLinkLayer(BIPForeign):
     multiplexer: UDPMultiplexer
     server: IPv4DatagramServer
 
-    def __init__(self, local_address: IPv4Address, **kwargs) -> None:
+    def __init__(
+        self, local_address: IPv4Address, bind_socket: Optional[socket] = None, **kwargs
+    ) -> None:
         if _debug:
             ForeignLinkLayer._debug(
                 "__init__ %r %r",
@@ -98,7 +100,7 @@ class ForeignLinkLayer(BIPForeign):
         # on the UDP multiplexer
         self.codec = BVLLCodec()
         self.multiplexer = UDPMultiplexer()
-        self.server = IPv4DatagramServer(local_address)
+        self.server = IPv4DatagramServer(local_address, bind_socket=bind_socket)
 
         bind(self, self.codec, self.multiplexer.annexJ)  # type: ignore[arg-type]
         bind(self.multiplexer, self.server)  # type: ignore[arg-type]
@@ -126,7 +128,9 @@ class BBMDLinkLayer(BIPBBMD):
     multiplexer: UDPMultiplexer
     server: IPv4DatagramServer
 
-    def __init__(self, local_address: IPv4Address, **kwargs) -> None:
+    def __init__(
+        self, local_address: IPv4Address, bind_socket: Optional[socket] = None, **kwargs
+    ) -> None:
         if _debug:
             BBMDLinkLayer._debug(
                 "__init__ %r %r",
@@ -139,7 +143,7 @@ class BBMDLinkLayer(BIPBBMD):
         # on the UDP multiplexer
         self.codec = BVLLCodec()
         self.multiplexer = UDPMultiplexer()
-        self.server = IPv4DatagramServer(local_address)
+        self.server = IPv4DatagramServer(local_address, bind_socket=bind_socket)
 
         bind(self, self.codec, self.multiplexer.annexJ)  # type: ignore[arg-type]
         bind(self.multiplexer, self.server)  # type: ignore[arg-type]
