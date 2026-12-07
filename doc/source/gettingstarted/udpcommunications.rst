@@ -48,6 +48,11 @@ kernel splits the unicast traffic between them, each peer address going to
 one or the other.  Windows does not support ``SO_REUSEPORT`` and ignores this
 setting.
 
+BACnet/IPv6 uses a single socket for both unicast and the ``ff02::bac0``
+multicast group, so the same rule applies to it: the socket is exclusive by
+default, and with ``--reuse-port`` every application sharing the port gets a
+copy of each multicast while unicast traffic is split between them.
+
 Retrying
 --------
 
@@ -86,5 +91,11 @@ application can back off and try again, or give up:
 
 See ``samples/endpoint-retry.py`` for a complete example.  The
 ``IPv4DatagramServer`` and ``IPv6DatagramServer`` classes also accept
-``retry_interval`` and ``retry_count`` keyword arguments (and
-``IPv4DatagramServer`` accepts ``reuse_port``) which override the settings.
+``reuse_port``, ``retry_interval`` and ``retry_count`` keyword arguments which
+override the settings.
+
+Both servers, and the IPv4 ``NormalLinkLayer``, ``ForeignLinkLayer`` and
+``BBMDLinkLayer``, also accept a ``bind_socket``: a socket the application has
+already created and bound.  It is used as-is and is not retried; it is only
+used for the unicast endpoint (an IPv4 broadcast endpoint gets its own
+socket), and for IPv6 joining the multicast group is up to the application.

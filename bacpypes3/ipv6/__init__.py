@@ -2,6 +2,7 @@
 IPv6
 """
 
+import os
 import sys
 import asyncio
 import socket
@@ -54,6 +55,7 @@ class IPv6DatagramServer(Server[PDU]):
     _transport_tasks: List[Any]
     _endpoint_error: Optional[BaseException]
 
+    reuse_port: bool
     retry_interval: float
     retry_count: int
 
@@ -65,7 +67,9 @@ class IPv6DatagramServer(Server[PDU]):
     def __init__(
         self,
         address: IPv6Address,
+        bind_socket: Optional[socket.socket] = None,
         *,
+        reuse_port: Optional[bool] = None,
         retry_interval: Optional[float] = None,
         retry_count: Optional[int] = None,
     ) -> None:
@@ -73,16 +77,26 @@ class IPv6DatagramServer(Server[PDU]):
         Create the UDP endpoint for an address.  The socket is bound by a
         task that keeps retrying when the bind fails, for example the
         interface is not up yet or the port is still in use.  The
-        `retry_interval` and `retry_count` parameters default to the
-        `endpoint_retry_interval` and `endpoint_retry_count` settings; a
-        `retry_count` of zero means keep trying.  Use `await server.ready()`
-        to wait for the socket, it raises the OSError when the retries have
-        been exhausted.
+        `reuse_port`, `retry_interval`, and `retry_count` parameters
+        default to the `reuse_port`, `endpoint_retry_interval`, and
+        `endpoint_retry_count` settings; a `retry_count` of zero means
+        keep trying.  Use `await server.ready()` to wait for the socket,
+        it raises the OSError when the retries have been exhausted.
+
+        A `bind_socket` provided by the application is used as-is: it is
+        not retried, and joining the multicast group(s) is up to the
+        application.
         """
         if _debug:
             IPv6DatagramServer._debug("__init__ %r", address)
 
-        # socket binding options
+        # socket binding options, the unicast and multicast traffic share
+        # one socket so it is exclusive unless reuse_port is set
+        self.reuse_port = (
+            (settings.reuse_port if reuse_port is None else reuse_port)
+            and ("nt" not in os.name)
+            and hasattr(socket, "SO_REUSEPORT")
+        )
         self.retry_interval = (
             settings.endpoint_retry_interval
             if retry_interval is None
@@ -91,6 +105,13 @@ class IPv6DatagramServer(Server[PDU]):
         self.retry_count = (
             settings.endpoint_retry_count if retry_count is None else retry_count
         )
+        if _debug:
+            IPv6DatagramServer._debug(
+                "    - reuse_port, retry_interval, retry_count: %r, %r, %r",
+                self.reuse_port,
+                self.retry_interval,
+                self.retry_count,
+            )
         self._endpoint_error = None
 
         # grab the loop to create tasks and endpoints
@@ -114,7 +135,9 @@ class IPv6DatagramServer(Server[PDU]):
 
         # easy call to create a local endpoint
         local_endpoint_task = loop.create_task(
-            self.retrying_create_datagram_endpoint(loop, address.addrTuple)
+            self.retrying_create_datagram_endpoint(
+                loop, address.addrTuple, bind_socket=bind_socket
+            )
         )
         if _debug:
             IPv6DatagramServer._debug(
@@ -137,6 +160,11 @@ class IPv6DatagramServer(Server[PDU]):
             IPv6DatagramServer._debug("create_socket %r", local_socket)
 
         try:
+            # share the port with other sockets, every socket gets a copy
+            # of a multicast but unicast traffic is split between them
+            if self.reuse_port:
+                local_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+
             # join the IANA assigned link-local multicast group
             # TODO allow multiple/configurable multicast groups
             for group in ["ff02::bac0"]:
@@ -160,13 +188,15 @@ class IPv6DatagramServer(Server[PDU]):
         self,
         loop: asyncio.events.AbstractEventLoop,
         addrTuple: Tuple[str, int, int, int],
+        bind_socket: Optional[socket.socket] = None,
     ):
         """
         Repeat attempts to create the socket and datagram endpoint, sometimes
         during boot the interface isn't ready or the port is still in use by
         another process.  The first failure is reported on stderr; after
         `retry_count` failed attempts (if it is not zero) the OSError is
-        raised.
+        raised.  A socket that was provided by the application is not
+        retried.
         """
 
         # Factory that wires .server on the protocol BEFORE the socket can
@@ -175,6 +205,11 @@ class IPv6DatagramServer(Server[PDU]):
             protocol = IPv6DatagramProtocol()
             protocol.server = self
             return protocol
+
+        if bind_socket:
+            return await loop.create_datagram_endpoint(
+                protocol_factory, sock=bind_socket
+            )
 
         attempt = 0
         while True:

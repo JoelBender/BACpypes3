@@ -80,6 +80,52 @@ async def test_retry_until_released():
     server.close()
 
 
+@pytest.mark.skipif(
+    not hasattr(socket, "SO_REUSEPORT"), reason="needs SO_REUSEPORT"
+)
+async def test_exclusive_by_default():
+    """Without reuse_port a second server on the same port can't bind."""
+    holder = hold_port()
+    port = holder.getsockname()[1]
+    holder.close()
+
+    first = IPv6DatagramServer(IPv6Address(f"[::1]:{port}"), retry_count=1, **FAST)
+    second = IPv6DatagramServer(IPv6Address(f"[::1]:{port}"), retry_count=1, **FAST)
+    try:
+        await first.ready()
+        with pytest.raises(OSError) as exc_info:
+            await second.ready()
+        assert exc_info.value.errno == errno.EADDRINUSE
+    finally:
+        first.close()
+        second.close()
+
+
+@pytest.mark.skipif(
+    not hasattr(socket, "SO_REUSEPORT"), reason="needs SO_REUSEPORT"
+)
+async def test_reuse_port_shares():
+    """With reuse_port both servers bind the same port."""
+    holder = hold_port()
+    port = holder.getsockname()[1]
+    holder.close()
+
+    first = IPv6DatagramServer(
+        IPv6Address(f"[::1]:{port}"), reuse_port=True, retry_count=1, **FAST
+    )
+    second = IPv6DatagramServer(
+        IPv6Address(f"[::1]:{port}"), reuse_port=True, retry_count=1, **FAST
+    )
+    try:
+        await first.ready()
+        await second.ready()
+        assert first.transport is not None
+        assert second.transport is not None
+    finally:
+        first.close()
+        second.close()
+
+
 async def test_close_cancels_retry():
     holder = hold_port()
     port = holder.getsockname()[1]
