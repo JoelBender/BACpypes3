@@ -65,10 +65,11 @@ async def test_normal_application_socket_ownership(
             assert endpoints[0][0] is caller_socket
             assert endpoints[0][2] == {"sock": caller_socket}
         else:
+            # the unicast socket is exclusive by default (settings.reuse_port)
             assert endpoints[0][2] == {
                 "local_addr": address.addrTuple,
                 "allow_broadcast": True,
-                "reuse_port": platform != "nt",
+                "reuse_port": False,
             }
 
         if platform == "nt":
