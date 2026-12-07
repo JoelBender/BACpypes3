@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from datetime import datetime as _datetime
 from typing import Any as _Any
 from typing import Callable, Optional, Tuple, Union
 
@@ -22,6 +23,8 @@ from ..apdu import (
     SimpleAckPDU,
     WritePropertyRequest,
     WritePropertyMultipleError,
+    decode_max_apdu_length_accepted,
+    decode_max_segments_accepted,
 )
 from ..basetypes import (
     DateTime,
@@ -37,12 +40,16 @@ from ..basetypes import (
     ReadAccessResultElementChoice,
     ReadAccessSpecification,
     ObjectPropertyReference,
+    ResultFlags,
+    Segmentation,
 )
-from ..constructeddata import Any, Array, List, SequenceOf
+from ..constructeddata import Any, Array, List, Sequence, SequenceOf
 from ..debugging import ModuleLogger, bacpypes_debugging
 from ..errors import (
     ExecutionError,
+    MissingRequiredParameter,
     ObjectError,
+    ParameterOutOfRange,
     PropertyError,
 )
 from ..object import DeviceObject
@@ -1159,26 +1166,43 @@ class ReadRangeServices:
         returning the sequence, or the error, reject, or abort if that
         was received.
 
-        :param args: String with <addr> <type> <inst> <prop> [ <indx> ]
-        :param range_params: parameters defining how to query the range, a list of five elements
-        :returns: data read from device (list of LogRecords)
+        :param address: address of the device
+        :param objid: object identifier
+        :param prop: property identifier, a BACnetLIST like log-buffer
+        :param arr_index: optional array index when the property is an array
+            of lists
+        :param range_params: how to select the items, None for all of them
+        :returns: the list of items read (for example a list of LogRecord),
+            or the error, reject, or abort
 
-        range_params: a list of five elements: (range_type: str, first: int, date: str, time: str, count: int)
-            range_type: one of ['p', 's', 't']
-                        p - RangeByPosition:
-                                uses (first, count)
-                        s - RangeBySequenceNumber:
-                                uses (first, count)
-                        t - RangeByTime: Filter by the given time
-                                uses (date, time, count)
-            first: int, first element when querying by Position or Sequence Number
-            date: str, "YYYY-mm-DD" passed to bacpypes.primitivedata.Date constructor
-            time: str, "HH:MM:SS" passed to bacpypes.primitivedata.Time constructor
-            count: int, number of elements to return, negative numbers reverse direction of search
+        range_params is a five element tuple
+        (range_type, first, date, time, count):
+
+            range_type: one of 'p', 's', or 't'
+                p - by position, uses (first, count)
+                s - by sequence number, uses (first, count)
+                t - by time, uses (date, time, count)
+            first: the position (starting at 1) or sequence number of the
+                reference item
+            date: "YYYY-mm-DD" passed to the Date constructor
+            time: "HH:MM:SS" passed to the Time constructor
+            count: the number of items to return, positive for the reference
+                item and the ones after it, negative for the reference item
+                and the ones before it (by time, the items newer or older
+                than the reference time)
+
+        Items are always returned in the order they appear in the list.  The
+        server returns fewer items than requested when they do not fit in the
+        response and sets the more-items result flag.
         """
         if _debug:
             ReadRangeServices._debug(
-                "read_range %r %r %r %r", address, objid, prop, range
+                "read_range %r %r %r %r %r",
+                address,
+                objid,
+                prop,
+                arr_index,
+                range_params,
             )
 
         # create a request
@@ -1189,7 +1213,7 @@ class ReadRangeServices:
         )
 
         read_range_request.pduDestination = address
-        if read_range_request is not None:
+        if range_params is not None:
             range_type, first, date, time, count = range_params
             if range_type == "p":
                 rbp = RangeByPosition(referenceIndex=int(first), count=int(count))
@@ -1258,6 +1282,12 @@ class ReadRangeServices:
         if not property_type:
             return "-no property type-"
 
+        # the items are from a list, or a list that is an element of an array
+        if (response.propertyArrayIndex is not None) and issubclass(
+            property_type, Array
+        ):
+            property_type = property_type._subtype
+
         # cast it out of the Any
         property_value = response.itemData.cast_out(property_type)
         if _debug:
@@ -1268,22 +1298,27 @@ class ReadRangeServices:
         return property_value
 
     async def do_ReadRangeRequest(self, apdu: ReadRangeRequest) -> None:
-        """Return the value of some property of one of our objects."""
+        """
+        Return a range of items from a BACnetLIST property, or from a BACnetLIST
+        that is an element of an array, Clause 15.8.  Items are always returned
+        as a contiguous run in the order they appear in the list.  Selecting by
+        sequence number or by time is only available for log buffers (Trend Log,
+        Trend Log Multiple, Event Log) which number their records.
+        """
         if _debug:
             ReadRangeServices._debug("do_ReadRangeRequest %r", apdu)
 
-        raise NotImplementedError()
-
-    """
-    TODO : Make that better
-        # extract the object identifier
-        objId = apdu.objectIdentifier
+        # extract the object identifier, check for wildcard
+        obj_id = apdu.objectIdentifier
+        if (obj_id == ("device", 4194303)) and self.device_object is not None:
+            if _debug:
+                ReadRangeServices._debug("    - wildcard device identifier")
+            obj_id = self.device_object.objectIdentifier
 
         # get the object
-        obj = self.get_object_id(objId)
+        obj = self.get_object_id(obj_id)
         if not obj:
             raise ExecutionError(errorClass="object", errorCode="unknownObject")
-
         if _debug:
             ReadRangeServices._debug("    - object: %r", obj)
 
@@ -1291,81 +1326,299 @@ class ReadRangeServices:
         datatype = obj.get_property_type(apdu.propertyIdentifier)
         if _debug:
             ReadRangeServices._debug("    - datatype: %r", datatype)
+        if datatype is None:
+            raise PropertyError(errorCode="unknownProperty")
 
-        # must be a list, or an array of lists
+        # must be a list, or an element of an array of lists
         if issubclass(datatype, List):
-            pass
+            if apdu.propertyArrayIndex is not None:
+                raise PropertyError(errorCode="propertyIsNotAnArray")
+            list_type = datatype
         elif (
-            (apdu.propertyArrayIndex is not None)
-            and issubclass(datatype, Array)
-            and issubclass(datatype.subtype, List)
+            issubclass(datatype, Array)
+            and (apdu.propertyArrayIndex is not None)
+            and (apdu.propertyArrayIndex != 0)
+            and issubclass(datatype._subtype, List)
         ):
-            pass
+            list_type = datatype._subtype
         else:
-            raise ExecutionError(errorClass="property", errorCode="propertyIsNotAList")
+            raise ExecutionError(errorClass="services", errorCode="propertyIsNotAList")
 
         # get the value
-        if _debug:
-            ReadRangeServices._debug(apdu.__dict__)
         try:
             value = await obj.read_property(
                 apdu.propertyIdentifier, apdu.propertyArrayIndex
             )
-
-            if _debug:
-                ReadRangeServices._debug(
-                    f"    - value: {value.__repr__()} | of type {type(value)}"
-                )
-            if value is None:
-                raise PropertyError(errorCode="unknownProperty")
-            if isinstance(value, List):
-                ReadRangeServices._debug(
-                    "    - value is a list of: %r", datatype.subtype
-                )
-                # datatype = datatype.subtype
-
-            if apdu.range.byPosition:
-                range_by_position = apdu.range.byPosition
-                if _debug:
-                    ReadRangeServices._debug(
-                        "    - range_by_position: %r", range_by_position
-                    )
-
-            elif apdu.range.bySequenceNumber:
-                range_by_sequence_number = apdu.range.bySequenceNumber
-                if _debug:
-                    ReadRangeServices._debug(
-                        "    - range_by_sequence_number: %r", range_by_sequence_number
-                    )
-
-            elif apdu.range.byTime:
-                range_by_time = apdu.range.byTime
-                if _debug:
-                    ReadRangeServices._debug("    - range_by_time: %r", range_by_time)
-
-            else:
-                raise RejectException("missingRequiredParameter")
         except AttributeError:
-            # exception if this is not a defined property
             raise PropertyError(errorCode="unknownProperty")
-        # this is an ack
-        resp = ReadRangeACK(context=apdu)
-        resp.objectIdentifier = objId
-        resp.propertyIdentifier = apdu.propertyIdentifier
-        resp.propertyArrayIndex = apdu.propertyArrayIndex
-
-        resp.resultFlags = [1, 1, 0]
-        resp.itemCount = len(value)
-
-        # save the result in the item data
-        item_data = SequenceOf(Any)()
-        item_data.cast_in(value)
-        resp.itemData = item_data
+        if value is None:
+            raise PropertyError(errorCode="unknownProperty")
+        items = list(value)
+        length = len(items)
         if _debug:
-            ReadRangeServices._debug("    - itemData : %r", resp.itemData)
-            ReadRangeServices._debug("    - resp: %r", resp)
-        self.response(resp)
+            ReadRangeServices._debug("    - length: %r", length)
 
-        # return the result
+        # log buffers number their records, the newest one is numbered by the
+        # total record count
+        sequence_numbers: Optional[list] = None
+        if (apdu.propertyArrayIndex is None) and (
+            getattr(apdu.propertyIdentifier, "attr", None) == "logBuffer"
+        ):
+            try:
+                total_record_count = await obj.read_property("totalRecordCount")
+            except AttributeError:
+                total_record_count = None
+            if total_record_count is not None:
+                sequence_numbers = _sequence_numbers(int(total_record_count), length)
+        if _debug:
+            ReadRangeServices._debug(
+                "    - sequence numbers: %r",
+                sequence_numbers and (sequence_numbers[0], sequence_numbers[-1]),
+            )
+
+        # pick the run of items, the direction tells which end of the run to
+        # keep if it has to be truncated to fit in the response
+        with_sequence_number = False
+        backwards = False
+        range_ = apdu.range
+        if range_ is None:
+            start, stop = 0, length
+
+        elif range_.byPosition is not None:
+            spec = range_.byPosition
+            if spec.count == 0:
+                raise ParameterOutOfRange("count")
+            backwards = spec.count < 0
+            start, stop = _select_by_position(length, spec.referenceIndex, spec.count)
+
+        elif range_.bySequenceNumber is not None:
+            if sequence_numbers is None:
+                raise ExecutionError(
+                    errorClass="services", errorCode="datatypeNotSupported"
+                )
+            spec = range_.bySequenceNumber
+            if spec.count == 0:
+                raise ParameterOutOfRange("count")
+            backwards = spec.count < 0
+            with_sequence_number = True
+            start, stop = _select_by_sequence_number(
+                sequence_numbers, spec.referenceSequenceNumber, spec.count
+            )
+
+        elif range_.byTime is not None:
+            if sequence_numbers is None:
+                raise ExecutionError(
+                    errorClass="services", errorCode="datatypeNotSupported"
+                )
+            spec = range_.byTime
+            if spec.count == 0:
+                raise ParameterOutOfRange("count")
+            reference_time = _timestamp_value(spec.referenceTime)
+            if reference_time is None:
+                raise ParameterOutOfRange("referenceTime")
+            backwards = spec.count < 0
+            with_sequence_number = True
+            start, stop = _select_by_time(
+                [_timestamp_value(getattr(item, "timestamp", None)) for item in items],
+                reference_time,
+                spec.count,
+            )
+
+        else:
+            raise MissingRequiredParameter("range")
+        if _debug:
+            ReadRangeServices._debug("    - start, stop: %r, %r", start, stop)
+
+        # build a response, the item data is filled in after it is known
+        # how many items fit
+        resp = ReadRangeACK(
+            objectIdentifier=obj_id,
+            propertyIdentifier=apdu.propertyIdentifier,
+            propertyArrayIndex=apdu.propertyArrayIndex,
+            resultFlags=ResultFlags([]),
+            itemCount=stop - start,
+            itemData=list_type([]),
+            context=apdu,
+        )
+        if with_sequence_number and (stop > start):
+            resp.firstSequenceNumber = _MAX_SEQUENCE_NUMBER
+
+        # trim the run to the size the client will accept
+        budget = self._read_range_budget(apdu)
+        more_items = False
+        if budget is not None:
+            budget -= len(Sequence.encode(resp).encode().pduData)
+            fit = 0
+            for item in items[start:stop][::-1] if backwards else items[start:stop]:
+                budget -= len(list_type([item]).encode().encode().pduData)
+                if budget < 0:
+                    break
+                fit += 1
+            if fit < stop - start:
+                more_items = True
+                if backwards:
+                    start = stop - fit
+                else:
+                    stop = start + fit
+        if _debug:
+            ReadRangeServices._debug(
+                "    - start, stop, more: %r, %r, %r", start, stop, more_items
+            )
+
+        # fill in the rest of the response
+        resp.resultFlags = ResultFlags(
+            [
+                int((stop > start) and (start == 0)),
+                int((stop > start) and (stop == length)),
+                int(more_items),
+            ]
+        )
+        resp.itemCount = stop - start
+        resp.itemData = list_type(items[start:stop])
+        if with_sequence_number and (stop > start):
+            resp.firstSequenceNumber = sequence_numbers[start]
+        else:
+            resp.firstSequenceNumber = None
+        if _debug:
+            ReadRangeServices._debug("    - resp: %r", resp)
+
         await self.response(resp)
-"""
+
+    def _read_range_budget(self, apdu: ReadRangeRequest) -> Optional[int]:
+        """
+        Return the number of octets of service data that can be returned to
+        the client, or None if the request does not say.
+        """
+        # requests built locally do not have the header fields
+        max_resp = getattr(apdu, "apduMaxResp", None)
+        if max_resp is None:
+            return None
+        try:
+            max_apdu = decode_max_apdu_length_accepted(max_resp)
+        except (IndexError, ValueError):
+            return None
+
+        # the segmentation this device supports, same as the state machines
+        segmentation = getattr(self.device_object, "segmentationSupported", None)
+        if segmentation is None:
+            segmentation = getattr(
+                getattr(self, "asap", None), "segmentationSupported", None
+            )
+
+        if getattr(apdu, "apduSA", False) and segmentation in (
+            Segmentation.segmentedTransmit,
+            Segmentation.segmentedBoth,
+        ):
+            max_segments = None
+            max_segs = getattr(apdu, "apduMaxSegs", None)
+            if max_segs is not None:
+                max_segments = decode_max_segments_accepted(max_segs)
+            if max_segments is None:
+                # unspecified or more than 64
+                max_segments = 64
+
+            # a segmented complex ack header is five octets
+            return max_segments * (max_apdu - 5)
+
+        # an unsegmented complex ack header is three octets
+        return max_apdu - 3
+
+
+# sequence numbers are Unsigned32 values that wrap from 4294967295 back to 1
+_MAX_SEQUENCE_NUMBER = 4294967295
+
+
+def _sequence_numbers(total_record_count: int, length: int) -> list:
+    """
+    Return the sequence numbers of the records in a log buffer, oldest first,
+    where the newest record is numbered by the total record count.
+    """
+    return [
+        (total_record_count - length + i) % _MAX_SEQUENCE_NUMBER + 1
+        for i in range(length)
+    ]
+
+
+def _select_by_position(
+    length: int, reference_index: int, count: int
+) -> Tuple[int, int]:
+    """
+    Return the (start, stop) slice of the items with positions from the
+    reference index to reference index + count - 1 when the count is
+    positive, or from reference index + count + 1 to the reference index
+    when it is negative.  Positions start at 1, and when the referenced item
+    does not exist there are no items.
+    """
+    if (reference_index < 1) or (reference_index > length):
+        return (0, 0)
+
+    ref = reference_index - 1
+    if count > 0:
+        return (ref, min(ref + count, length))
+    else:
+        return (max(ref + count + 1, 0), ref + 1)
+
+
+def _select_by_sequence_number(
+    sequence_numbers: list, reference: int, count: int
+) -> Tuple[int, int]:
+    """
+    Return the (start, stop) slice like by position, finding the reference
+    item by its sequence number.
+    """
+    try:
+        ref = sequence_numbers.index(reference)
+    except ValueError:
+        return (0, 0)
+
+    return _select_by_position(len(sequence_numbers), ref + 1, count)
+
+
+def _select_by_time(
+    timestamps: list, reference: _datetime, count: int
+) -> Tuple[int, int]:
+    """
+    Return the (start, stop) slice of the items starting with the first one
+    with a timestamp newer than the reference time when the count is positive,
+    or ending with the last one older than the reference time when it is
+    negative.  Items without a usable timestamp are never an anchor.
+    """
+    length = len(timestamps)
+    if count > 0:
+        for i, timestamp in enumerate(timestamps):
+            if (timestamp is not None) and (timestamp > reference):
+                return (i, min(i + count, length))
+    else:
+        for i in range(length - 1, -1, -1):
+            timestamp = timestamps[i]
+            if (timestamp is not None) and (timestamp < reference):
+                return (max(i + count + 1, 0), i + 1)
+
+    return (0, 0)
+
+
+def _timestamp_value(timestamp: Optional[DateTime]) -> Optional[_datetime]:
+    """
+    Return a Python datetime for a BACnetDateTime, or None if the date or the
+    hour and minute are not specific.  The day of the week is redundant, and
+    unspecified seconds or hundredths are taken to be zero.
+    """
+    if timestamp is None:
+        return None
+    try:
+        year, month, day, _ = timestamp.date
+        hour, minute, second, hundredth = timestamp.time
+        if 255 in (year, month, day, hour, minute):
+            return None
+        return _datetime(
+            year + 1900,
+            month,
+            day,
+            hour,
+            minute,
+            0 if second == 255 else second,
+            0 if hundredth == 255 else hundredth * 10000,
+        )
+    except (AttributeError, TypeError, ValueError):
+        # special month or day values, or not a date and time
+        return None
