@@ -39,6 +39,20 @@ pytestmark = pytest.mark.skipif(
 FAST = {"retry_interval": 0.01}
 
 
+def can_bind(*hosts: str) -> bool:
+    """True if a UDP socket can be bound to each host (macOS has only
+    127.0.0.1 on loopback and refuses to bind broadcast addresses)."""
+    for host in hosts:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.bind((host, 0))
+        except OSError:
+            return False
+        finally:
+            sock.close()
+    return True
+
+
 def free_port(host: str = "127.0.0.1") -> int:
     """Return a UDP port that is currently free."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -129,10 +143,16 @@ async def test_reuse_port_shares():
         second.close()
 
 
+@pytest.mark.skipif(
+    not can_bind("127.0.0.2", "127.255.255.255"),
+    reason="cannot bind 127.0.0.2 or the loopback broadcast address",
+)
 async def test_broadcast_socket_shared():
     """Two stacks on the same subnet and port share the broadcast socket."""
     port = free_port()
-    first = IPv4DatagramServer(IPv4Address(f"127.0.0.1/8:{port}"), **FAST)
+    first = IPv4DatagramServer(
+        IPv4Address(f"127.0.0.1/8:{port}"), retry_count=1, **FAST
+    )
     second = IPv4DatagramServer(
         IPv4Address(f"127.0.0.2/8:{port}"), retry_count=1, **FAST
     )
@@ -146,6 +166,10 @@ async def test_broadcast_socket_shared():
         second.close()
 
 
+@pytest.mark.skipif(
+    not can_bind("255.255.255.255"),
+    reason="cannot bind the limited broadcast address",
+)
 async def test_wildcard_with_broadcast():
     """A wildcard unicast socket and its broadcast socket don't conflict."""
     port = free_port("0.0.0.0")
