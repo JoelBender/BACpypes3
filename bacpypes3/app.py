@@ -18,6 +18,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple, Union, cast
 from .apdu import (
     APDU,
     AbortPDU,
+    AbortReason,
     ComplexAckPDU,
     ConfirmedRequestPDU,
     ConfirmedServiceChoice,
@@ -1075,7 +1076,9 @@ class Application(
         it will be reassigned to a new one if there is already an outstanding
         request with the same one.
 
-        There is no throttling of the number of outstanding requests.
+        There is no throttling of the number of outstanding requests, but
+        when all 256 invoke IDs for the destination are in use the future is
+        set to an AbortPDU with reason out-of-resources.
         """
         if _debug:
             Application._debug("request %r", apdu)
@@ -1100,6 +1103,17 @@ class Application(
                 used_invoke_ids: Set[int] = set(
                     pdu.apduInvokeID for pdu, fut in self._requests[pdu_destination]
                 )
+
+                # invoke IDs are 8 bits, so when all 256 are in use for this
+                # destination there is no free one to find, refuse the request
+                if len(used_invoke_ids) >= 256:
+                    if _debug:
+                        Application._debug("    - no free invoke ID")
+                    future.set_exception(
+                        AbortPDU(reason=AbortReason.outOfResources, context=apdu)
+                    )
+                    return future
+
                 while apdu.apduInvokeID in used_invoke_ids:
                     apdu.apduInvokeID = self.next_invoke_id
                     self.next_invoke_id = (self.next_invoke_id + 1) % 256
