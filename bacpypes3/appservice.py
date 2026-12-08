@@ -1286,7 +1286,9 @@ class ServerSSM(SSM):
 
                 if _debug:
                     ServerSSM._debug("    - tell the cache the info has been updated")
-                self.ssmSAP.device_info_cache.update_device_info(self.device_info)
+                await self.ssmSAP.device_info_cache.update_device_info(
+                    self.device_info
+                )
 
             elif (
                 self.device_info.segmentation_supported == Segmentation.segmentedTransmit
@@ -1299,7 +1301,9 @@ class ServerSSM(SSM):
 
                 if _debug:
                     ServerSSM._debug("    - tell the cache the info has been updated")
-                self.ssmSAP.device_info_cache.update_device_info(self.device_info)
+                await self.ssmSAP.device_info_cache.update_device_info(
+                    self.device_info
+                )
 
             elif (
                 self.device_info.segmentation_supported == Segmentation.segmentedReceive

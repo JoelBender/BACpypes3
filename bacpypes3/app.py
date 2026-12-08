@@ -220,11 +220,16 @@ class DeviceInfoCache(DebugContents):
 
         return device_info
 
-    def update_device_info(self, device_info: DeviceInfo):
+    async def update_device_info(self, device_info: DeviceInfo) -> None:
         """
         Update a device information record based on what was changed
         from the APCI information from the segmentation state
         machine.
+
+        Subclasses that store device information somewhere other than the
+        address and instance cache dictionaries (see the custom-device-cache.py
+        sample) should override this along with get_device_info() and
+        set_device_info().
         """
         if _debug:
             DeviceInfoCache._debug("update_device_info %r", device_info)
@@ -240,10 +245,8 @@ class DeviceInfoCache(DebugContents):
         # if any of these references are different the cache has been
         # updated while a segmentation state machine was running, just
         # log it, unless it was not populated
-        if (
-            (info1 is not None or info2 is not None)
-            and (device_info is not info1)
-            or (device_info is not info2)
+        if (info1 is not None or info2 is not None) and (
+            (device_info is not info1) or (device_info is not info2)
         ):
             DeviceInfoCache._info(f"Cache update for device {device_instance}")
 
