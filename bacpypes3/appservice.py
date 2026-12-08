@@ -325,7 +325,9 @@ class SSM(DebugContents):
         # add the content
         assert self.segmentSize
 
-        segment_data_size = self.segmentSize - self._get_seg_apdu_header_size(segAPDU, segAPDU.apduSeg)
+        segment_data_size = self.segmentSize - self._get_seg_apdu_header_size(
+            segAPDU, segAPDU.apduSeg
+        )
         offset = indx * segment_data_size
         segAPDU.put_data(self.segmentAPDU.pduData[offset : offset + segment_data_size])
 
@@ -377,8 +379,10 @@ class SSM(DebugContents):
             if not apdu.apduMor:
                 self.sentAllSegments = True
                 break
-                
-    def _get_seg_apdu_header_size(self, apdu: APDU, using_segmentation: bool = False) -> int:
+
+    def _get_seg_apdu_header_size(
+        self, apdu: APDU, using_segmentation: bool = False
+    ) -> int:
         # Segmentation adds the sequence number and window size (2B) to every segment header.
         if isinstance(apdu, ConfirmedRequestPDU):
             # Unsegmented: PDU type, max segments/APDU, invoke ID, service choice.
@@ -388,8 +392,8 @@ class SSM(DebugContents):
             header_size = 5 if using_segmentation else 3
         else:
             raise TypeError(f"Unsupported APDU Type: {type(apdu).__name__}")
-        
-        return header_size                
+
+        return header_size
 
 
 #
@@ -494,10 +498,14 @@ class ClientSSM(SSM):
             self.segmentCount = 1
         else:
             # split into chunks, maybe need one more
-            if len(apdu.pduData) <= (self.segmentSize - self._get_seg_apdu_header_size(apdu, False)):
+            if len(apdu.pduData) <= (
+                self.segmentSize - self._get_seg_apdu_header_size(apdu, False)
+            ):
                 self.segmentCount = 1
             else:
-                segment_data_size = self.segmentSize - self._get_seg_apdu_header_size(apdu, True)                
+                segment_data_size = self.segmentSize - self._get_seg_apdu_header_size(
+                    apdu, True
+                )
                 self.segmentCount, more = divmod(len(apdu.pduData), segment_data_size)
                 if more:
                     self.segmentCount += 1
@@ -742,7 +750,7 @@ class ClientSSM(SSM):
                     self.initialSequenceNumber,
                     self.actualWindowSize,
                 )
-                await self.request(segack)                
+                await self.request(segack)
 
         # some kind of problem
         elif (
@@ -899,7 +907,7 @@ class ClientSSM(SSM):
             if _debug:
                 ClientSSM._debug("    - segment ack(!?)")
             # ignore
-            return            
+            return
 
         # the only messages we should be getting are complex acks
         if apdu.apduType != ComplexAckPDU.pduType:
@@ -1145,13 +1153,19 @@ class ServerSSM(SSM):
                 self.segmentCount = 1
             else:
                 # split into chunks, maybe need one more
-                if len(apdu.pduData) <= (self.segmentSize - self._get_seg_apdu_header_size(apdu, False)):
+                if len(apdu.pduData) <= (
+                    self.segmentSize - self._get_seg_apdu_header_size(apdu, False)
+                ):
                     self.segmentCount = 1
                 else:
-                    segment_data_size = self.segmentSize - self._get_seg_apdu_header_size(apdu, True)                
-                    self.segmentCount, more = divmod(len(apdu.pduData), segment_data_size)
+                    segment_data_size = (
+                        self.segmentSize - self._get_seg_apdu_header_size(apdu, True)
+                    )
+                    self.segmentCount, more = divmod(
+                        len(apdu.pduData), segment_data_size
+                    )
                     if more:
-                        self.segmentCount += 1  
+                        self.segmentCount += 1
             if _debug:
                 ServerSSM._debug("    - segment count: %r", self.segmentCount)
 
@@ -1286,12 +1300,11 @@ class ServerSSM(SSM):
 
                 if _debug:
                     ServerSSM._debug("    - tell the cache the info has been updated")
-                await self.ssmSAP.device_info_cache.update_device_info(
-                    self.device_info
-                )
+                await self.ssmSAP.device_info_cache.update_device_info(self.device_info)
 
             elif (
-                self.device_info.segmentation_supported == Segmentation.segmentedTransmit
+                self.device_info.segmentation_supported
+                == Segmentation.segmentedTransmit
             ):
                 if _debug:
                     ServerSSM._debug(
@@ -1301,9 +1314,7 @@ class ServerSSM(SSM):
 
                 if _debug:
                     ServerSSM._debug("    - tell the cache the info has been updated")
-                await self.ssmSAP.device_info_cache.update_device_info(
-                    self.device_info
-                )
+                await self.ssmSAP.device_info_cache.update_device_info(self.device_info)
 
             elif (
                 self.device_info.segmentation_supported == Segmentation.segmentedReceive
@@ -1676,7 +1687,9 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
                     ApplicationServiceAccessPoint._debug("    - continue with Who-Is")
             else:
                 if _debug:
-                    ApplicationServiceAccessPoint._debug("    - not a Who-Has or Who-Is, dropped")
+                    ApplicationServiceAccessPoint._debug(
+                        "    - not a Who-Has or Who-Is, dropped"
+                    )
                 return
         elif self.dccEnableDisable == "disableInitiation":
             if _debug:
