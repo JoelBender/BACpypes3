@@ -49,8 +49,13 @@ class NormalLinkLayer(BIPNormal):
         local_address: IPv4Address,
         bind_socket: Optional[socket] = None,
         no_broadcast: bool = False,
+        bind_broadcast_socket: Optional[socket] = None,
         **kwargs,
     ) -> None:
+        """
+        A `bind_socket` is used for unicast only, provide a
+        `bind_broadcast_socket` as well to send and receive broadcasts.
+        """
         if _debug:
             NormalLinkLayer._debug(
                 "__init__ %r no_broadcast=%r %r",
@@ -65,7 +70,10 @@ class NormalLinkLayer(BIPNormal):
         self.codec = BVLLCodec()
         self.multiplexer = UDPMultiplexer()
         self.server = IPv4DatagramServer(
-            local_address, no_broadcast=no_broadcast, bind_socket=bind_socket
+            local_address,
+            no_broadcast=no_broadcast,
+            bind_socket=bind_socket,
+            bind_broadcast_socket=bind_broadcast_socket,
         )
 
         bind(self, self.codec, self.multiplexer.annexJ)  # type: ignore[arg-type]
@@ -104,7 +112,8 @@ class ForeignLinkLayer(BIPForeign):
         """
         A foreign device sends its broadcasts to the BBMD and drops the
         broadcasts it receives, so by default it does not open a broadcast
-        socket (like ForeignApplication).
+        socket (like ForeignApplication).  A `bind_socket` is used for
+        unicast only, which is all a foreign device needs.
         """
         if _debug:
             ForeignLinkLayer._debug(
@@ -154,8 +163,13 @@ class BBMDLinkLayer(BIPBBMD):
         local_address: IPv4Address,
         bind_socket: Optional[socket] = None,
         no_broadcast: bool = False,
+        bind_broadcast_socket: Optional[socket] = None,
         **kwargs,
     ) -> None:
+        """
+        A `bind_socket` is used for unicast only, provide a
+        `bind_broadcast_socket` as well to send and receive broadcasts.
+        """
         if _debug:
             BBMDLinkLayer._debug(
                 "__init__ %r no_broadcast=%r %r",
@@ -170,7 +184,10 @@ class BBMDLinkLayer(BIPBBMD):
         self.codec = BVLLCodec()
         self.multiplexer = UDPMultiplexer()
         self.server = IPv4DatagramServer(
-            local_address, no_broadcast=no_broadcast, bind_socket=bind_socket
+            local_address,
+            no_broadcast=no_broadcast,
+            bind_socket=bind_socket,
+            bind_broadcast_socket=bind_broadcast_socket,
         )
 
         bind(self, self.codec, self.multiplexer.annexJ)  # type: ignore[arg-type]

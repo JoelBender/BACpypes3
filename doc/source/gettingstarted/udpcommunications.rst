@@ -75,9 +75,10 @@ receives, so ``ForeignLinkLayer`` (like ``ForeignApplication``) defaults to
 ``False``.  ``Application.from_args`` does not take ``no_broadcast``, use one
 of the address forms above instead.
 
-A socket provided with ``bind_socket`` is only ever used for unicast, so to
-supply your own socket *and* have no broadcast socket, combine it with one of
-the address forms above (or ``no_broadcast=True``):
+When the application provides its own socket with ``bind_socket`` it is used
+for unicast traffic only and the application does not send or receive local
+broadcasts, whatever the address or platform.  A socket can only be used by
+one endpoint, so BACpypes3 does not open a broadcast socket alongside it:
 
 .. code-block:: python
 
@@ -88,7 +89,35 @@ the address forms above (or ``no_broadcast=True``):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("192.168.0.10", 47808))
 
-    link_layer = NormalLinkLayer(IPv4Address("192.168.0.10"), bind_socket=sock)
+    link_layer = NormalLinkLayer(IPv4Address("192.168.0.10/24"), bind_socket=sock)
+
+To have broadcasts as well, also provide a second socket bound to the subnet
+broadcast address as ``bind_broadcast_socket``.  The address needs a subnet
+mask, which is where the broadcast address for sending comes from; outgoing
+broadcasts are sent from the unicast socket, so it needs ``SO_BROADCAST``.
+``IPv4DatagramServer``, ``NormalLinkLayer``, ``BBMDLinkLayer``,
+``NormalApplication`` and ``BBMDApplication`` accept it:
+
+.. code-block:: python
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    sock.bind(("192.168.0.10", 47808))
+
+    broadcast_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    broadcast_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    broadcast_sock.bind(("192.168.0.255", 47808))
+
+    link_layer = NormalLinkLayer(
+        IPv4Address("192.168.0.10/24"),
+        bind_socket=sock,
+        bind_broadcast_socket=broadcast_sock,
+    )
+
+A ``bind_broadcast_socket`` without a ``bind_socket``, the same socket for
+both, combined with ``no_broadcast=True``, or with an address that has no
+subnet mask raises ``ValueError``.  A foreign device does not take broadcasts,
+so ``ForeignLinkLayer`` and ``ForeignApplication`` don't accept one.
 
 .. note::
 
@@ -96,8 +125,8 @@ the address forms above (or ``no_broadcast=True``):
     either: there is no broadcast address to send them to, so sending to a
     ``LocalBroadcast`` raises ``RuntimeError("no broadcast")``.  A foreign
     device sends its broadcasts through the BBMD instead.  On Windows there is
-    never a separate broadcast socket, the unicast socket receives both, but
-    sending a broadcast still needs the subnet mask.
+    never a separate broadcast socket that BACpypes3 opens, the unicast socket
+    receives both, but sending a broadcast still needs the subnet mask.
 
 BACnet/IPv6 has a single socket that is joined to the ``ff02::bac0``
 multicast group.  To have unicast only, create and bind the socket yourself
@@ -182,6 +211,7 @@ override the settings.
 
 Both servers, and the IPv4 ``NormalLinkLayer``, ``ForeignLinkLayer`` and
 ``BBMDLinkLayer``, also accept a ``bind_socket``: a socket the application has
-already created and bound.  It is used as-is and is not retried; it is only
-used for the unicast endpoint (an IPv4 broadcast endpoint gets its own
-socket), and for IPv6 joining the multicast group is up to the application.
+already created and bound.  It is used as-is and is not retried.  For IPv4 it
+is unicast only unless a ``bind_broadcast_socket`` is also provided (see
+`Unicast Only`_ above), and for IPv6 joining the multicast group is up to the
+application.

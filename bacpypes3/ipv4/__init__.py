@@ -68,6 +68,7 @@ class IPv4DatagramServer(Server[PDU]):
     _transport_tasks: List[Any]
     _local_transport_ready: asyncio.Event
     _endpoint_error: Optional[BaseException]
+    _shared_broadcast_transport: bool
 
     reuse_port: bool
     retry_interval: float
@@ -86,6 +87,7 @@ class IPv4DatagramServer(Server[PDU]):
         no_broadcast: bool = False,
         bind_socket: Optional[socket.socket] = None,
         *,
+        bind_broadcast_socket: Optional[socket.socket] = None,
         reuse_port: Optional[bool] = None,
         retry_interval: Optional[float] = None,
         retry_count: Optional[int] = None,
@@ -99,11 +101,38 @@ class IPv4DatagramServer(Server[PDU]):
         `endpoint_retry_count` settings; a `retry_count` of zero means
         keep trying.  Use `await server.ready()` to wait for the sockets,
         it raises the OSError when the retries have been exhausted.
+
+        A `bind_socket` provided by the application is used as-is for
+        unicast traffic only: there is no broadcast endpoint, so the
+        application does not send or receive local broadcasts.  To have
+        broadcasts as well, also provide a `bind_broadcast_socket` (bound
+        to the broadcast address), it is used as-is for the broadcast
+        endpoint and the subnet broadcast address of `address` is used for
+        sending.  Neither socket is retried.
         """
         if _debug:
             IPv4DatagramServer._debug(
-                "__init__ %r no_broadcast=%r", address, no_broadcast
+                "__init__ %r no_broadcast=%r bind_socket=%r bind_broadcast_socket=%r",
+                address,
+                no_broadcast,
+                bind_socket,
+                bind_broadcast_socket,
             )
+
+        # a broadcast socket only goes with a unicast socket and a subnet
+        if bind_broadcast_socket is not None:
+            if bind_socket is None:
+                raise ValueError("bind_broadcast_socket requires bind_socket")
+            if bind_broadcast_socket is bind_socket:
+                raise ValueError(
+                    "bind_broadcast_socket must be a different socket than bind_socket"
+                )
+            if no_broadcast:
+                raise ValueError("bind_broadcast_socket conflicts with no_broadcast")
+            if address.addrBroadcastTuple == address.addrTuple:
+                raise ValueError(
+                    "bind_broadcast_socket requires an address with a subnet mask"
+                )
 
         # socket binding options
         self.reuse_port = (
@@ -144,11 +173,21 @@ class IPv4DatagramServer(Server[PDU]):
         self.broadcast_protocol = None
 
         # no broadcast if this is an ephemeral port
-        if self.local_address[1] == 0:
+        if self.local_address[1] == 0 and bind_broadcast_socket is None:
             no_broadcast = True
 
-        # Linux needs a separate broadcast endpoint, Windows takes care of it
-        need_broadcast_endpoint = (
+        # a socket provided by the application is unicast only, broadcasts
+        # need their own socket and one socket cannot back two transports
+        if bind_socket is not None and bind_broadcast_socket is None:
+            no_broadcast = True
+
+        # Windows delivers broadcasts to the unicast socket, so it is also the
+        # broadcast transport, unless the application provided the socket(s)
+        self._shared_broadcast_transport = ("nt" in os.name) and (bind_socket is None)
+
+        # Linux needs a separate broadcast endpoint, Windows takes care of it,
+        # and an application provided broadcast socket is always used
+        need_broadcast_endpoint = (bind_broadcast_socket is not None) or (
             (not no_broadcast)
             and (address.addrBroadcastTuple != address.addrTuple)
             and ("nt" not in os.name)
@@ -199,13 +238,11 @@ class IPv4DatagramServer(Server[PDU]):
             # so it is always shared, which allows multiple stacks on the
             # same subnet (like a multi-homed host).
             if need_broadcast_endpoint:
-                # bind_socket is deliberately not reused here: it is bound to
-                # address.addrTuple, but this endpoint needs address.addrBroadcastTuple,
-                # and one socket cannot back two transports.
                 broadcast_endpoint_task = loop.create_task(
                     self.retrying_create_datagram_endpoint(
                         loop,
                         address.addrBroadcastTuple,
+                        bind_socket=bind_broadcast_socket,
                         reuse_port=True,
                     )
                 )
@@ -331,7 +368,7 @@ class IPv4DatagramServer(Server[PDU]):
         # self.local_protocol.destination = address
 
         # Windows will use the same transport and protocol for broadcasts
-        if "nt" in os.name:
+        if self._shared_broadcast_transport:
             # make these the correct type
             self.broadcast_transport = cast(asyncio.DatagramTransport, transport)
             self.broadcast_protocol = cast(IPv4DatagramProtocol, protocol)
