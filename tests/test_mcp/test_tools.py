@@ -47,6 +47,17 @@ class TestEncodeError:
         assert result["abort-reason"] == "other"
         assert_kebab_case_keys(result)
 
+    def test_decoding_exception_value(self) -> None:
+        # read_property_multiple returns values it cannot decode as the
+        # exception, see issue #42
+        result = bacpypes_mcp._encode_property_value(
+            ValueError("analog-value,1 object-name: too short")
+        )
+        assert result == {
+            "error": "analog-value,1 object-name: too short",
+            "type": "ValueError",
+        }
+
 
 class TestApplicationInjection:
     def test_get_application_without_app_raises(self, no_application) -> None:
@@ -137,6 +148,32 @@ class TestReadWrite:
         assert by_property["event-state"]["error-class"] == "property"
         assert by_property["event-state"]["error-code"] == "unknown-property"
         assert by_property["event-state"]["error"] == "property: unknown-property"
+        assert_kebab_case_keys(result)
+
+    async def test_read_property_multiple_decoding_error(
+        self, apps, monkeypatch
+    ) -> None:
+        # a value that could not be decoded comes back inline as an error
+        client, _device = apps
+        error = ValueError(
+            "analog-value,1 object-name: CharacterString minimum length 1, got 0"
+        )
+
+        async def read_property_multiple(*args: Any, **kwargs: Any) -> Any:
+            return [
+                ("analog-value,1", "object-name", None, error),
+                ("analog-value,1", "present-value", None, 12.5),
+            ]
+
+        monkeypatch.setattr(client, "read_property_multiple", read_property_multiple)
+        result = await bacpypes_mcp.read_property_multiple(
+            DEVICE_ADDRESS, ["analog-value,1", "object-name", "present-value"]
+        )
+        by_property = {r["property-identifier"]: r for r in result}
+        assert by_property["object-name"]["error"] == str(error)
+        assert by_property["object-name"]["type"] == "ValueError"
+        assert "value" not in by_property["object-name"]
+        assert by_property["present-value"]["value"] == 12.5
         assert_kebab_case_keys(result)
 
     async def test_read_property_multiple_unknown_object(self, apps) -> None:
