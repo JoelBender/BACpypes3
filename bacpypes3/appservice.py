@@ -1591,8 +1591,10 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
         ServiceAccessPoint.__init__(self, sap)
 
         # save a reference to the device object for segmentation settings
-        # and the device information cache for peer settings
-        self.device_object = device_object
+        # (used only when the bound application has none, see the
+        # device_object property) and the device information cache for
+        # peer settings
+        self._device_object = device_object
         self.device_info_cache = device_info_cache
 
         # running state machines
@@ -1616,6 +1618,26 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
         # how long the state machine is willing to wait for the application
         # layer to form a response and send it
         self.applicationTimeout = 3000
+
+    @property
+    def device_object(self):
+        """
+        The local device object that provides the segmentation and
+        transaction settings.  The device object of the bound application
+        (the service element) is preferred so the settings used in
+        transactions always match what the application advertises in
+        I-Am, regardless of the order the stack was built in.  The device
+        object given to the constructor is the fallback, and when neither
+        is available the SSMs use the defaults of this SAP.
+        """
+        device_object = getattr(self.serviceElement, "device_object", None)
+        if device_object is None:
+            device_object = self._device_object
+        return device_object
+
+    @device_object.setter
+    def device_object(self, device_object) -> None:
+        self._device_object = device_object
 
     async def request(self, apdu: APDU) -> None:
         """
