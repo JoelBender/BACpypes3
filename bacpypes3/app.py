@@ -7,12 +7,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import dataclasses
+import os
 import re
+import uuid
 
 from functools import partial
 from typing import TYPE_CHECKING
 from typing import Any as _Any
-from typing import Callable, Dict, List, Optional, Set, Tuple, Union, cast
+from typing import Awaitable, Callable, Dict, List, Optional, Set, Tuple, Union, cast
 
 # for computing protocol services supported
 from .apdu import (
@@ -35,12 +37,17 @@ from .apdu import (
 from .appservice import ApplicationServiceAccessPoint
 from .basetypes import (
     BDTEntry,
+    DateTime,
+    ErrorType,
+    Health,
     HostNPort,
     IPMode,
+    NetworkPortCommand,
     NetworkType,
     ObjectPropertyReference,
     PropertyReference,
     ProtocolLevel,
+    SCHubConnectorState,
     Segmentation,
     ServicesSupported,
 )
@@ -54,6 +61,9 @@ from .ipv4.link import NormalLinkLayer as NormalLinkLayer_ipv4
 # for serialized parameter initialization
 from .json import json_to_sequence
 
+# certificate File objects of a secure-connect network port
+from .local.file import FileObject
+
 # network port interpretation
 from .local.networkport import NetworkPortObject
 
@@ -65,12 +75,18 @@ from .netservice import (
     RouterInfoCache,
 )
 from .object import DeviceObject, Object
-from .pdu import Address
+from .pdu import Address, SecureConnectAddress
 from .primitivedata import ObjectIdentifier, ObjectType
 from .service.cov import ChangeOfValueServices
+from .settings import settings
 
 # basic services
-from .service.device import WhoHasIHaveServices, WhoIsIAmServices
+from .service.device import (
+    ReinitializeDeviceServices,
+    WhoHasIHaveServices,
+    WhoIsIAmServices,
+)
+from .service.file import FileServices
 from .service.object import (
     ReadRangeServices,
     ReadWritePropertyMultipleServices,
@@ -292,8 +308,11 @@ class Application(
     ReadWritePropertyMultipleServices,
     ReadRangeServices,
     ChangeOfValueServices,
+    FileServices,
+    ReinitializeDeviceServices,
 ):
     _debug: Callable[..., None]
+    _warning: Callable[..., None]
     _exception: Callable[..., None]
     _startup_disabled = False
 
@@ -307,6 +326,7 @@ class Application(
     objectName: Dict[str, _Any]
     objectIdentifier: Dict[ObjectIdentifier, _Any]
     link_layers: Dict[ObjectIdentifier, _Any]
+    _closing_tasks: Set[asyncio.Task]
 
     next_invoke_id: int
     _requests: Dict[Address, List[Tuple[APDU, APDUFuture]]]
@@ -325,8 +345,10 @@ class Application(
         self.objectName = {}
         self.objectIdentifier = {}
 
-        # references to link layer objects
+        # references to link layer objects, and the tasks of link layers that
+        # are closing asynchronously
         self.link_layers = {}
+        self._closing_tasks = set()
 
         # use the provided cache or make a default one
         self.device_info_cache = device_info_cache or DeviceInfoCache()
@@ -383,8 +405,17 @@ class Application(
         # bind the top layers
         bind(app, app.asap, app.nsap)
 
-        # add the objects
-        for obj in objects:
+        # add the objects, the device object first and network ports last, so
+        # the objects a network port refers to, like File objects with the
+        # BACnet/SC credentials, are already there
+        for obj in sorted(
+            objects,
+            key=lambda obj: (
+                0
+                if isinstance(obj, DeviceObject)
+                else (2 if isinstance(obj, NetworkPortObject) else 1)
+            ),
+        ):
             app.add_object(obj)
 
         # return the built application
@@ -469,9 +500,14 @@ class Application(
             if not object_class:
                 raise RuntimeError("unsupported object type: " + object_type)
 
-            new_object = cast(Object, json_to_sequence(obj, object_class))
+            # the conversion takes the properties it knows, what is left over
+            # can be used by the object, e.g., the data of a File object
+            extra = dict(obj)
+            new_object = cast(Object, json_to_sequence(extra, object_class))
             if _debug:
                 Application._debug("    - new_object: %r", new_object)
+            if extra and hasattr(new_object, "from_json_extra"):
+                new_object.from_json_extra(extra)
 
             object_list.append(new_object)
 
@@ -519,6 +555,11 @@ class Application(
         if _debug:
             Application._debug("    - device_object: %r", device_object)
 
+        # the device UUID, required for BACnet/SC
+        sc_uuid = getattr(args, "sc_uuid", None)
+        if sc_uuid:
+            device_object.deviceUUID = uuid.UUID(sc_uuid).bytes
+
         # get the network port object class and make an instance
         network_port_object_class = vendor_info.get_object_class(ObjectType.networkPort)
         if not network_port_object_class:
@@ -530,10 +571,29 @@ class Application(
                 "    - network_port_object_class: %r", network_port_object_class
             )
 
-        # default address is 'host' or 'host:0' for a foreign device
-        address = args.address
-        if not address:
-            address = "host:0" if args.foreign else "host"
+        sc_hub = getattr(args, "sc_hub", None)
+        if sc_hub:
+            # a BACnet/SC node, the VMAC should be configured
+            sc_vmac = getattr(args, "sc_vmac", None)
+            if sc_vmac:
+                address = SecureConnectAddress(sc_vmac)
+            else:
+                address = SecureConnectAddress.random()
+                Application._warning(
+                    "generated VMAC %s, use --sc-vmac %s to keep it stable",
+                    address,
+                    address,
+                )
+            sc_kwargs = {"scPrimaryHubUri": sc_hub}
+            sc_failover = getattr(args, "sc_failover", None)
+            if sc_failover:
+                sc_kwargs["scFailoverHubUri"] = sc_failover
+        else:
+            # default address is 'host' or 'host:0' for a foreign device
+            address = args.address
+            if not address:
+                address = "host:0" if args.foreign else "host"
+            sc_kwargs = {}
 
         # make a network port object
         network_port_object = network_port_object_class(
@@ -542,6 +602,7 @@ class Application(
             objectName="NetworkPort-1",
             networkNumber=args.network,
             networkNumberQuality="configured" if args.network else "unknown",
+            **sc_kwargs,
         )
         if _debug:
             Application._debug("    - network_port_object: %r", network_port_object)
@@ -689,6 +750,149 @@ class Application(
                         link_layer, net=obj.networkNumber, address=link_address
                     )
 
+            elif obj.networkType == NetworkType.secureConnect:
+                # imported here so 'websockets' remains an optional dependency
+                from .sc.link import SCNodeLinkLayer, connector_options
+                from .sc.tls import require_wss
+
+                # the device UUID comes from the device object
+                if self.device_object is None:
+                    raise RuntimeError(
+                        "add the device object before a secure-connect network port"
+                    )
+
+                # the VMAC should be stable across restarts, peers cache it,
+                # so a generated one is written back to be saved
+                if obj.macAddress:
+                    if not SecureConnectAddress.is_device_vmac(bytes(obj.macAddress)):
+                        raise RuntimeError(
+                            f"{obj.objectIdentifier} macAddress"
+                            f" {bytes(obj.macAddress).hex()} is not a valid VMAC,"
+                            " X'000000000000' and X'FFFFFFFFFFFF' are reserved"
+                        )
+                    link_address = SecureConnectAddress(bytes(obj.macAddress))
+                else:
+                    link_address = SecureConnectAddress.random()
+                    obj.macAddress = link_address.addrAddr
+                    Application._warning(
+                        "%s has no macAddress, generated VMAC %s, configure it to"
+                        " keep it stable",
+                        obj.objectIdentifier,
+                        link_address,
+                    )
+                if _debug:
+                    Application._debug("     - link_address: %r", link_address)
+
+                # every BACnet/SC device requires a device UUID that is
+                # maintained across restarts, same as the VMAC
+                if self.device_object.deviceUUID:
+                    device_uuid = uuid.UUID(bytes=bytes(self.device_object.deviceUUID))
+                else:
+                    device_uuid = uuid.uuid4()
+                    self.device_object.deviceUUID = device_uuid.bytes
+                    Application._warning(
+                        "%s has no deviceUUID, generated %s, configure it to keep"
+                        " it stable",
+                        self.device_object.objectIdentifier,
+                        device_uuid,
+                    )
+
+                # hub URIs, only "wss" is supported and the hub connector
+                # does not initiate a connection to anything else
+                if not obj.scPrimaryHubUri:
+                    raise RuntimeError("scPrimaryHubUri is required for BACnet/SC")
+                primary_hub_uri = str(obj.scPrimaryHubUri)
+                require_wss(primary_hub_uri)
+                failover_hub_uri = (
+                    str(obj.scFailoverHubUri) if obj.scFailoverHubUri else None
+                )
+                if failover_hub_uri:
+                    require_wss(failover_hub_uri)
+
+                # BACnet/SC requires mutual TLS (Clause AB.7.4)
+                ssl_context = self._sc_ssl_context(obj, server_side=False)
+
+                # timeouts and message lengths configured on the port, and
+                # the node switch for direct connections (Clause AB.4)
+                try:
+                    link_layer = SCNodeLinkLayer(
+                        link_address,
+                        device_uuid,
+                        primary_hub_uri,
+                        failover_hub_uri,
+                        ssl_context=ssl_context,
+                        **self._sc_direct_connect_options(obj),
+                        **connector_options(obj),
+                    )
+                except ValueError as err:
+                    raise RuntimeError(
+                        f"{obj.objectIdentifier} direct connections: {err}"
+                    ) from err
+                if _debug:
+                    Application._debug("     - link_layer: %r", link_layer)
+
+                # the values in use are required properties of the port, write
+                # them back, including defaults and limited values (Clause
+                # 12.56, Table 12-71.8)
+                connector = link_layer.connector
+                obj.maxBvlcLengthAccepted = connector.maximum_bvlc_length
+                obj.maxNpduLengthAccepted = connector.maximum_npdu_length
+                obj.scMinimumReconnectTime = int(connector.minimum_reconnect_time)
+                obj.scMaximumReconnectTime = int(connector.maximum_reconnect_time)
+                obj.scConnectWaitTimeout = int(connector.connect_wait_timeout)
+                obj.scDisconnectWaitTimeout = int(connector.disconnect_wait_timeout)
+                obj.scHeartbeatTimeout = int(connector.heartbeat_timeout)
+                obj.scFailoverHubUri = failover_hub_uri or ""
+                if (obj.apduLength is None) and (
+                    self.device_object.maxApduLengthAccepted is not None
+                ):
+                    obj.apduLength = self.device_object.maxApduLengthAccepted
+
+                # reflect the hub connector state on the network port object
+                obj.scHubConnectorState = SCHubConnectorState.noHubConnection
+
+                def _update_connector_state(code, _obj=obj):
+                    _obj.scHubConnectorState = SCHubConnectorState(code)
+
+                link_layer.connector.on_connector_state_change = _update_connector_state
+
+                # the port can also perform the hub function (Clause AB.5.3)
+                if obj.scHubFunctionEnable:
+                    link_layer.hub_function = self._sc_hub_function(
+                        obj, link_layer, device_uuid
+                    )
+
+                # and keep the direct connection properties up to date
+                if link_layer.switch is not None:
+                    self._sc_direct_connect_status(obj, link_layer)
+
+                self.link_layers[obj.objectIdentifier] = link_layer
+
+                # let the NSAP know about this link layer
+                if obj.networkNumber == 0:
+                    self.nsap.bind(link_layer, address=link_address)
+                else:
+                    self.nsap.bind(
+                        link_layer, net=obj.networkNumber, address=link_address
+                    )
+
+                # a VMAC collision means a new Random-48 VMAC, which is also
+                # the address of the network adapter and the port
+                def _update_vmac(vmac, _obj=obj, _link_layer=link_layer):
+                    _obj.macAddress = vmac.addrAddr
+                    for adapter in self.nsap.adapters.values():
+                        if adapter.clientPeer is _link_layer:
+                            adapter.adapterAddr = vmac
+
+                link_layer.on_vmac_change = _update_vmac
+
+                # a new key pair and CSR, and new certificates waiting for
+                # activate_changes() (Clause 12.56)
+                self._sc_certificate_management(obj, device_uuid)
+
+                # start maintaining the hub connection
+                link_layer.start()
+
             else:
                 raise NotImplementedError(f"{obj.networkType}")
 
@@ -728,8 +932,444 @@ class Application(
             if _debug:
                 Application._debug("     - link_layer: %r", link_layer)
             if link_layer:
-                link_layer.close()
+                self._close_link_layer(link_layer)
                 del self.link_layers[obj.objectIdentifier]
+
+    def _sc_ssl_context(
+        self,
+        obj: NetworkPortObject,
+        server_side: bool,
+        private_key: Optional[str] = None,
+    ) -> _Any:
+        """
+        The SSL context for a secure-connect network port, for initiating
+        connections or, with server_side, accepting them for the hub function.
+        In order:
+
+        - a context supplied on the object, `_ssl_context` or
+          `_hub_ssl_context` (a leading underscore stores it as plain data
+          outside the property system),
+        - the File objects referenced by Operational_Certificate_File and
+          Issuer_Certificate_Files (Clause 12.56), with the private key file
+          from the settings, or `private_key`, the key is not a BACnet object,
+        - the PEM files in the settings.
+        """
+        from .sc.tls import create_ssl_context, create_ssl_context_from_pem
+
+        ssl_context = getattr(
+            obj, "_hub_ssl_context" if server_side else "_ssl_context", None
+        )
+        if ssl_context is not None:
+            return ssl_context
+
+        if obj.operationalCertificateFile:
+            certificate = self._sc_file_data(
+                obj.operationalCertificateFile, "operationalCertificateFile"
+            )
+            issuers = [
+                self._sc_file_data(objid, "issuerCertificateFiles")
+                for objid in (obj.issuerCertificateFiles or [])
+            ]
+            private_key = private_key or settings.sc_private_key
+            if not private_key:
+                raise RuntimeError(
+                    "BACnet/SC requires the private key for the operational"
+                    " certificate, use --sc-key or BACPYPES_SC_PRIVATE_KEY"
+                )
+            try:
+                return create_ssl_context_from_pem(
+                    certificate,
+                    private_key,
+                    issuers,
+                    server_side=server_side,
+                )
+            except (OSError, ValueError) as err:
+                raise RuntimeError(
+                    f"BACnet/SC credentials of {obj.objectIdentifier} (private"
+                    f" key {private_key!r}): {err}"
+                ) from err
+
+        credentials = (
+            settings.sc_operational_certificate,
+            settings.sc_private_key,
+            settings.sc_issuer_certificates,
+        )
+        if not all(credentials):
+            raise RuntimeError(
+                "BACnet/SC requires the operational certificate, private key and"
+                " issuer certificates, as File objects referenced by the network"
+                " port, or use --sc-cert, --sc-key and --sc-ca or the"
+                " BACPYPES_SC_* environment variables"
+            )
+        try:
+            return create_ssl_context(*credentials, server_side=server_side)
+        except (OSError, ValueError) as err:
+            raise RuntimeError(
+                "BACnet/SC credentials (certificate %r, key %r, issuer"
+                " certificates %r): %s" % (*credentials, err)
+            ) from err
+
+    def _sc_certificate_management(
+        self, obj: NetworkPortObject, device_uuid: uuid.UUID
+    ) -> None:
+        """
+        For a secure-connect port with its certificates in File objects and
+        its private key in a file, with the 'cryptography' package:
+
+        - writing the operational or issuer certificate File objects sets
+          Changes_Pending, activate_changes() checks and uses them,
+        - the port supports the VALIDATE_CHANGES command, which makes the
+          same checks and puts the result in Command_Validation_Result,
+        - the port supports the DISCARD_CHANGES command, which puts back the
+          file data of those File objects from when Changes_Pending was last
+          FALSE,
+        - the port supports the GENERATE_CSR_FILE command when it has a local
+          Certificate_Signing_Request_File: a new key pair waits in the key
+          file with a '.pending' suffix until its certificate is activated.
+
+        Clause 12.56.
+        """
+        if (
+            (not obj.operationalCertificateFile)
+            or (not settings.sc_private_key)
+            or (getattr(obj, "_ssl_context", None) is not None)
+        ):
+            return
+        try:
+            from .sc import certificate as sc_certificate
+        except ImportError:
+            if _debug:
+                Application._debug("    - no certificate management")
+            return
+
+        # the private key file in use, and the operational certificate, the
+        # subject of a new CSR
+        obj._sc_private_key = settings.sc_private_key
+        obj._sc_active_certificate = self._sc_file_data(
+            obj.operationalCertificateFile, "operationalCertificateFile"
+        )
+
+        # writing the certificate File objects sets Changes_Pending, except
+        # when DISCARD_CHANGES puts back their file data
+        obj._sc_discarding = False
+
+        def _changes_pending(old: bytes, new: bytes, _obj=obj) -> None:
+            if not _obj._sc_discarding:
+                _obj.changesPending = True
+
+        certificate_files: List[FileObject] = []
+        for objid in [
+            obj.operationalCertificateFile,
+            *(obj.issuerCertificateFiles or []),
+        ]:
+            file_object = self.objectIdentifier.get(objid, None)
+            if isinstance(file_object, FileObject):
+                file_object.add_data_monitor(_changes_pending)
+                certificate_files.append(file_object)
+        if obj.changesPending is None:
+            obj.changesPending = False
+
+        # the file data when Changes_Pending was last FALSE, at startup and
+        # after each activation
+        obj._sc_baseline = {
+            file_object.objectIdentifier: file_object.data
+            for file_object in certificate_files
+        }
+
+        async def _discard_changes(_obj=obj) -> None:
+            """Put back the file data from when Changes_Pending was last
+            FALSE (Clause 12.56.17).  The pending key and the CSR of
+            GENERATE_CSR_FILE are not changes, they stay."""
+            _obj._sc_discarding = True
+            try:
+                for file_object in certificate_files:
+                    baseline = _obj._sc_baseline.get(file_object.objectIdentifier)
+                    if baseline is not None:
+                        file_object.set_data(baseline)
+            finally:
+                _obj._sc_discarding = False
+            _obj.changesPending = False
+
+        obj.set_command_handler(NetworkPortCommand.discardChanges, _discard_changes)
+
+        # VALIDATE_CHANGES makes the checks of ACTIVATE_CHANGES and changes
+        # nothing, the result is in Command_Validation_Result, which is
+        # present when the command is supported (Clause 12.56.18)
+        def _health(error: Optional[ExecutionError] = None) -> Health:
+            if error is None:
+                return Health(
+                    timestamp=DateTime.now(),
+                    result=ErrorType(errorClass="object", errorCode="success"),
+                )
+            health = Health(
+                timestamp=DateTime.now(),
+                result=ErrorType(
+                    errorClass=error.errorClass, errorCode=error.errorCode
+                ),
+                property="operationalCertificateFile",
+            )
+            reason = getattr(error, "reason", "")
+            if reason:
+                health.details = reason
+            return health
+
+        async def _validate_changes(_obj=obj) -> None:
+            try:
+                self._sc_prepare_changes(_obj, self.link_layers[_obj.objectIdentifier])
+            except ExecutionError as err:
+                _obj.commandValidationResult = _health(err)
+            else:
+                _obj.commandValidationResult = _health()
+
+        obj.commandValidationResult = _health()
+        obj.set_command_handler(NetworkPortCommand.validateChanges, _validate_changes)
+
+        csr_file = self.objectIdentifier.get(obj.certificateSigningRequestFile, None)
+        if not isinstance(csr_file, FileObject) or csr_file.record_access:
+            return
+        instance = self.device_object.objectIdentifier[1]
+
+        async def _generate_csr_file(_obj=obj, _csr_file=csr_file) -> None:
+            """A new key pair and a CSR for it, with the subject of the active
+            certificate (Clause 12.56.100)."""
+            key = sc_certificate.generate_private_key()
+            subject = sc_certificate.csr_subject(
+                _obj._sc_active_certificate,
+                f"BACnet/SC device {instance} {device_uuid}",
+            )
+            csr = sc_certificate.certificate_signing_request(key, subject)
+            sc_certificate.write_private_key(
+                _obj._sc_private_key + sc_certificate.PENDING_KEY_SUFFIX,
+                sc_certificate.private_key_pem(key),
+            )
+            _csr_file.set_data(csr)
+
+        obj.set_command_handler(NetworkPortCommand.generateCsrFile, _generate_csr_file)
+
+    async def activate_changes(self) -> None:
+        """
+        Activate the pending changes of the network ports, the ones with
+        Changes_Pending TRUE, as ReinitializeDevice ACTIVATE_CHANGES does
+        (Clause 16.4).  For a secure-connect port that is a new operational
+        certificate or new issuer certificates: the operational certificate
+        is checked against the new private key from GENERATE_CSR_FILE, if
+        there is one, and the one in use (Clause 12.56), a failed check
+        raises an ExecutionError with the SECURITY error class.  Every port
+        is checked before any of them changes.  Then the new key replaces
+        the one in use, and the connections are re-established with the new
+        credentials (Clause AB.7.4.1.3).
+        """
+        if _debug:
+            Application._debug("activate_changes")
+
+        for apply in self.prepare_changes():
+            await apply()
+
+    def prepare_changes(self) -> List[Callable[[], Awaitable[None]]]:
+        """
+        Check the pending changes of the network ports, raising an
+        ExecutionError if they can't be activated, and return a function
+        for each port that activates them.  Nothing changes until they are
+        called, ReinitializeDevice calls them after its Result(+) is sent.
+        """
+        if _debug:
+            Application._debug("prepare_changes")
+
+        changes: List[Callable[[], Awaitable[None]]] = []
+        for objid, link_layer in list(self.link_layers.items()):
+            obj = self.objectIdentifier.get(objid, None)
+            if (obj is None) or (not obj.changesPending):
+                continue
+            if (obj.networkType == NetworkType.secureConnect) and getattr(
+                obj, "_sc_private_key", None
+            ):
+                changes.append(self._sc_prepare_changes(obj, link_layer))
+        return changes
+
+    def _sc_prepare_changes(
+        self, obj: NetworkPortObject, link_layer: _Any
+    ) -> Callable[[], Awaitable[None]]:
+        """Check the certificates of a secure-connect port and build the new
+        SSL contexts, return the function that uses them."""
+        from .sc import certificate as sc_certificate
+
+        try:
+            certificate = self._sc_file_data(
+                obj.operationalCertificateFile, "operationalCertificateFile"
+            )
+            issuers = [
+                self._sc_file_data(objid, "issuerCertificateFiles")
+                for objid in (obj.issuerCertificateFiles or [])
+            ]
+        except RuntimeError as err:
+            Application._warning("%s: %s", obj.objectIdentifier, err)
+            raise ExecutionError("property", "invalidConfigurationData") from err
+
+        # what DISCARD_CHANGES puts back once these are activated
+        baseline = {obj.operationalCertificateFile: certificate}
+        baseline.update(zip(obj.issuerCertificateFiles or [], issuers))
+
+        # the new key from GENERATE_CSR_FILE, if there is one, then the one
+        # in use
+        private_key = obj._sc_private_key
+        key_paths = [private_key + sc_certificate.PENDING_KEY_SUFFIX, private_key]
+        keys = []
+        for path in key_paths:
+            try:
+                with open(path, "rb") as key_file:
+                    keys.append(key_file.read())
+            except FileNotFoundError:
+                keys.append(b"")
+        index = sc_certificate.check_operational_certificate(certificate, keys, issuers)
+        key_path = key_paths[index]
+        if _debug:
+            Application._debug("    - key_path: %r", key_path)
+
+        # the new contexts, before anything changes
+        try:
+            ssl_context = self._sc_ssl_context(obj, False, private_key=key_path)
+            server_ssl_context = None
+            if (link_layer.hub_function is not None) or (
+                (link_layer.switch is not None)
+                and (link_layer.switch.acceptor is not None)
+            ):
+                server_ssl_context = self._sc_ssl_context(
+                    obj, True, private_key=key_path
+                )
+        except RuntimeError as err:
+            Application._warning("%s: %s", obj.objectIdentifier, err)
+            raise ExecutionError("security", "certificateInvalid") from err
+
+        async def apply() -> None:
+            if _debug:
+                Application._debug("activate %r", obj.objectIdentifier)
+            if index == 0:
+                os.replace(key_path, private_key)
+            obj._sc_active_certificate = certificate
+            obj._sc_baseline = baseline
+            obj.changesPending = False
+            await link_layer.restart(ssl_context, server_ssl_context)
+
+        return apply
+
+    def _sc_file_data(self, objid: ObjectIdentifier, property_name: str) -> bytes:
+        """The data of a local File object referenced by a network port."""
+        file_object = self.objectIdentifier.get(objid, None)
+        data = getattr(file_object, "data", None)
+        if data is None:
+            raise RuntimeError(f"{property_name}: no local File object {objid}")
+        return bytes(data)
+
+    def _sc_hub_function(
+        self, obj: NetworkPortObject, link_layer: _Any, device_uuid: uuid.UUID
+    ) -> _Any:
+        """Create the hub function of a secure-connect network port and keep
+        the hub function properties up to date (Clause 12.56)."""
+        from .sc.hub import SCHubFunction
+
+        connector = link_layer.connector
+        try:
+            hub_function = SCHubFunction(
+                self._sc_ssl_context(obj, server_side=True),
+                str(obj.scHubFunctionBinding or ""),
+                device_uuid,
+                local_vmac=lambda: link_layer.local_vmac,
+                maximum_bvlc_length=connector.maximum_bvlc_length,
+                maximum_npdu_length=connector.maximum_npdu_length,
+                connect_wait_timeout=connector.connect_wait_timeout,
+                disconnect_wait_timeout=connector.disconnect_wait_timeout,
+            )
+        except ValueError as err:
+            raise RuntimeError(f"{obj.objectIdentifier} hub function: {err}") from err
+
+        # required with the hub function (Table 12-71.8)
+        if obj.scHubFunctionAcceptUris is None:
+            obj.scHubFunctionAcceptUris = []
+        obj.scHubFunctionConnectionStatus = []
+        obj.scFailedConnectionRequests = []
+
+        def _update_status(connection_status, failed_requests, _obj=obj):
+            _obj.scHubFunctionConnectionStatus = connection_status
+            _obj.scFailedConnectionRequests = self._sc_failed_requests(link_layer)
+
+        hub_function.on_status_change = _update_status
+        return hub_function
+
+    def _sc_direct_connect_options(self, obj: NetworkPortObject) -> Dict[str, _Any]:
+        """The SCNodeLinkLayer keyword arguments for direct connections, and
+        the properties of a port that supports them (Clause 12.56, Table
+        12-71.8)."""
+        initiate = obj.scDirectConnectInitiateEnable
+        accept = obj.scDirectConnectAcceptEnable
+        if (initiate is None) and (accept is None):
+            return {}
+
+        # required if the port supports direct connections
+        obj.scDirectConnectInitiateEnable = bool(initiate)
+        obj.scDirectConnectAcceptEnable = bool(accept)
+        if obj.scDirectConnectAcceptUris is None:
+            obj.scDirectConnectAcceptUris = []
+        obj.scDirectConnectConnectionStatus = []
+        if not (initiate or accept):
+            return {}
+
+        options: Dict[str, _Any] = {
+            "direct_connect_initiate": bool(initiate),
+            "direct_connect_accept": bool(accept),
+        }
+        if accept:
+            if obj.scFailedConnectionRequests is None:
+                obj.scFailedConnectionRequests = []
+            options["direct_connect_binding"] = str(obj.scDirectConnectBinding or "")
+            options["direct_connect_accept_uris"] = [
+                str(uri) for uri in obj.scDirectConnectAcceptUris
+            ]
+            options["server_ssl_context"] = self._sc_ssl_context(obj, server_side=True)
+        return options
+
+    def _sc_direct_connect_status(
+        self, obj: NetworkPortObject, link_layer: _Any
+    ) -> None:
+        """Keep SC_Direct_Connect_Connection_Status and the failed connection
+        requests of the port up to date (Clause 12.56)."""
+
+        def _update_status(connection_status, failed_requests, _obj=obj):
+            _obj.scDirectConnectConnectionStatus = connection_status
+            if link_layer.switch.accept_enabled:
+                _obj.scFailedConnectionRequests = self._sc_failed_requests(link_layer)
+
+        link_layer.switch.on_status_change = _update_status
+
+    def _sc_failed_requests(self, link_layer: _Any) -> List[_Any]:
+        """SC_Failed_Connection_Requests has the failed requests of both the
+        hub function and the accepted direct connections of the port."""
+        failed: List[_Any] = []
+        if link_layer.hub_function is not None:
+            failed.extend(link_layer.hub_function.failed_requests)
+        if link_layer.switch is not None:
+            failed.extend(link_layer.switch.failed_requests)
+        return failed
+
+    def _close_link_layer(self, link_layer) -> None:
+        """Close a link layer.  Some link layers (e.g. BACnet/SC) close
+        asynchronously, make sure the returned coroutine runs to completion
+        rather than being dropped."""
+        result = link_layer.close()
+        if not asyncio.iscoroutine(result):
+            return
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is None:
+            asyncio.run(result)
+            return
+
+        # the event loop only keeps a weak reference to tasks
+        task = loop.create_task(result)
+        self._closing_tasks.add(task)
+        task.add_done_callback(self._closing_tasks.discard)
 
     def get_object_id(self, objid):
         """Return a local object or None."""
@@ -1061,7 +1701,7 @@ class Application(
         for link_layer in self.link_layers.values():
             if _debug:
                 Application._debug("    - link_layer: %r", link_layer)
-            link_layer.close()
+            self._close_link_layer(link_layer)
 
     # -----
 

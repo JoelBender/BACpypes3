@@ -4,13 +4,19 @@ Network Port Object
 
 from __future__ import annotations
 
-from typing import Callable, Optional
+from typing import Any, Awaitable, Callable, Dict, Optional, Union
 
 from ..debugging import bacpypes_debugging, ModuleLogger
-from ..pdu import Address, LocalStation, IPv4Address, IPv6Address
+from ..errors import ExecutionError, ObjectError, PropertyError
+from ..pdu import Address, LocalStation, IPv4Address, IPv6Address, SecureConnectAddress
 from ..primitivedata import CharacterString, ObjectType
 
-from ..basetypes import NetworkType, NetworkNumberQuality
+from ..basetypes import (
+    NetworkNumberQuality,
+    NetworkPortCommand,
+    NetworkType,
+    PropertyIdentifier,
+)
 from ..object import NetworkPortObject as _NetworkPortObject
 
 from .object import Object as _Object
@@ -22,6 +28,15 @@ _log = ModuleLogger(globals())
 # this is for sample applications
 _vendor_id = 999
 
+# carries out a command written to the Command property
+CommandHandler = Callable[[], Awaitable[None]]
+
+# commands that can be written while Changes_Pending is TRUE (Clause 12.56.17)
+_PENDING_COMMANDS = (
+    NetworkPortCommand.discardChanges,
+    NetworkPortCommand.validateChanges,
+)
+
 
 @bacpypes_debugging
 class NetworkPortObject(_Object, _NetworkPortObject):
@@ -32,6 +47,9 @@ class NetworkPortObject(_Object, _NetworkPortObject):
     _debug: Callable[..., None]
 
     objectType = ObjectType.networkPort
+
+    # the supported commands, see set_command_handler()
+    _command_handlers: Optional[Dict[NetworkPortCommand, CommandHandler]] = None
 
     def __init__(
         self, addr: Optional[Address, CharacterString] = None, *args, **kwargs
@@ -91,8 +109,19 @@ class NetworkPortObject(_Object, _NetworkPortObject):
                 }
             )
 
+        elif isinstance(addr, SecureConnectAddress):
+            if _debug:
+                NetworkPortObject._debug("    - BACnet/SC")
+            default_kwargs.update(
+                {
+                    "macAddress": addr.addrAddr,
+                    "networkType": "secureConnect",
+                    "protocolLevel": "bacnet-application",
+                }
+            )
+
         else:
-            raise TypeError("addr: IPv4 or IPv6 address expected")
+            raise TypeError("addr: IPv4, IPv6 or Secure Connect address expected")
 
         if addr.addrNet is None:
             default_kwargs.update(
@@ -155,3 +184,77 @@ class NetworkPortObject(_Object, _NetworkPortObject):
             return LocalStation(self.macAddress)
 
         return None
+
+    #
+    #   Command (Clause 12.56.17)
+    #
+
+    def set_command_handler(
+        self, command: Union[NetworkPortCommand, int, str], handler: CommandHandler
+    ) -> None:
+        """Support a command: writing it to the Command property calls the
+        handler, which carries it out.  The first supported command makes
+        the Command property present, with the value IDLE."""
+        if _debug:
+            NetworkPortObject._debug("set_command_handler %r %r", command, handler)
+        command = NetworkPortCommand(command)
+        if command == NetworkPortCommand.idle:
+            raise ValueError("idle is not a command")
+        if self._command_handlers is None:
+            self._command_handlers = {}
+        self._command_handlers[command] = handler
+        if self.command is None:
+            self.command = NetworkPortCommand.idle
+
+    async def write_property(  # type: ignore[override]
+        self,
+        attr: Union[int, str],
+        value: Any,
+        index: Optional[int] = None,
+        priority: Optional[int] = None,
+    ) -> None:
+        if isinstance(attr, int):
+            attr = PropertyIdentifier(attr).attr
+        if attr == "command":
+            await self._write_command(value, index)
+            return
+        await super().write_property(attr, value, index, priority)
+
+    async def _write_command(self, value: Any, index: Optional[int]) -> None:
+        """
+        Validate the command, then set the Command property to it, carry it
+        out, and set it back to IDLE.  The command is finished when the write
+        completes; when a validation fails the Command property is unchanged.
+        """
+        if _debug:
+            NetworkPortObject._debug("_write_command %r %r", value, index)
+        if index is not None:
+            raise PropertyError("propertyIsNotAnArray")
+        try:
+            command = NetworkPortCommand(value)
+        except (TypeError, ValueError):
+            raise PropertyError("valueOutOfRange") from None
+
+        handlers = self._command_handlers or {}
+        if (self.command is not None) and (self.command != NetworkPortCommand.idle):
+            raise ObjectError("busy")
+        if command == NetworkPortCommand.idle:
+            raise PropertyError("valueOutOfRange")
+        handler = handlers.get(command)
+        if handler is None:
+            raise PropertyError("optionalFunctionalityNotSupported")
+        if self.changesPending and (command not in _PENDING_COMMANDS):
+            raise PropertyError("invalidValueInThisState")
+
+        self.command = command
+        try:
+            await handler()
+        except ExecutionError:
+            raise
+        except Exception as err:
+            NetworkPortObject._warning(
+                "%s %s failed: %r", self.objectIdentifier, command, err
+            )
+            raise ExecutionError("device", "operationalProblem") from err
+        finally:
+            self.command = NetworkPortCommand.idle

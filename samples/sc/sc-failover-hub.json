@@ -1,0 +1,111 @@
+{
+    "BACpypes": {
+        "color": false,
+        "sc_private_key": "failover-hub-key.pem"
+    },
+    "application": [
+        {
+            "object-identifier": "device,997",
+            "object-name": "SC-Failover-Hub",
+            "vendor-identifier": 999,
+            "device-uuid": "72c87c6baefc44fcb4bb85dd1eccda40",
+            "max-apdu-length-accepted": 1476
+        },
+        {
+            "object-identifier": "network-port,1",
+            "object-name": "NetworkPort-1",
+            "network-type": "secure-connect",
+            "protocol-level": "bacnet-application",
+            "network-number": 0,
+            "network-number-quality": "unknown",
+            "apdu-length": 1476,
+            "mac-address": "628920a5dc6b",
+            "max-bvlc-length-accepted": 1497,
+            "max-npdu-length-accepted": 1476,
+            "sc-primary-hub-uri": "wss://localhost:4443/",
+            "sc-failover-hub-uri": "wss://localhost:4445/",
+            "sc-minimum-reconnect-time": 2,
+            "sc-maximum-reconnect-time": 30,
+            "sc-connect-wait-timeout": 10,
+            "sc-disconnect-wait-timeout": 10,
+            "sc-heartbeat-timeout": 60,
+            "sc-hub-function-enable": true,
+            "sc-hub-function-accept-uris": [
+                "wss://localhost:4445/"
+            ],
+            "sc-hub-function-binding": "localhost:4445",
+            "operational-certificate-file": "file,1",
+            "issuer-certificate-files": [
+                "file,2",
+                "file,3"
+            ],
+            "certificate-signing-request-file": "file,4"
+        },
+        {
+            "object-identifier": "file,1",
+            "object-name": "SC-Failover-Hub Operational Certificate",
+            "file-type": "application/x-pem-file",
+            "archive": false,
+            "read-only": false,
+            "file-access-method": "stream-access",
+            "file-data": [
+                "-----BEGIN CERTIFICATE-----",
+                "MIICPjCCAeSgAwIBAgIUbREmeWEfd2AGlXQpU2m9vjcrvPcwCgYIKoZIzj0EAwIw",
+                "TjEaMBgGA1UECgwRQkFDcHlwZXMzIHNhbXBsZXMxMDAuBgNVBAMMJ0JBQ25ldC9T",
+                "QyBzYW1wbGUgc2lnbmluZyBDQSAodGVzdCBvbmx5KTAeFw0yNjEyMDIyMDU0NDha",
+                "Fw0zNjExMzAyMDU0NDhaMFAxGjAYBgNVBAoMEUJBQ3B5cGVzMyBzYW1wbGVzMTIw",
+                "MAYDVQQDDClCQUNuZXQvU0Mgc2FtcGxlIGZhaWxvdmVyLWh1YiAodGVzdCBvbmx5",
+                "KTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABPzfcJ5jTTvqvwS2Bbhq9BTDMnUC",
+                "wi90DYvdfk31Euh2QvRJlE2WnwAR4Y51qLrrGXf02P5gzB/emIaYyTi6afmjgZ0w",
+                "gZowDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCA4gwHQYDVR0lBBYwFAYIKwYB",
+                "BQUHAwEGCCsGAQUFBwMCMBsGA1UdEQQUMBKGEGJhY25ldDovLzk5Nz9odWIwHQYD",
+                "VR0OBBYEFPLz6Qk3HdrvXOXD7cXnaSLU+WrNMB8GA1UdIwQYMBaAFIv8OfisY/Qz",
+                "wCO79aetSEWbAChgMAoGCCqGSM49BAMCA0gAMEUCIGo9+1oUFJb1aDYoW5qj7c7T",
+                "2xQbx9zdB2bqlL/3W2AEAiEAk8l74xTon+VaJzPZpgS/EyiiiRXAuZDE/OPN6Jkm",
+                "00c=",
+                "-----END CERTIFICATE-----"
+            ]
+        },
+        {
+            "object-identifier": "file,2",
+            "object-name": "SC-Failover-Hub Issuer Certificate 1",
+            "file-type": "application/x-pem-file",
+            "archive": false,
+            "read-only": false,
+            "file-access-method": "stream-access",
+            "file-data": [
+                "-----BEGIN CERTIFICATE-----",
+                "MIIB4jCCAYmgAwIBAgIUTcg51mxC0gpM4PiAf8l64K4DYuMwCgYIKoZIzj0EAwIw",
+                "TjEaMBgGA1UECgwRQkFDcHlwZXMzIHNhbXBsZXMxMDAuBgNVBAMMJ0JBQ25ldC9T",
+                "QyBzYW1wbGUgc2lnbmluZyBDQSAodGVzdCBvbmx5KTAeFw0yNjEyMDIyMDU0NDha",
+                "Fw0zNjExMzAyMDU0NDhaME4xGjAYBgNVBAoMEUJBQ3B5cGVzMyBzYW1wbGVzMTAw",
+                "LgYDVQQDDCdCQUNuZXQvU0Mgc2FtcGxlIHNpZ25pbmcgQ0EgKHRlc3Qgb25seSkw",
+                "WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS2/Of3AoTtciAHbRz25RgD2XKUh7lT",
+                "9+9Ex5dfkhx78/kOH29hfmMmyRAQIXlry1Vj+VhjRB/b8WM5xNtNwjyno0UwQzAS",
+                "BgNVHRMBAf8ECDAGAQH/AgEAMA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUi/w5",
+                "+Kxj9DPAI7v1p61IRZsAKGAwCgYIKoZIzj0EAwIDRwAwRAIgcUIDwpffq04XRJlh",
+                "xl7Tx72/o1qBd4IriENXXe6OpgACIFMndv7Ij64JlXeDjlTkkwB0sDbueht31kNR",
+                "76YujYv8",
+                "-----END CERTIFICATE-----"
+            ]
+        },
+        {
+            "object-identifier": "file,3",
+            "object-name": "SC-Failover-Hub Issuer Certificate 2",
+            "file-type": "application/x-pem-file",
+            "archive": false,
+            "read-only": false,
+            "file-access-method": "stream-access",
+            "file-data": []
+        },
+        {
+            "object-identifier": "file,4",
+            "object-name": "SC-Failover-Hub Certificate Signing Request",
+            "file-type": "application/x-pem-file",
+            "archive": false,
+            "read-only": false,
+            "file-access-method": "stream-access",
+            "file-data": []
+        }
+    ]
+}
