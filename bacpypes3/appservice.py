@@ -149,6 +149,12 @@ class SSM(DebugContents):
         self.maxSegmentsAccepted = getattr(
             sap.device_object, "maxSegmentsAccepted", sap.maxSegmentsAccepted
         )
+
+        # the number of segments this device accepts when it receives a
+        # segmented message, kept separately because a server replaces
+        # maxSegmentsAccepted with the value from the request
+        self.localMaxSegmentsAccepted = self.maxSegmentsAccepted
+        self.segmentsReceived = 0
         self.maxApduLengthAccepted = getattr(
             sap.device_object, "maxApduLengthAccepted", sap.maxApduLengthAccepted
         )
@@ -337,6 +343,14 @@ class SSM(DebugContents):
 
         # success
         return segAPDU
+
+    def segment_limit_reached(self) -> bool:
+        """
+        True when the segments received so far already reach the number of
+        segments this device accepts, so one more would not fit.
+        """
+        limit = self.localMaxSegmentsAccepted
+        return bool(limit) and (self.segmentsReceived >= limit)
 
     def append_segment(self, apdu: APDU) -> None:
         """
@@ -737,6 +751,7 @@ class ClientSSM(SSM):
             else:
                 # set the segmented response context
                 self.set_segmentation_context(apdu)
+                self.segmentsReceived = 1
 
                 # minimum of what the server is proposing and this client proposes
                 self.actualWindowSize = min(
@@ -845,6 +860,7 @@ class ClientSSM(SSM):
 
                 # set the segmented response context
                 self.set_segmentation_context(apdu)
+                self.segmentsReceived = 1
 
                 self.actualWindowSize = apdu.apduWin
                 self.lastSequenceNumber = 0
@@ -950,8 +966,18 @@ class ClientSSM(SSM):
             await self.request(segack)
             return
 
+        # more segments than this device accepts
+        if self.segment_limit_reached():
+            if _debug:
+                ClientSSM._debug("    - too many segments")
+            abort = self.abort(AbortReason.bufferOverflow)
+            await self.request(abort)  # send it to the device
+            await self.response(abort)  # send it to the application
+            return
+
         # add the data
         self.append_segment(apdu)
+        self.segmentsReceived += 1
 
         # update the sequence number
         self.lastSequenceNumber = (self.lastSequenceNumber + 1) % 256
@@ -1368,6 +1394,7 @@ class ServerSSM(SSM):
 
         # save the request and set the segmentation context
         self.set_segmentation_context(apdu)
+        self.segmentsReceived = 1
 
         # the window size is the minimum of what I would propose and what the
         # device has proposed
@@ -1438,8 +1465,17 @@ class ServerSSM(SSM):
             await self.response(segack)
             return
 
+        # more segments than this device accepts
+        if self.segment_limit_reached():
+            if _debug:
+                ServerSSM._debug("    - too many segments")
+            abort = self.abort(AbortReason.bufferOverflow)
+            await self.response(abort)  # send it to the device
+            return
+
         # add the data
         self.append_segment(apdu)
+        self.segmentsReceived += 1
 
         # update the sequence number
         self.lastSequenceNumber = (self.lastSequenceNumber + 1) % 256
