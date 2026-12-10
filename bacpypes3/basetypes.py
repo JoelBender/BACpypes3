@@ -3140,7 +3140,7 @@ class BDTEntry(Sequence):
             ):
                 addr_str = ".".join(str(i) for i in addr.addrAddr[:-2])
                 mask_str = ".".join(str(i) for i in self.broadcastMask)
-                self._address = _Address(f"{addr_str}/{mask_str}", addr.addrPort)
+                self._address = _Address(f"{addr_str}/{mask_str}:{addr.addrPort}")
 
         return self._address
 
