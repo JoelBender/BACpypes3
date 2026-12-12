@@ -20,7 +20,12 @@ from bacpypes3.primitivedata import (
     ObjectIdentifier,
     PropertyIdentifier,
 )
-from bacpypes3.basetypes import DeviceStatus
+from bacpypes3.basetypes import (
+    DeviceStatus,
+    ErrorClass,
+    ErrorCode,
+    PropertyReference,
+)
 from bacpypes3.constructeddata import Any
 from bacpypes3.apdu import (
     APDU,
@@ -30,6 +35,8 @@ from bacpypes3.apdu import (
     ReadAccessSpecification,
 )
 from bacpypes3.app import Application
+from bacpypes3.local.analog import AnalogValueObject
+from bacpypes3.local.device import DeviceObject
 
 # some debugging
 _debug = 0
@@ -309,3 +316,55 @@ class TestReadPropertyMultipleAPI:
             [("analog-input,5", [PropertyIdentifier.required, "description"])],
         )
         app.close()
+
+
+class TestReadPropertyMultipleUnknownObject:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("prop", ["presentValue", "all", "required", "optional"])
+    async def test_unknown_object_returns_access_error(self, prop):
+        """A known object along with an unknown one returns an access error for
+        the unknown object."""
+        app = Application()
+        app.add_object(DeviceObject(objectIdentifier=("device", 1), objectName="dev"))
+        app.add_object(
+            AnalogValueObject(
+                objectIdentifier=("analogValue", 1), objectName="av1", presentValue=1.0
+            )
+        )
+        responses = []
+
+        async def response(apdu):
+            responses.append(apdu)
+
+        app.response = response
+
+        await app.do_ReadPropertyMultipleRequest(
+            ReadPropertyMultipleRequest(
+                listOfReadAccessSpecifications=[
+                    ReadAccessSpecification(
+                        objectIdentifier=("analogValue", 1),
+                        listOfPropertyReferences=[
+                            PropertyReference(propertyIdentifier="presentValue")
+                        ],
+                    ),
+                    ReadAccessSpecification(
+                        objectIdentifier=("analogValue", 99),
+                        listOfPropertyReferences=[
+                            PropertyReference(propertyIdentifier=prop)
+                        ],
+                    ),
+                ],
+                source=Address("192.0.2.2"),
+            )
+        )
+
+        assert len(responses) == 1
+        known, unknown = responses[0].listOfReadAccessResults
+        assert known.listOfResults[0].readResult.propertyValue is not None
+
+        assert len(unknown.listOfResults) == 1
+        element = unknown.listOfResults[0]
+        assert element.propertyIdentifier == PropertyIdentifier(prop)
+        error = element.readResult.propertyAccessError
+        assert error.errorClass == ErrorClass.object
+        assert error.errorCode == ErrorCode.unknownObject
