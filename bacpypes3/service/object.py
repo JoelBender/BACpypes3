@@ -42,17 +42,113 @@ from ..constructeddata import Any, Array, List, SequenceOf
 from ..debugging import ModuleLogger, bacpypes_debugging
 from ..errors import (
     ExecutionError,
+    InvalidTag,
     ObjectError,
     PropertyError,
 )
 from ..object import DeviceObject
 from ..pdu import Address
-from ..primitivedata import Atomic, Date, Null, ObjectIdentifier, Time, Unsigned
+from ..primitivedata import (
+    Atomic,
+    Date,
+    Null,
+    ObjectIdentifier,
+    TagClass,
+    Time,
+    Unsigned,
+)
 from ..vendor import VendorInfo, get_vendor_info
 
 # some debugging
 _debug = 0
 _log = ModuleLogger(globals())
+
+# object types 128 and above are proprietary
+_FIRST_PROPRIETARY_OBJECT_TYPE = 128
+
+
+def _native_value(property_value: Any) -> Optional[Atomic]:
+    """
+    Decode the contents of the Any using the datatype of its application
+    tag, ignoring the datatype the property is supposed to have.  Returns
+    None if the contents are not exactly one application tagged value
+    (e.g., it is a constructed value).
+    """
+    tag_list = list(property_value.tagList)
+
+    # strip off the opening and closing tags of a context encoded Any
+    if (
+        tag_list
+        and (tag_list[0].tag_class == TagClass.opening)
+        and (tag_list[-1].tag_class == TagClass.closing)
+    ):
+        tag_list = tag_list[1:-1]
+
+    if (len(tag_list) != 1) or (tag_list[0].tag_class != TagClass.application):
+        return None
+    return tag_list[0].app_to_object()
+
+
+@bacpypes_debugging
+def decode_property_value(
+    property_value: Any,
+    property_type: type,
+    object_identifier: ObjectIdentifier,
+    property_identifier: PropertyIdentifier,
+    property_array_index: Optional[int] = None,
+    null: bool = False,
+) -> _Any:
+    """
+    Cast the property value returned by a device out of the Any as the
+    datatype of the property.
+
+    If the device returned a value that does not match the datatype for a
+    proprietary object type (e.g., an object name that is not a character
+    string), decode it as the application tagged type that was actually
+    returned and log a warning.
+
+    Otherwise errors are raised with the same exception type, prefixed with
+    the object identifier, property identifier, and array index so the
+    problem value can be found, see issue #42.
+    """
+    if _debug:
+        decode_property_value._debug(
+            "decode_property_value %r %r %r %r",
+            property_type,
+            object_identifier,
+            property_identifier,
+            property_array_index,
+        )
+
+    try:
+        return property_value.cast_out(property_type, null=null)
+    except (ValueError, TypeError, InvalidTag) as err:
+        if _debug:
+            decode_property_value._debug("    - exception: %r", err)
+
+        # some proprietary objects return values of a different datatype
+        if isinstance(err, InvalidTag) and (
+            object_identifier[0] >= _FIRST_PROPRIETARY_OBJECT_TYPE
+        ):
+            value = _native_value(property_value)
+            if value is not None:
+                decode_property_value._warning(
+                    "%s %s: %s expected, got %s",
+                    object_identifier,
+                    property_identifier,
+                    property_type.__name__,
+                    value.__class__.__name__,
+                )
+                return value
+
+        # add the context to the message, keep the exception type
+        reference = f"{object_identifier} {property_identifier}"
+        if property_array_index is not None:
+            reference += f"[{property_array_index}]"
+        message = f"{reference}: {err.args[0]}" if err.args else reference
+        err.args = (message,) + err.args[1:]
+        raise
+
 
 #
 #   ReadProperty and WriteProperty Services
@@ -173,8 +269,13 @@ class ReadWritePropertyServices:
 
         # cast it out of the Any
         # some devices return a Null https://github.com/JoelBender/BACpypes3/pull/101
-        property_value = response.propertyValue.cast_out(
-            property_type, null=issubclass(property_type, Atomic)
+        property_value = decode_property_value(
+            response.propertyValue,
+            property_type,
+            objid,
+            prop,
+            array_index,
+            null=issubclass(property_type, Atomic),
         )
         if _debug:
             ReadWritePropertyServices._debug(
@@ -788,6 +889,24 @@ class ReadWritePropertyMultipleServices:
                     )
                     continue
 
+                # an object type that is not registered (typically a
+                # proprietary object) can only be decoded by its tags
+                if object_class is None:
+                    property_value = _native_value(read_result.propertyValue)
+                    if property_value is None:
+                        ReadWritePropertyMultipleServices._warning(
+                            "%s not supported", object_identifier[0]
+                        )
+                    result_list.append(
+                        (
+                            object_identifier,
+                            property_identifier,
+                            property_array_index,
+                            property_value,
+                        )
+                    )
+                    continue
+
                 # get the datatype
                 property_type = object_class.get_property_type(property_identifier)
                 if _debug:
@@ -820,7 +939,19 @@ class ReadWritePropertyMultipleServices:
                             "    - other property_type: %r", property_type
                         )
 
-                property_value = read_result.propertyValue.cast_out(property_type)
+                # a value that cannot be decoded is returned as the exception
+                # rather than failing the rest of the results, see issue #42
+                try:
+                    property_value = decode_property_value(
+                        read_result.propertyValue,
+                        property_type,
+                        object_identifier,
+                        property_identifier,
+                        property_array_index,
+                    )
+                except (ValueError, TypeError, InvalidTag) as err:
+                    ReadWritePropertyMultipleServices._warning("%s", err)
+                    property_value = err
                 if _debug:
                     ReadWritePropertyMultipleServices._debug(
                         "    - property_value: %r %r",

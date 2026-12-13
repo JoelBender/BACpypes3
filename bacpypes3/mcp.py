@@ -124,7 +124,7 @@ def _encode_property_value(value: Any) -> Any:
     on ``Atomic`` / ``Sequence`` / (``Array``, ``List``). Errors are wrapped
     as ``{"error": ...}`` dicts.
     """
-    if isinstance(value, ErrorRejectAbortNack):
+    if isinstance(value, (ErrorRejectAbortNack, Exception)):
         return _encode_error(value)
     if isinstance(value, ErrorType):
         return {
@@ -757,7 +757,8 @@ async def read_property_multiple(
             "property-identifier": str(property_identifier),
             "property-array-index": array_index,
         }
-        if isinstance(property_value, ErrorType):
+        if isinstance(property_value, (ErrorType, Exception)):
+            # an error for this property, or a value that could not be decoded
             entry.update(_encode_property_value(property_value))
         else:
             entry["value"] = _encode_property_value(property_value)
