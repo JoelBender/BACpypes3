@@ -498,6 +498,23 @@ def free_port(kind=socket.SOCK_STREAM):
         return sock.getsockname()[1]
 
 
+def broadcast_ipv4_address():
+    """Return 'host:port' for an IPv4 router port that can broadcast, the
+    host interface with a free UDP port, or skip the test.  The loopback
+    interface can't be used, macOS has no broadcast address on lo0 and
+    binding 127.255.255.255 fails."""
+    try:
+        address = Address("host")
+    except ValueError as err:
+        pytest.skip(f"no host IPv4 interface: {err}")
+    if address.addrBroadcastTuple == address.addrTuple:
+        pytest.skip("host IPv4 interface has no broadcast address (needs ifaddr)")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind((address.addrTuple[0], 0))
+        return f"host:{sock.getsockname()[1]}"
+
+
 def load_sample(name, hub_port, failover_port=None, directory=SAMPLES):
     """Return the objects of a sample JSON file, using hub_port instead of
     4443 and failover_port (if given) instead of 4445, and the path of its
@@ -593,7 +610,7 @@ async def test_sample_routers(monkeypatch, samples):
             objects, key = load_sample(name, samples)
             sc_router.ipv4_port_address(
                 sc_router.network_port(objects, "ipv4"),
-                f"127.0.0.1/8:{free_port(socket.SOCK_DGRAM)}",
+                broadcast_ipv4_address(),
             )
             routers.append(sample_app(monkeypatch, objects, key))
         apps.extend(routers)
@@ -719,7 +736,7 @@ async def test_sample_failover(monkeypatch, samples):
             objects, key = load(name)
             sc_router.ipv4_port_address(
                 sc_router.network_port(objects, "ipv4"),
-                f"127.0.0.1/8:{free_port(socket.SOCK_DGRAM)}",
+                broadcast_ipv4_address(),
             )
             routers.append(sample_app(monkeypatch, objects, key))
         apps.extend(routers)
