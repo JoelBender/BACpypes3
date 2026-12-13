@@ -94,7 +94,11 @@ async def main() -> None:
         # this raises a ConnectionError when the hub can't be reached
         link_layer = next(iter(app.link_layers.values()))
         print(f"connecting to {link_layer.connector._current_uri()}", flush=True)
-        await app.ready()
+        try:
+            await app.ready()
+        except OSError:
+            # the reason is already on stderr, one line from bacpypes3
+            raise SystemExit(1)
         print(
             f"connected to {link_layer.connector._current_uri()}"
             f" as {link_layer.local_vmac}",

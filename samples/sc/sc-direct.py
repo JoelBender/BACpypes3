@@ -195,7 +195,11 @@ async def main() -> None:
         # non-zero endpoint retry count this raises an OSError when the
         # socket can't be bound or the hub can't be reached
         print(f"connecting to {link_layer.connector._current_uri()}", flush=True)
-        await app.ready()
+        try:
+            await app.ready()
+        except OSError:
+            # the reason is already on stderr, one line from bacpypes3
+            raise SystemExit(1)
         print(f"connected as {link_layer.local_vmac}", flush=True)
 
         if args.peer is not None:

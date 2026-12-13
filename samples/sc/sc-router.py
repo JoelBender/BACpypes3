@@ -208,7 +208,11 @@ async def main() -> None:
         # wait for the IPv4 socket and the hub connection, with a non-zero
         # endpoint retry count this raises an OSError when the socket can't
         # be bound or the hub can't be reached
-        await app.ready()
+        try:
+            await app.ready()
+        except OSError:
+            # the reason is already on stderr, one line from bacpypes3
+            raise SystemExit(1)
 
         # route until interrupted
         await asyncio.Future()

@@ -182,7 +182,11 @@ async def main() -> None:
         # wait for the hub function to be listening and this device's node to
         # be connected, with a non-zero endpoint retry count this raises an
         # OSError when the port can't be bound
-        await app.ready()
+        try:
+            await app.ready()
+        except OSError:
+            # the reason is already on stderr, one line from bacpypes3
+            raise SystemExit(1)
 
         await asyncio.Future()
     finally:
