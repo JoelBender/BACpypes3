@@ -658,6 +658,24 @@ async def main() -> None:
             print(f"bacpypes3 {bacpypes3.__version__} {bacpypes3.__file__}")
 
             try:
+                import cryptography
+
+                print(
+                    f"cryptography {cryptography.__version__} {cryptography.__file__}"
+                )
+            except ImportError:
+                print("cryptography not installed")
+
+            # writes BACnet/SC private keys readable only by their owner
+            if sys.platform == "win32":
+                try:
+                    import win32security
+
+                    print(f"pywin32 {win32security.__file__}")
+                except ImportError:
+                    print("pywin32 not installed")
+
+            try:
                 import ifaddr
 
                 print(f"ifaddr {ifaddr.__file__}")

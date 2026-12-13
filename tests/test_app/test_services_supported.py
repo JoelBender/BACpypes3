@@ -56,8 +56,13 @@ def test_default_application():
     # unconfirmed services set their own bits
     assert {"i-am", "who-is", "who-has", "i-have"} <= bits
 
-    # and not the confirmed services with the same numbers
-    assert not ({"acknowledge-alarm", "atomic-write-file", "add-list-element"} & bits)
+    # and not the confirmed services with the same numbers as I-Am (0),
+    # UnconfirmedCOVNotification (2) and Who-Is (8), which the application
+    # doesn't implement
+    assert not (
+        {"acknowledge-alarm", "confirmed-event-notification", "add-list-element"}
+        & bits
+    )
 
 
 @pytest.mark.parametrize(

@@ -1,0 +1,115 @@
+{
+    "BACpypes": {
+        "color": false,
+        "sc_private_key": "router-1-key.pem"
+    },
+    "application": [
+        {
+            "object-identifier": "device,992",
+            "object-name": "SC-Router-1",
+            "vendor-identifier": 999,
+            "device-uuid": "260fb0bd400b4b919479f526677224fe",
+            "max-apdu-length-accepted": 1476
+        },
+        {
+            "object-identifier": "network-port,1",
+            "object-name": "SC-Port",
+            "network-type": "secure-connect",
+            "protocol-level": "bacnet-application",
+            "network-number": 100,
+            "network-number-quality": "configured",
+            "apdu-length": 1476,
+            "mac-address": "524eb1cc9092",
+            "max-bvlc-length-accepted": 1497,
+            "max-npdu-length-accepted": 1476,
+            "sc-primary-hub-uri": "wss://localhost:4443/",
+            "sc-failover-hub-uri": "wss://localhost:4445/",
+            "sc-minimum-reconnect-time": 2,
+            "sc-maximum-reconnect-time": 30,
+            "sc-connect-wait-timeout": 10,
+            "sc-disconnect-wait-timeout": 10,
+            "sc-heartbeat-timeout": 60,
+            "operational-certificate-file": "file,1",
+            "issuer-certificate-files": [
+                "file,2",
+                "file,3"
+            ],
+            "certificate-signing-request-file": "file,4"
+        },
+        {
+            "object-identifier": "network-port,2",
+            "object-name": "IPv4-Port",
+            "network-type": "ipv4",
+            "protocol-level": "bacnet-application",
+            "network-number": 101,
+            "network-number-quality": "configured",
+            "bacnet-ip-mode": "normal"
+        },
+        {
+            "object-identifier": "file,1",
+            "object-name": "SC-Router-1 Operational Certificate",
+            "file-type": "application/x-pem-file",
+            "archive": false,
+            "read-only": false,
+            "file-access-method": "stream-access",
+            "file-data": [
+                "-----BEGIN CERTIFICATE-----",
+                "MIICPTCCAeOgAwIBAgIUFN8yGjxlMp9XmgFOzDfpFziniaMwCgYIKoZIzj0EAwIw",
+                "TjEaMBgGA1UECgwRQkFDcHlwZXMzIHNhbXBsZXMxMDAuBgNVBAMMJ0JBQ25ldC9T",
+                "QyBzYW1wbGUgc2lnbmluZyBDQSAodGVzdCBvbmx5KTAeFw0yNjEyMDIyMDU0NDha",
+                "Fw0zNjExMzAyMDU0NDhaMEwxGjAYBgNVBAoMEUJBQ3B5cGVzMyBzYW1wbGVzMS4w",
+                "LAYDVQQDDCVCQUNuZXQvU0Mgc2FtcGxlIHJvdXRlci0xICh0ZXN0IG9ubHkpMFkw",
+                "EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5YAG8RoFKj1OnIgSEQixnZc+Av2S2XhV",
+                "SzI+fDA4ar5Sal6ZQ5YpXXHCTSOu85C0b/kSTJC8IIg/naXarmuKpqOBoDCBnTAM",
+                "BgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIDiDAdBgNVHSUEFjAUBggrBgEFBQcD",
+                "AQYIKwYBBQUHAwIwHgYDVR0RBBcwFYYTYmFjbmV0Oi8vOTkyP3JvdXRlcjAdBgNV",
+                "HQ4EFgQUKnAzEEaVseudNTgCdQALIpiLKJwwHwYDVR0jBBgwFoAUi/w5+Kxj9DPA",
+                "I7v1p61IRZsAKGAwCgYIKoZIzj0EAwIDSAAwRQIhALFdZhb2oE6GYK9UhbvB/ZVU",
+                "SpAywHJdMDFlwJfUVQzMAiBm4qwhwRj04N/NZRHrXPT0PK2ddSEYkXdW5U0m/LHi",
+                "zQ==",
+                "-----END CERTIFICATE-----"
+            ]
+        },
+        {
+            "object-identifier": "file,2",
+            "object-name": "SC-Router-1 Issuer Certificate 1",
+            "file-type": "application/x-pem-file",
+            "archive": false,
+            "read-only": false,
+            "file-access-method": "stream-access",
+            "file-data": [
+                "-----BEGIN CERTIFICATE-----",
+                "MIIB4jCCAYmgAwIBAgIUTcg51mxC0gpM4PiAf8l64K4DYuMwCgYIKoZIzj0EAwIw",
+                "TjEaMBgGA1UECgwRQkFDcHlwZXMzIHNhbXBsZXMxMDAuBgNVBAMMJ0JBQ25ldC9T",
+                "QyBzYW1wbGUgc2lnbmluZyBDQSAodGVzdCBvbmx5KTAeFw0yNjEyMDIyMDU0NDha",
+                "Fw0zNjExMzAyMDU0NDhaME4xGjAYBgNVBAoMEUJBQ3B5cGVzMyBzYW1wbGVzMTAw",
+                "LgYDVQQDDCdCQUNuZXQvU0Mgc2FtcGxlIHNpZ25pbmcgQ0EgKHRlc3Qgb25seSkw",
+                "WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS2/Of3AoTtciAHbRz25RgD2XKUh7lT",
+                "9+9Ex5dfkhx78/kOH29hfmMmyRAQIXlry1Vj+VhjRB/b8WM5xNtNwjyno0UwQzAS",
+                "BgNVHRMBAf8ECDAGAQH/AgEAMA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUi/w5",
+                "+Kxj9DPAI7v1p61IRZsAKGAwCgYIKoZIzj0EAwIDRwAwRAIgcUIDwpffq04XRJlh",
+                "xl7Tx72/o1qBd4IriENXXe6OpgACIFMndv7Ij64JlXeDjlTkkwB0sDbueht31kNR",
+                "76YujYv8",
+                "-----END CERTIFICATE-----"
+            ]
+        },
+        {
+            "object-identifier": "file,3",
+            "object-name": "SC-Router-1 Issuer Certificate 2",
+            "file-type": "application/x-pem-file",
+            "archive": false,
+            "read-only": false,
+            "file-access-method": "stream-access",
+            "file-data": []
+        },
+        {
+            "object-identifier": "file,4",
+            "object-name": "SC-Router-1 Certificate Signing Request",
+            "file-type": "application/x-pem-file",
+            "archive": false,
+            "read-only": false,
+            "file-access-method": "stream-access",
+            "file-data": []
+        }
+    ]
+}

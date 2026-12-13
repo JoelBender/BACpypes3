@@ -104,4 +104,4 @@ Layout mirrors the package (`tests/test_pdu`, `tests/test_app`, `tests/test_vlan
 
 ### Optional dependencies
 
-Several modules only import when their extra is present (`websockets` → `bacpypes3.sc`, `rdflib` → `bacpypes3.rdf`, `ifaddr`, `PyYAML`, `python-libpcap`). Match this pattern for new optional integrations: import inside a `try/except ImportError` in `bacpypes3/__init__.py` and gate the feature behind the same guard elsewhere.
+Several modules only import when their extra is present (`websockets` → `bacpypes3.sc`, `cryptography` → `bacpypes3.sc.certificate`, `rdflib` → `bacpypes3.rdf`, `ifaddr`, `PyYAML`, `python-libpcap`). Match this pattern for new optional integrations: import inside a `try/except ImportError` in `bacpypes3/__init__.py` and gate the feature behind the same guard elsewhere.

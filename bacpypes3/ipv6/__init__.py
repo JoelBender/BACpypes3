@@ -249,7 +249,8 @@ class IPv6DatagramServer(Server[PDU]):
     async def ready(self) -> None:
         """
         Wait for the socket to be bound.  If binding failed (the retry count
-        was exhausted) the OSError is raised, every time.
+        was exhausted) the OSError is raised, every time.  With a retry count
+        of zero the bind is retried forever and this keeps waiting.
         """
         if self._transport_tasks:
             if _debug:
