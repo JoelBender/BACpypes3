@@ -929,6 +929,16 @@ class ReadWritePropertyMultipleServices:
                         "    - propertyArrayIndex: %r", propertyArrayIndex
                     )
 
+                # there are no properties to expand for an unknown object,
+                # return the error for the property as it was requested
+                if obj is None:
+                    read_access_result_element_list.append(
+                        await read_property_to_result_element(
+                            obj, propertyIdentifier, propertyArrayIndex
+                        )
+                    )
+                    continue
+
                 # make a set of the required properties
                 required_properties = set()
                 for cls in reversed(obj.__class__.__mro__):
