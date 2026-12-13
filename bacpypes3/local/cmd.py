@@ -83,7 +83,7 @@ class Commandable:
         self.priorityArray = PriorityArray(priority_array, obj=self)
 
         # default relinquishDefault is initial presentValue
-        if self.relinquishDefault is None:
+        if self.relinquishDefault is None and self.presentValue is not None:
             super().__setattr__("relinquishDefault", self.presentValue)
         if self.currentCommandPriority is None:
             super().__setattr__("currentCommandPriority", OptionalUnsigned(null=()))
@@ -108,6 +108,10 @@ class Commandable:
                 if _debug:
                     Commandable._debug("    - casting to %r", value_type)
                 value = value_type(value_type.cast(value))
+
+            # created without a presentValue, the first one is the default
+            if self.relinquishDefault is None:
+                super().__setattr__("relinquishDefault", value)
 
             # default priority 16 (array index 15)
             self.priorityArray[15] = PriorityValue(value)
