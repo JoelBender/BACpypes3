@@ -962,6 +962,15 @@ class BIPBBMD(BVLLServiceAccessPoint, DebugContents):
             await self.sap_response(lpdu)
 
         elif isinstance(lpdu, ForwardedNPDU):
+            # make sure it is from a peer (J.4.5)
+            for bdte in self.bbmdBDT:
+                if bdte == lpdu.pduSource:
+                    break
+            else:
+                if _debug:
+                    BIPBBMD._debug("    - not from a peer")
+                return
+
             # send it upstream if there is a network layer
             if self.serverPeer:
                 # build a PDU with a local broadcast address
@@ -1066,6 +1075,21 @@ class BIPBBMD(BVLLServiceAccessPoint, DebugContents):
             await self.request(xpdu)
 
         elif isinstance(lpdu, DistributeBroadcastToNetwork):
+            # make sure it is from a registered foreign device (J.4.5)
+            for fdte in self.bbmdFDT:
+                if fdte.fdAddress == lpdu.pduSource:
+                    break
+            else:
+                if _debug:
+                    BIPBBMD._debug("    - not from a registered foreign device")
+
+                # Distribute-Broadcast-To-Network NAK
+                xpdu = Result(
+                    code=0x0060, destination=lpdu.pduSource, user_data=lpdu.pduUserData
+                )
+                await self.request(xpdu)
+                return
+
             # send it upstream if there is a network layer
             if self.serverPeer:
                 # build a PDU with a local broadcast address
@@ -1100,7 +1124,7 @@ class BIPBBMD(BVLLServiceAccessPoint, DebugContents):
 
             # send it to the other registered foreign devices
             for fdte in self.bbmdFDT:
-                if fdte.fdAddress != pdu.pduSource:
+                if fdte.fdAddress != lpdu.pduSource:
                     xpdu.pduDestination = fdte.fdAddress
                     if _debug:
                         BIPBBMD._debug(
