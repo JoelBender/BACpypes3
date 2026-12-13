@@ -36,6 +36,9 @@ settings = Settings(
     sc_operational_certificate="",
     sc_private_key="",
     sc_issuer_certificates="",
+    reuse_port=False,
+    endpoint_retry_interval=1.0,
+    endpoint_retry_count=0,
 )
 
 
@@ -54,6 +57,9 @@ def os_settings() -> None:
         ("sc_private_key", "BACPYPES_SC_PRIVATE_KEY"),
         ("sc_issuer_certificates", "BACPYPES_SC_ISSUER_CERTIFICATES"),
         ("cov_lifetime", "BACPYPES_COV_LIFETIME"),
+        ("reuse_port", "BACPYPES_REUSE_PORT"),
+        ("endpoint_retry_interval", "BACPYPES_ENDPOINT_RETRY_INTERVAL"),
+        ("endpoint_retry_count", "BACPYPES_ENDPOINT_RETRY_COUNT"),
     ):
         env_value = os.getenv(env_name, None)
         if env_value is not None:
@@ -71,6 +77,11 @@ def os_settings() -> None:
             elif isinstance(cur_value, int):
                 try:
                     setting_value = int(env_value)
+                except Exception:
+                    raise ValueError("setting: " + setting_name)
+            elif isinstance(cur_value, float):
+                try:
+                    setting_value = float(env_value)
                 except Exception:
                     raise ValueError("setting: " + setting_name)
             elif isinstance(cur_value, str):
@@ -114,6 +125,13 @@ def dict_settings(**kwargs: Any) -> None:
                 pass
             elif isinstance(kw_value, str):
                 kw_value = int(kw_value)
+            else:
+                raise ValueError("setting: " + setting_name)
+        elif isinstance(cur_value, float):
+            if isinstance(kw_value, (int, float, str)) and not isinstance(
+                kw_value, bool
+            ):
+                kw_value = float(kw_value)
             else:
                 raise ValueError("setting: " + setting_name)
         elif isinstance(cur_value, set):

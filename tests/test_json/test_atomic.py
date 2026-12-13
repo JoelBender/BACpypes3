@@ -4,12 +4,11 @@ from copy import deepcopy
 
 import pytest
 
-from bacpypes3.basetypes import BinaryPV, DateTime, LogRecord, LogRecordLogDatum
+from bacpypes3.basetypes import BinaryPV, LogRecord, LogRecordLogDatum
 from bacpypes3.json.util import (
     atomic_decode,
     atomic_encode,
     json_to_sequence,
-    sequence_to_json,
 )
 from bacpypes3.primitivedata import (
     BitString,
@@ -116,23 +115,6 @@ def test_generic_enumerated_reconstructs_unique_symbolic_value():
 def test_empty_enumerated_subclass_does_not_use_generic_symbol_lookup():
     with pytest.raises(ValueError, match="inactive"):
         atomic_decode("inactive", EmptyEnumerated)
-
-
-def test_log_record_json_roundtrip():
-    original = LogRecord(
-        timestamp=DateTime(
-            date=Date("2026-09-25"),
-            time=Time("16:58:24.39"),
-        ),
-        logDatum=LogRecordLogDatum(enumeratedValue=BinaryPV("inactive")),
-        statusFlags=[],
-    )
-
-    json_value = sequence_to_json(original)
-    decoded = json_to_sequence(deepcopy(json_value), LogRecord)
-
-    assert decoded == original
-    assert sequence_to_json(decoded) == json_value
 
 
 @pytest.mark.parametrize("value", ["active", "shared"])

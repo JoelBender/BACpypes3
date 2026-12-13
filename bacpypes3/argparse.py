@@ -271,6 +271,9 @@ class ArgumentParser(argparse.ArgumentParser):
         --sc-cert CERT                  BACnet/SC operational certificate
         --sc-key KEY                    BACnet/SC private key
         --sc-ca CA                      BACnet/SC issuer certificates
+        --reuse-port                    share the UDP port (SO_REUSEPORT)
+        --endpoint-retry-interval SECS  delay between socket bind attempts
+        --endpoint-retry-count N        give up after N failed binds (0 = never)
     """
 
     _debug: Callable[..., None]
@@ -332,6 +335,27 @@ class ArgumentParser(argparse.ArgumentParser):
         sc_credentials.add_argument(
             "--sc-ca",
             help="issuer (CA) certificates (PEM file)",
+            default=None,
+        )
+
+        # socket binding options
+        self.add_argument(
+            "--reuse-port",
+            help="allow other sockets to share the UDP port (SO_REUSEPORT)",
+            action="store_true",
+            default=None,
+        )
+        self.add_argument(
+            "--endpoint-retry-interval",
+            type=float,
+            help="seconds between attempts to bind a socket",
+            default=None,
+        )
+        self.add_argument(
+            "--endpoint-retry-count",
+            type=int,
+            help="give up after this many failed attempts to bind a socket, "
+            "0 means keep trying",
             default=None,
         )
 
@@ -424,6 +448,19 @@ class ArgumentParser(argparse.ArgumentParser):
             arg_value = getattr(result_args, arg_name, None)
             if arg_value is not None:
                 settings[setting_name] = arg_value
+        # check for socket binding options
+        for setting_name in (
+            "reuse_port",
+            "endpoint_retry_interval",
+            "endpoint_retry_count",
+        ):
+            setting_value = getattr(result_args, setting_name)
+            if setting_value is not None:
+                if _debug:
+                    ArgumentParser._debug(
+                        "    - %s: %r", setting_name, setting_value
+                    )
+                settings[setting_name] = setting_value
 
     def interpret_debugging(self, result_args: argparse.Namespace) -> None:
         """Take the result of parsing the args and interpret them."""

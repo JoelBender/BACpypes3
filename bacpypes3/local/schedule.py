@@ -566,7 +566,12 @@ class ScheduleObject(_Object, _ScheduleObject):
                 ScheduleObject._debug("    - current_time: %r", current_time)
 
         # evaluate the time
-        current_value, next_transition = self.eval(current_date, current_time)
+        eval_result = self.eval(current_date, current_time)
+        if eval_result is None:
+            if _debug:
+                ScheduleObject._debug("    - outside effectivePeriod")
+            return
+        current_value, next_transition = eval_result
         if _debug:
             ScheduleObject._debug(
                 "    - current_value, next_transition: %r, %r",
@@ -656,7 +661,11 @@ class ScheduleObject(_Object, _ScheduleObject):
                         ScheduleObject._debug("    - no matching calendar entry")
                     continue
 
-                # event priority array index
+                # event priority array index (1..16)
+                if not (1 <= special_event.eventPriority <= 16):
+                    raise ValueError(
+                        f"eventPriority out of range (1..16): {special_event.eventPriority}"
+                    )
                 priority = special_event.eventPriority - 1
                 if _debug:
                     ScheduleObject._debug("    - priority: %r", priority)
@@ -665,7 +674,12 @@ class ScheduleObject(_Object, _ScheduleObject):
                 for time_value in special_event.listOfTimeValues:
                     tval = time_value.time
                     if tval <= etime:
-                        if isinstance(time_value.value, Null):
+                        time_value_value = (
+                            time_value.value.get_value()
+                            if hasattr(time_value.value, "get_value")
+                            else time_value.value
+                        )
+                        if isinstance(time_value_value, Null):
                             if _debug:
                                 ScheduleObject._debug(
                                     "    - relinquish exception @ %r", tval
@@ -677,7 +691,7 @@ class ScheduleObject(_Object, _ScheduleObject):
                                 ScheduleObject._debug(
                                     "    - consider exception @ %r", tval
                                 )
-                            event_priority[priority] = time_value.value
+                            event_priority[priority] = time_value_value
                             next_transition_time[priority] = next_day
                     else:
                         next_transition_time[priority] = tval
@@ -701,7 +715,7 @@ class ScheduleObject(_Object, _ScheduleObject):
         daily_value = self.scheduleDefault
 
         # check the daily schedule
-        if self.weeklySchedule:
+        if self.weeklySchedule and 1 <= edate[3] <= 7:
             # the day-of-week is 1=Monday, ... and arrays are zero-based
             daily_schedule = self.weeklySchedule[edate[3] - 1]
             if _debug:
@@ -714,14 +728,19 @@ class ScheduleObject(_Object, _ScheduleObject):
 
                 tval = time_value.time
                 if tval <= etime:
-                    if isinstance(time_value.value, Null):
+                    time_value_value = (
+                        time_value.value.get_value()
+                        if hasattr(time_value.value, "get_value")
+                        else time_value.value
+                    )
+                    if isinstance(time_value_value, Null):
                         if _debug:
                             ScheduleObject._debug("    - back to normal @ %r", tval)
                         daily_value = self.scheduleDefault
                     else:
                         if _debug:
                             ScheduleObject._debug("    - new value @ %r", tval)
-                        daily_value = time_value.value
+                        daily_value = time_value_value
                 else:
                     earliest_transition = min(earliest_transition, tval)
                     break
