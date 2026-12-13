@@ -328,6 +328,7 @@ class Application(
     objectIdentifier: Dict[ObjectIdentifier, _Any]
     link_layers: Dict[ObjectIdentifier, _Any]
     _closing_tasks: Set[asyncio.Task]
+    _startup_task: Optional[asyncio.Task]
 
     next_invoke_id: int
     _requests: Dict[Address, List[Tuple[APDU, APDUFuture]]]
@@ -350,6 +351,9 @@ class Application(
         # are closing asynchronously
         self.link_layers = {}
         self._closing_tasks = set()
+
+        # the task that waits for the link layers before starting up
+        self._startup_task = None
 
         # use the provided cache or make a default one
         self.device_info_cache = device_info_cache or DeviceInfoCache()
@@ -418,6 +422,9 @@ class Application(
             ),
         ):
             app.add_object(obj)
+
+        # once the link layers are ready, start up
+        app._schedule_startup()
 
         # return the built application
         return app
@@ -1692,6 +1699,50 @@ class Application(
 
     # -----
 
+    def _schedule_startup(self) -> None:
+        """
+        Run `startup()` in a task once the link layers are ready.  There
+        must be a running event loop, an application built before the loop
+        is running can await `ready()` and `startup()` itself.
+        """
+        if _debug:
+            Application._debug("_schedule_startup")
+        if self._startup_disabled or (self._startup_task is not None):
+            return
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            if _debug:
+                Application._debug("    - no running loop")
+            return
+
+        self._startup_task = loop.create_task(self._ready_startup())
+
+    async def _ready_startup(self) -> None:
+        """Wait for the link layers to be ready, then start up."""
+        try:
+            await self.ready()
+        except OSError as err:
+            # the application learns about this from its own ready() call
+            if _debug:
+                Application._debug("    - not ready: %r", err)
+            return
+
+        await self.startup()
+
+    async def startup(self) -> None:
+        """
+        Called once the link layers are ready, the network layer announces
+        the routes when the application is a router (Clause 6.6.2).
+        """
+        if _debug:
+            Application._debug("startup")
+
+        nse = getattr(self, "nse", None)
+        if nse is not None:
+            await nse.startup()
+
     async def ready(self) -> None:
         """
         Wait for the link layers to be ready: the IPv4 and IPv6 sockets to
@@ -1733,6 +1784,10 @@ class Application(
         """
         if _debug:
             Application._debug("close")
+
+        # nothing to start up
+        if self._startup_task is not None:
+            self._startup_task.cancel()
 
         for link_layer in self.link_layers.values():
             if _debug:

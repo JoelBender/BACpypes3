@@ -1485,25 +1485,23 @@ class NetworkServiceElement(ApplicationServiceElement, DebugContents):
         self.initialize_routing_table_futures = []
         self.what_is_network_number_resolution = {}
 
-        # if starting up is enabled, run the startup function once the stack
-        # has been built, which happens before control returns to the loop
-        self.startup_handle = None
-        if not self._startup_disabled:
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = None
-            if loop:
-                self.startup_handle = loop.call_soon(self.startup)
-
-    def startup(self):
+    async def startup(self) -> None:
         """
         Announce the router on each of its ports with a broadcast
         I-Am-Router-To-Network listing the networks reachable through the
         other ports (Clause 6.6.2).
+
+        The `Application` calls this once its link layers are ready (see
+        `Application.ready()`), so the announcements are not lost while the
+        sockets are being bound or a BACnet/SC hub connection is being made.
+        Set `_startup_disabled` to skip it.
         """
         if _debug:
             NetworkServiceElement._debug("startup")
+        if self._startup_disabled:
+            if _debug:
+                NetworkServiceElement._debug("    - disabled")
+            return
 
         # reference the service access point, might not be bound
         sap = self.elementService
@@ -1545,9 +1543,7 @@ class NetworkServiceElement(ApplicationServiceElement, DebugContents):
                 continue
 
             # send an announcement
-            asyncio.ensure_future(
-                self.i_am_router_to_network(adapter=adapter, network=netlist)
-            )
+            await self.i_am_router_to_network(adapter=adapter, network=netlist)
 
     async def indication(self, adapter: NetworkAdapter, npdu: NPDU) -> None:  # type: ignore[override]
         if _debug:
