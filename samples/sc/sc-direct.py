@@ -191,9 +191,11 @@ async def main() -> None:
 
         switch.on_status_change = on_status_change
 
-        # wait for the hub connection
+        # wait for the listening socket and the hub connection, with a
+        # non-zero endpoint retry count this raises an OSError when the
+        # socket can't be bound or the hub can't be reached
         print(f"connecting to {link_layer.connector._current_uri()}", flush=True)
-        await link_layer.connector.connected.wait()
+        await app.ready()
         print(f"connected as {link_layer.local_vmac}", flush=True)
 
         if args.peer is not None:

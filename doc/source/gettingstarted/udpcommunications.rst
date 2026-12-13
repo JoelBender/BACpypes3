@@ -209,6 +209,25 @@ See ``samples/endpoint-retry.py`` for a complete example.  The
 ``reuse_port``, ``retry_interval`` and ``retry_count`` keyword arguments which
 override the settings.
 
+BACnet/SC network ports follow the same settings, and ``await app.ready()``
+waits for them too:
+
+* The listening sockets of the hub function and of accepting direct
+  connections, if the port has them, are bound and retried exactly like the
+  datagram sockets, every ``endpoint_retry_interval`` seconds and up to
+  ``endpoint_retry_count`` attempts, then ``ready()`` raises the ``OSError``.
+* Then the hub connection.  The retry count limits the failed attempts to
+  make the *first* connection, the primary and the failover hub each count as
+  an attempt, then ``ready()`` raises a ``ConnectionError`` (an ``OSError``,
+  so the loop above handles it too).  The time between attempts is not the
+  retry interval, it is the reconnect time of the Network Port
+  (``SC_Minimum_Reconnect_Time`` doubling up to ``SC_Maximum_Reconnect_Time``,
+  Clause AB.6.1).  Once the node has been connected the hub connection is
+  maintained whatever the count, as the standard requires.
+
+The ``samples/sc`` programs wait with ``await app.ready()`` rather than on the
+hub connector directly.
+
 Both servers, and the IPv4 ``NormalLinkLayer``, ``ForeignLinkLayer`` and
 ``BBMDLinkLayer``, also accept a ``bind_socket``: a socket the application has
 already created and bound.  It is used as-is and is not retried.  For IPv4 it

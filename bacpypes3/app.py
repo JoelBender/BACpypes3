@@ -1693,28 +1693,38 @@ class Application(
 
     async def ready(self) -> None:
         """
-        Wait for the link layer sockets to be bound.  If a socket could not
-        be bound within the `endpoint_retry_count` attempts, the OSError is
-        raised; with the default count of zero this keeps waiting while the
-        servers keep retrying.
+        Wait for the link layers to be ready: the IPv4 and IPv6 sockets to
+        be bound, and for BACnet/SC the hub function and direct connection
+        listening sockets to be bound and the hub connection to be made.
+
+        If a socket could not be bound within the `endpoint_retry_count`
+        attempts, the OSError is raised, and if the first BACnet/SC hub
+        connection could not be made within that many attempts, the
+        ConnectionError (also an OSError) is raised.  With the default count
+        of zero this keeps waiting while the link layers keep trying.
         """
         if _debug:
             Application._debug("ready")
 
-        # servers of the link layers and the server of the stacks built
+        # link layers that know when they are ready (BACnet/SC), the servers
+        # of the other link layers, and the server of the stacks built
         # directly by the applications in bacpypes3.ipv4.app
-        servers = [
-            getattr(link_layer, "server", None)
-            for link_layer in self.link_layers.values()
-        ]
-        servers.append(getattr(self, "server", None))
+        waiters = []
+        for link_layer in self.link_layers.values():
+            link_layer_ready = getattr(link_layer, "ready", None)
+            if link_layer_ready is None:
+                server = getattr(link_layer, "server", None)
+                link_layer_ready = getattr(server, "ready", None)
+            if link_layer_ready is not None:
+                waiters.append(link_layer_ready)
+        server_ready = getattr(getattr(self, "server", None), "ready", None)
+        if server_ready is not None:
+            waiters.append(server_ready)
 
-        for server in servers:
-            server_ready = getattr(server, "ready", None)
-            if server_ready is not None:
-                if _debug:
-                    Application._debug("    - server: %r", server)
-                await server_ready()
+        for waiter in waiters:
+            if _debug:
+                Application._debug("    - waiting: %r", waiter)
+            await waiter()
 
     def close(self):
         """

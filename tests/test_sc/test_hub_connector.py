@@ -706,5 +706,131 @@ class TestHubConnectorRun(unittest.IsolatedAsyncioTestCase):
         assert time.monotonic() - start >= 0.37
 
 
+class TestHubConnectorReady(unittest.IsolatedAsyncioTestCase):
+    """ready() and giving up on the first hub connection after retry_count
+    failed attempts, like the IPv4 and IPv6 endpoint retry."""
+
+    _debug = None  # type: ignore[assignment]
+
+    async def asyncTearDown(self):
+        if hasattr(self, "connector"):
+            await self.connector.close()
+
+    async def test_ready_when_connected(self):
+        self.connector = connector = ScriptedConnector(
+            {"wss://primary/": [ScriptedConn()]}, retry_count=3
+        )
+        connector.start()
+        await asyncio.wait_for(connector.ready(), 1.0)
+        assert connector.connected.is_set()
+
+        # and again, it is still connected
+        await asyncio.wait_for(connector.ready(), 1.0)
+
+    async def test_gives_up(self):
+        self.connector = connector = ScriptedConnector(
+            {"wss://primary/": [OSError("primary down")]}, retry_count=3
+        )
+        connector.start()
+        with self.assertRaises(ConnectionError) as context:
+            await asyncio.wait_for(connector.ready(), 1.0)
+
+        # exactly the retry count, then the connector stops
+        assert connector.attempts == ["wss://primary/"] * 3
+        assert "primary down" in str(context.exception)
+        assert isinstance(context.exception.__cause__, OSError)
+        await wait_for(lambda: connector._run_task.done())
+        assert connector.attempts == ["wss://primary/"] * 3
+        assert connector._connector_state_code == HUB_CONNECTOR_NO_CONNECTION
+
+        # a ConnectionError is an OSError, like a socket that can't be bound
+        with self.assertRaises(OSError):
+            await connector.ready()
+
+    async def test_failover_attempts_count(self):
+        self.connector = connector = ScriptedConnector(
+            {
+                "wss://primary/": [OSError("primary down")],
+                "wss://failover/": [OSError("failover down")],
+            },
+            retry_count=3,
+        )
+        connector.start()
+        with self.assertRaises(ConnectionError):
+            await asyncio.wait_for(connector.ready(), 1.0)
+        assert connector.attempts == [
+            "wss://primary/",
+            "wss://failover/",
+            "wss://primary/",
+        ]
+
+    async def test_rejected_attempts_count(self):
+        self.connector = connector = ScriptedConnector(
+            {"wss://primary/": [ScriptedConn(nak=ErrorCode.parameterOutOfRange)]},
+            retry_count=2,
+        )
+        connector.start()
+        with self.assertRaises(ConnectionError) as context:
+            await asyncio.wait_for(connector.ready(), 1.0)
+        assert connector.attempts == ["wss://primary/"] * 2
+        assert "not accepted" in str(context.exception)
+
+    async def test_connects_within_retry_count(self):
+        self.connector = connector = ScriptedConnector(
+            {
+                "wss://primary/": [
+                    OSError("primary down"),
+                    OSError("still down"),
+                    ScriptedConn(),
+                ]
+            },
+            retry_count=5,
+        )
+        connector.start()
+        await asyncio.wait_for(connector.ready(), 1.0)
+        assert connector.attempts == ["wss://primary/"] * 3
+
+    async def test_zero_retry_count_keeps_trying(self):
+        self.connector = connector = ScriptedConnector(
+            {"wss://primary/": [OSError("primary down")]}
+        )
+        assert connector.retry_count == 0
+        connector.start()
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(connector.ready(), 0.2)
+        assert len(connector.attempts) > 3
+        assert not connector._run_task.done()
+
+    async def test_reconnect_after_connected_ignores_retry_count(self):
+        first = ScriptedConn()
+        self.connector = connector = ScriptedConnector(
+            {"wss://primary/": [first] + [OSError("primary down")] * 5},
+            retry_count=2,
+        )
+        connector.start()
+        await asyncio.wait_for(connector.ready(), 1.0)
+
+        # the connection is lost and the hub stays down, the connection is
+        # maintained (retried) whatever the count
+        first.lost()
+        await wait_for(lambda: len(connector.attempts) > 4)
+        assert not connector._run_task.done()
+        assert connector._ready_error is None
+
+    async def test_start_again_after_giving_up(self):
+        self.connector = connector = ScriptedConnector(
+            {"wss://primary/": [OSError("primary down"), ScriptedConn()]},
+            retry_count=1,
+        )
+        connector.start()
+        with self.assertRaises(ConnectionError):
+            await asyncio.wait_for(connector.ready(), 1.0)
+
+        # a new start has a new count, this time the hub is there
+        connector.start()
+        await asyncio.wait_for(connector.ready(), 1.0)
+        assert connector.attempts == ["wss://primary/"] * 2
+
+
 if __name__ == "__main__":
     unittest.main()

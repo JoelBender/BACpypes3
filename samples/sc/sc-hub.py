@@ -179,6 +179,11 @@ async def main() -> None:
 
             connector.on_connector_state_change = on_connector_state_change
 
+        # wait for the hub function to be listening and this device's node to
+        # be connected, with a non-zero endpoint retry count this raises an
+        # OSError when the port can't be bound
+        await app.ready()
+
         await asyncio.Future()
     finally:
         if app:

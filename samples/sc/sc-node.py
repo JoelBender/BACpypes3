@@ -90,10 +90,11 @@ async def main() -> None:
             flush=True,
         )
 
-        # wait for the hub connection
+        # wait for the hub connection, with a non-zero endpoint retry count
+        # this raises a ConnectionError when the hub can't be reached
         link_layer = next(iter(app.link_layers.values()))
         print(f"connecting to {link_layer.connector._current_uri()}", flush=True)
-        await link_layer.connector.connected.wait()
+        await app.ready()
         print(
             f"connected to {link_layer.connector._current_uri()}"
             f" as {link_layer.local_vmac}",

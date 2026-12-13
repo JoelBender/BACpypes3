@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import enum
+import sys
 import uuid
 from asyncio.tasks import Task
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -44,6 +45,7 @@ from ..basetypes import (
 from ..debugging import ModuleLogger, bacpypes_debugging
 from ..pdu import SecureConnectAddress, VirtualAddress
 from ..primitivedata import Date, Time
+from ..settings import settings
 from .bvll import (
     LPCI,
     LPDU,
@@ -530,22 +532,65 @@ class SCConnectionAcceptor:
     #   server
     #
 
-    async def start(self) -> None:
-        """Start accepting connections."""
+    async def start(
+        self,
+        *,
+        retry_interval: Optional[float] = None,
+        retry_count: Optional[int] = None,
+    ) -> None:
+        """Start accepting connections.
+
+        Binding the listening socket is retried like the IPv4 and IPv6
+        datagram sockets, sometimes during boot the interface isn't ready or
+        the port is still in use by another process.  The first failure is
+        reported on stderr, after `retry_count` failed attempts (if it is not
+        zero) the OSError is raised.  The defaults are the
+        `endpoint_retry_interval` and `endpoint_retry_count` settings.
+        """
         if _debug:
             SCConnectionAcceptor._debug("start %r %r", self.host, self.port)
-        self._server = await serve(
-            self._accept,
-            self.host,
-            self.port,
-            ssl=self.ssl_context,
-            select_subprotocol=self._select_subprotocol,
-            # BVLC messages as they are, the BACnet heartbeat is the
-            # keep-alive (Clauses AB.6.3, AB.7.1, AB.7.3)
-            ping_interval=None,
-            compression=None,
-            max_size=max(self.maximum_bvlc_length, WEBSOCKET_MAX_MESSAGE_SIZE),
-        )
+        if retry_interval is None:
+            retry_interval = settings.endpoint_retry_interval
+        if retry_count is None:
+            retry_count = settings.endpoint_retry_count
+        where = f"[{self.host}]" if self.host and ":" in self.host else self.host
+        where = f"{where or '*'}:{self.port}"
+
+        attempt = 0
+        while True:
+            try:
+                self._server = await serve(
+                    self._accept,
+                    self.host,
+                    self.port,
+                    ssl=self.ssl_context,
+                    select_subprotocol=self._select_subprotocol,
+                    # BVLC messages as they are, the BACnet heartbeat is the
+                    # keep-alive (Clauses AB.6.3, AB.7.1, AB.7.3)
+                    ping_interval=None,
+                    compression=None,
+                    max_size=max(self.maximum_bvlc_length, WEBSOCKET_MAX_MESSAGE_SIZE),
+                )
+                break
+            except OSError as err:
+                attempt += 1
+                if _debug:
+                    SCConnectionAcceptor._debug(
+                        "    - could not listen on %s (%d): %r", where, attempt, err
+                    )
+                if retry_count and (attempt >= retry_count):
+                    sys.stderr.write(
+                        f"bacpypes3: cannot listen on {where}: {err},"
+                        f" giving up after {attempt} attempt(s)\n"
+                    )
+                    raise
+                if attempt == 1:
+                    sys.stderr.write(
+                        f"bacpypes3: cannot listen on {where}: {err},"
+                        f" retrying every {retry_interval}s\n"
+                    )
+                await asyncio.sleep(retry_interval)
+
         self.listening.set()
 
     def _select_subprotocol(

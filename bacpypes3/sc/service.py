@@ -6,6 +6,7 @@ Secure Connect
 
 import asyncio
 import enum
+import sys
 import uuid
 from asyncio.tasks import Task
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
@@ -602,6 +603,7 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
         maximum_reconnect_time: float = 600.0,
         on_vmac_change: Optional[Callable[[SecureConnectAddress], None]] = None,
         on_connector_state_change: Optional[Callable[[int], None]] = None,
+        retry_count: int = 0,
         sid: Optional[str] = None,
     ) -> None:
         if _debug:
@@ -675,6 +677,15 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
         # lifecycle
         self._closing = False
         self._run_task: Optional[Task] = None
+
+        # give up after this many failed attempts to make the first hub
+        # connection, zero means keep trying; once the node has been
+        # connected the connection is maintained (Clauses AB.5.2, AB.6.1)
+        self.retry_count = retry_count
+        self._ever_connected = False
+        self._failed_attempts = 0
+        self._ready_error: Optional[BaseException] = None
+        self._gave_up = asyncio.Event()
 
     #
     #   message id and encoding helpers
@@ -908,6 +919,7 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
                 self.peer_capabilities = option.capabilities
 
         self._state = HubConnectorState.CONNECTED
+        self._ever_connected = True
         self.connected.set()
         self._restart_heartbeat()
 
@@ -1484,9 +1496,59 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
         """Start maintaining the hub connection."""
         if _debug:
             SCHubConnector._debug("start")
-        if self._run_task is None:
+        if (self._run_task is None) or self._run_task.done():
             self._closing = False
+            self._failed_attempts = 0
+            self._ready_error = None
+            self._gave_up.clear()
             self._run_task = asyncio.ensure_future(self._run())
+
+    async def ready(self) -> None:
+        """
+        Wait for the hub connection.  If the first connection could not be
+        made within `retry_count` failed attempts the ConnectionError is
+        raised; with a retry count of zero this keeps waiting while the
+        connector keeps trying.
+        """
+        if _debug:
+            SCHubConnector._debug("ready")
+        while True:
+            if self._ready_error is not None:
+                raise self._ready_error
+            if self.connected.is_set():
+                return
+
+            waiters = [
+                asyncio.ensure_future(self.connected.wait()),
+                asyncio.ensure_future(self._gave_up.wait()),
+            ]
+            try:
+                await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for waiter in waiters:
+                    waiter.cancel()
+
+    def _attempt_failed(self, uri: str, err: Optional[BaseException]) -> bool:
+        """Count a failed attempt to make the first hub connection, return
+        True if the connector should give up."""
+        if self._ever_connected or not self.retry_count:
+            return False
+        self._failed_attempts += 1
+        if self._failed_attempts < self.retry_count:
+            return False
+
+        reason = repr(err) if err is not None else "connection not accepted"
+        sys.stderr.write(
+            f"bacpypes3: cannot connect to hub {uri}: {reason},"
+            f" giving up after {self._failed_attempts} attempt(s)\n"
+        )
+        error = ConnectionError(f"cannot connect to hub {uri}: {reason}")
+        error.__cause__ = err
+        self._ready_error = error
+        self._state = HubConnectorState.IDLE
+        self._set_connector_state(HUB_CONNECTOR_NO_CONNECTION)
+        self._gave_up.set()
+        return True
 
     async def _run(self) -> None:
         """Establish and maintain the hub connection.  The primary hub is
@@ -1507,6 +1569,8 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
             except Exception as err:
                 SCHubConnector._warning("connect to %s failed: %r", uri, err)
                 self._state = HubConnectorState.IDLE
+                if self._attempt_failed(uri, err):
+                    return
                 if not await self._next_attempt(established=False, backoff=backoff):
                     backoff = min(backoff * 2, self.maximum_reconnect_time)
                 continue
@@ -1525,6 +1589,8 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
                     await retiring
             if established:
                 backoff = self.minimum_reconnect_time
+            elif (not self._closing) and self._attempt_failed(uri, None):
+                return
             if not await self._next_attempt(established=established, backoff=backoff):
                 backoff = min(backoff * 2, self.maximum_reconnect_time)
 

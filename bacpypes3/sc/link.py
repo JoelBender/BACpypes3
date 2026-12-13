@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 from ..comm import bind
 from ..debugging import ModuleLogger, bacpypes_debugging
 from ..pdu import SecureConnectAddress
+from ..settings import settings
 from .bvll import BVLLCodec
 from .service import SCBVLLServiceAccessPoint, SCHubConnector
 from .switch import SCNodeSwitch
@@ -86,6 +87,9 @@ class SCNodeLinkLayer(SCBVLLServiceAccessPoint):
             )
         SCBVLLServiceAccessPoint.__init__(self, vmac)
 
+        # give up on the first hub connection after the endpoint retry count
+        kwargs.setdefault("retry_count", settings.endpoint_retry_count)
+
         # create the codec and hub connector
         self.codec = BVLLCodec()
         self.connector = SCHubConnector(
@@ -140,23 +144,54 @@ class SCNodeLinkLayer(SCBVLLServiceAccessPoint):
             SCNodeLinkLayer._debug("start")
         if (self.hub_function is None) and (self.switch is None):
             self.connector.start()
-        elif self._start_task is None:
+        elif (self._start_task is None) or self._start_task.done():
             self._start_task = asyncio.ensure_future(self._start_servers())
+            self._start_task.add_done_callback(self._start_servers_done)
 
     async def _start_servers(self) -> None:
+        """Start the listeners, the binds are retried following the endpoint
+        retry settings.  When a listening socket can't be bound the hub
+        connection isn't started, the OSError is raised by ready()."""
         if self.hub_function is not None:
             try:
                 await self.hub_function.start()
+            except OSError:
+                raise
             except Exception as err:
                 SCNodeLinkLayer._exception("hub function did not start: %r", err)
         if self.switch is not None:
             try:
                 await self.switch.start()
+            except OSError:
+                raise
             except Exception as err:
                 SCNodeLinkLayer._exception(
                     "direct connections are not accepted: %r", err
                 )
         self.connector.start()
+
+    @staticmethod
+    def _start_servers_done(task: asyncio.Future) -> None:
+        """Retrieve the exception so it isn't reported as never retrieved
+        when nothing waits for ready(), it is raised again by ready()."""
+        if not task.cancelled() and (task.exception() is not None):
+            if _debug:
+                SCNodeLinkLayer._debug("    - listener error: %r", task.exception())
+
+    async def ready(self) -> None:
+        """
+        Wait for the listening sockets of the hub function and direct
+        connections, if the port has them, then for the hub connection.  A
+        socket that could not be bound within the `endpoint_retry_count`
+        attempts raises the OSError, and when the first hub connection could
+        not be made within that many attempts the ConnectionError is raised.
+        With the default count of zero this keeps waiting.
+        """
+        if _debug:
+            SCNodeLinkLayer._debug("ready")
+        if self._start_task is not None:
+            await asyncio.shield(self._start_task)
+        await self.connector.ready()
 
     async def close(self) -> None:
         """Close the direct connections, disconnect the local node, then stop

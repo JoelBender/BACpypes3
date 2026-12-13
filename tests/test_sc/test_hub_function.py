@@ -17,6 +17,7 @@ import inspect
 import json
 import os
 import socket
+import ssl
 import uuid
 
 import pytest
@@ -486,6 +487,64 @@ async def test_connection_states(hub, pki):
 
 
 #
+#   Binding the listening socket follows the endpoint retry settings
+#
+
+
+def bind_only_context():
+    """A server SSL context without credentials, enough to bind the socket,
+    a TLS handshake would fail."""
+    return ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+
+
+def bind_only_hub(port):
+    return SCHubFunction(
+        bind_only_context(), f"127.0.0.1:{port}", HUB_UUID, local_vmac=lambda: HUB_VMAC
+    )
+
+
+async def test_listen_gives_up_when_port_in_use(capsys):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder:
+        holder.bind(("127.0.0.1", 0))
+        holder.listen()
+        port = holder.getsockname()[1]
+
+        hub = bind_only_hub(port)
+        with pytest.raises(OSError):
+            await asyncio.wait_for(hub.start(retry_interval=0.01, retry_count=3), 2)
+        assert not hub.listening.is_set()
+
+    err = capsys.readouterr().err
+    assert f"cannot listen on 127.0.0.1:{port}" in err
+    assert "retrying every 0.01s" in err
+    assert "giving up after 3 attempt(s)" in err
+
+
+async def test_listen_retries_until_released(monkeypatch):
+    monkeypatch.setitem(settings, "endpoint_retry_interval", 0.01)
+    monkeypatch.setitem(settings, "endpoint_retry_count", 0)
+    holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    holder.bind(("127.0.0.1", 0))
+    holder.listen()
+    port = holder.getsockname()[1]
+
+    hub = bind_only_hub(port)
+    start = asyncio.ensure_future(hub.start())
+    try:
+        # the settings say keep trying
+        await asyncio.sleep(0.1)
+        assert not start.done()
+
+        holder.close()
+        await asyncio.wait_for(start, 2)
+        assert hub.listening.is_set()
+    finally:
+        holder.close()
+        start.cancel()
+        await hub.close()
+
+
+#
 #   The samples/sc devices, built from their JSON files
 #
 
@@ -573,12 +632,15 @@ async def test_sample_hub_and_node(monkeypatch, samples):
         hub_app = sample_app(monkeypatch, *load_sample("sc-hub.json", samples))
         apps.append(hub_app)
         hub_link_layer = sc_link_layer(hub_app)
-        await asyncio.wait_for(hub_link_layer.hub_function.listening.wait(), 5)
+
+        # the hub function is listening and the hub's own node is connected
+        await asyncio.wait_for(hub_app.ready(), 5)
+        assert hub_link_layer.hub_function.listening.is_set()
+        assert hub_link_layer.connector.connected.is_set()
 
         node_app = sample_app(monkeypatch, *load_sample("sc-node.json", samples))
         apps.append(node_app)
-        await asyncio.wait_for(sc_link_layer(node_app).connector.connected.wait(), 5)
-        await asyncio.wait_for(hub_link_layer.connector.connected.wait(), 5)
+        await asyncio.wait_for(node_app.ready(), 5)
 
         # the node finds the hub's device and reads its name
         i_ams = await node_app.who_is(990, 990)
@@ -591,6 +653,43 @@ async def test_sample_hub_and_node(monkeypatch, samples):
         # both nodes are on the hub's connection list
         port_object = hub_app.get_object_id(next(iter(hub_app.link_layers)))
         await wait_for(lambda: len(port_object.scHubFunctionConnectionStatus) == 2)
+    finally:
+        await close_apps(apps)
+
+
+async def test_sample_node_gives_up_without_hub(monkeypatch, samples):
+    """With an endpoint retry count the first hub connection is given up,
+    the primary and the failover hub each count as an attempt."""
+    monkeypatch.setitem(settings, "endpoint_retry_count", 2)
+    apps = []
+    try:
+        node_app = sample_app(
+            monkeypatch, *load_sample("sc-node.json", samples, free_port())
+        )
+        apps.append(node_app)
+        with pytest.raises(ConnectionError):
+            await asyncio.wait_for(node_app.ready(), 5)
+    finally:
+        await close_apps(apps)
+
+
+async def test_sample_hub_gives_up_when_port_in_use(monkeypatch, samples):
+    """A second hub on the same port can't listen, ready() raises the
+    OSError after the endpoint retry count."""
+    apps = []
+    try:
+        first = sample_app(monkeypatch, *load_sample("sc-hub.json", samples))
+        apps.append(first)
+        await asyncio.wait_for(first.ready(), 5)
+
+        monkeypatch.setitem(settings, "endpoint_retry_interval", 0.01)
+        monkeypatch.setitem(settings, "endpoint_retry_count", 2)
+        second = sample_app(monkeypatch, *load_sample("sc-hub.json", samples))
+        apps.append(second)
+        with pytest.raises(OSError) as excinfo:
+            await asyncio.wait_for(second.ready(), 5)
+        assert not isinstance(excinfo.value, ConnectionError)
+        assert not sc_link_layer(second).connector._run_task
     finally:
         await close_apps(apps)
 
