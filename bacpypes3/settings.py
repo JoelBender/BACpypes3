@@ -36,6 +36,9 @@ settings = Settings(
     sc_operational_certificate="",
     sc_private_key="",
     sc_issuer_certificates="",
+    # socket binding: share the UDP port (SO_REUSEPORT), seconds between bind
+    # attempts, and the failed attempts before giving up, zero means keep
+    # trying forever (BACnet/SC also gives up on the first hub connection)
     reuse_port=False,
     endpoint_retry_interval=1.0,
     endpoint_retry_count=0,

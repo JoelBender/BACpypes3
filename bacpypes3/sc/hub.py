@@ -544,8 +544,9 @@ class SCConnectionAcceptor:
         datagram sockets, sometimes during boot the interface isn't ready or
         the port is still in use by another process.  The first failure is
         reported on stderr, after `retry_count` failed attempts (if it is not
-        zero) the OSError is raised.  The defaults are the
-        `endpoint_retry_interval` and `endpoint_retry_count` settings.
+        zero) the OSError is raised, a `retry_count` of zero means keep trying
+        forever.  The defaults are the `endpoint_retry_interval` and
+        `endpoint_retry_count` settings.
         """
         if _debug:
             SCConnectionAcceptor._debug("start %r %r", self.host, self.port)
