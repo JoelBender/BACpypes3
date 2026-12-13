@@ -180,8 +180,12 @@ class SSM(DebugContents):
             self._timer_handle.cancel()
             self._timer_handle = None
 
+            # cancel a pending timer expired action, unless that is what is
+            # running now: a timeout handler that changes state ends up here
+            # and must not cancel itself
             if self._timer_expired_request:
-                self._timer_expired_request.cancel()
+                if self._timer_expired_request is not asyncio.current_task():
+                    self._timer_expired_request.cancel()
                 self._timer_expired_request = None
 
     def restart_timer(self, msecs: int) -> None:
