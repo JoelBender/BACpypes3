@@ -3,12 +3,14 @@ IPv4
 """
 
 import os
+import sys
 import asyncio
 import functools
 import socket
 from typing import Any, Callable, Optional, List, Tuple, Union, cast
 
 from ..debugging import ModuleLogger, bacpypes_debugging
+from ..settings import settings
 
 from ..comm import Server
 from ..pdu import LocalStation, LocalBroadcast, IPv4Address, PDU
@@ -17,9 +19,6 @@ from ..pdu import LocalStation, LocalBroadcast, IPv4Address, PDU
 # some debugging
 _debug = 0
 _log = ModuleLogger(globals())
-
-# move this to settings sometime
-BACPYPES_ENDPOINT_RETRY_INTERVAL = 1.0
 
 
 @bacpypes_debugging
@@ -68,6 +67,12 @@ class IPv4DatagramServer(Server[PDU]):
     _exception: Callable[..., None]
     _transport_tasks: List[Any]
     _local_transport_ready: asyncio.Event
+    _endpoint_error: Optional[BaseException]
+    _shared_broadcast_transport: bool
+
+    reuse_port: bool
+    retry_interval: float
+    retry_count: int
 
     local_address: Tuple[str, int]
     local_transport: Optional[asyncio.DatagramTransport]
@@ -81,11 +86,74 @@ class IPv4DatagramServer(Server[PDU]):
         address: IPv4Address,
         no_broadcast: bool = False,
         bind_socket: Optional[socket.socket] = None,
+        *,
+        bind_broadcast_socket: Optional[socket.socket] = None,
+        reuse_port: Optional[bool] = None,
+        retry_interval: Optional[float] = None,
+        retry_count: Optional[int] = None,
     ) -> None:
+        """
+        Create the UDP endpoint(s) for an address.  The sockets are bound
+        by tasks that keep retrying when the bind fails, for example the
+        interface is not up yet or the port is still in use.  The
+        `reuse_port`, `retry_interval`, and `retry_count` parameters
+        default to the `reuse_port`, `endpoint_retry_interval`, and
+        `endpoint_retry_count` settings; a `retry_count` of zero means
+        keep trying.  Use `await server.ready()` to wait for the sockets,
+        it raises the OSError when the retries have been exhausted.
+
+        A `bind_socket` provided by the application is used as-is for
+        unicast traffic only: there is no broadcast endpoint, so the
+        application does not send or receive local broadcasts.  To have
+        broadcasts as well, also provide a `bind_broadcast_socket` (bound
+        to the broadcast address), it is used as-is for the broadcast
+        endpoint and the subnet broadcast address of `address` is used for
+        sending.  Neither socket is retried.
+        """
         if _debug:
             IPv4DatagramServer._debug(
-                "__init__ %r no_broadcast=%r", address, no_broadcast
+                "__init__ %r no_broadcast=%r bind_socket=%r bind_broadcast_socket=%r",
+                address,
+                no_broadcast,
+                bind_socket,
+                bind_broadcast_socket,
             )
+
+        # a broadcast socket only goes with a unicast socket and a subnet
+        if bind_broadcast_socket is not None:
+            if bind_socket is None:
+                raise ValueError("bind_broadcast_socket requires bind_socket")
+            if bind_broadcast_socket is bind_socket:
+                raise ValueError(
+                    "bind_broadcast_socket must be a different socket than bind_socket"
+                )
+            if no_broadcast:
+                raise ValueError("bind_broadcast_socket conflicts with no_broadcast")
+            if address.addrBroadcastTuple == address.addrTuple:
+                raise ValueError(
+                    "bind_broadcast_socket requires an address with a subnet mask"
+                )
+
+        # socket binding options
+        self.reuse_port = (
+            settings.reuse_port if reuse_port is None else reuse_port
+        ) and ("nt" not in os.name)
+        self.retry_interval = (
+            settings.endpoint_retry_interval
+            if retry_interval is None
+            else retry_interval
+        )
+        self.retry_count = (
+            settings.endpoint_retry_count if retry_count is None else retry_count
+        )
+        if _debug:
+            IPv4DatagramServer._debug(
+                "    - reuse_port, retry_interval, retry_count: %r, %r, %r",
+                self.reuse_port,
+                self.retry_interval,
+                self.retry_count,
+            )
+        self._endpoint_error = None
 
         # grab the loop to create tasks and endpoints
         loop: asyncio.events.AbstractEventLoop = asyncio.get_running_loop()
@@ -105,13 +173,42 @@ class IPv4DatagramServer(Server[PDU]):
         self.broadcast_protocol = None
 
         # no broadcast if this is an ephemeral port
-        if self.local_address[1] == 0:
+        if self.local_address[1] == 0 and bind_broadcast_socket is None:
             no_broadcast = True
+
+        # a socket provided by the application is unicast only, broadcasts
+        # need their own socket and one socket cannot back two transports
+        if bind_socket is not None and bind_broadcast_socket is None:
+            no_broadcast = True
+
+        # Windows delivers broadcasts to the unicast socket, so it is also the
+        # broadcast transport, unless the application provided the socket(s)
+        self._shared_broadcast_transport = ("nt" in os.name) and (bind_socket is None)
+
+        # Linux needs a separate broadcast endpoint, Windows takes care of it,
+        # and an application provided broadcast socket is always used
+        need_broadcast_endpoint = (bind_broadcast_socket is not None) or (
+            (not no_broadcast)
+            and (address.addrBroadcastTuple != address.addrTuple)
+            and ("nt" not in os.name)
+        )
+
+        # The unicast socket is exclusive unless reuse_port is set so a port
+        # that is already in use is an error rather than silently sharing
+        # (and splitting) the unicast traffic with another process.  A
+        # wildcard ('0.0.0.0') socket conflicts with the broadcast socket
+        # unless both have SO_REUSEPORT, so it is always shared in that case.
+        local_reuse_port = self.reuse_port or (
+            need_broadcast_endpoint and self.local_address[0] == "0.0.0.0"
+        )
 
         # easy call to create a local endpoint
         local_endpoint_task = loop.create_task(
             self.retrying_create_datagram_endpoint(
-                loop, address.addrTuple, bind_socket=bind_socket
+                loop,
+                address.addrTuple,
+                bind_socket=bind_socket,
+                reuse_port=local_reuse_port,
             )  # type: ignore[arg-type]
         )
         if _debug:
@@ -136,20 +233,19 @@ class IPv4DatagramServer(Server[PDU]):
                     "    - broadcast_address: %r", self.broadcast_address
                 )
 
-            # Windows takes care of the broadcast, but Linux needs a broadcast endpoint
-            if "nt" not in os.name:
-                if bind_socket:
-                    broadcast_endpoint_task = loop.create_task(
-                        self.retrying_create_datagram_endpoint(
-                            loop, address.addrBroadcastTuple, bind_socket=bind_socket
-                        )
+            # Windows takes care of the broadcast, but Linux needs a broadcast
+            # endpoint.  Every socket sharing a port gets a copy of a broadcast
+            # so it is always shared, which allows multiple stacks on the
+            # same subnet (like a multi-homed host).
+            if need_broadcast_endpoint:
+                broadcast_endpoint_task = loop.create_task(
+                    self.retrying_create_datagram_endpoint(
+                        loop,
+                        address.addrBroadcastTuple,
+                        bind_socket=bind_broadcast_socket,
+                        reuse_port=True,
                     )
-                else:
-                    broadcast_endpoint_task = loop.create_task(
-                        self.retrying_create_datagram_endpoint(
-                            loop, address.addrBroadcastTuple
-                        )
-                    )
+                )
                 if _debug:
                     IPv4DatagramServer._debug(
                         "    - broadcast_endpoint_task: %r", broadcast_endpoint_task
@@ -164,10 +260,16 @@ class IPv4DatagramServer(Server[PDU]):
         loop: asyncio.events.AbstractEventLoop,
         addrTuple: Tuple[str, int],
         bind_socket: Optional[socket.socket] = None,
+        reuse_port: bool = False,
     ):
         """
         Repeat attempts to create datagram endpoint, sometimes during boot
-        the interface isn't ready.  Contributed by PretentiousPotatoPeeler.
+        the interface isn't ready or the port is still in use by another
+        process.  Contributed by PretentiousPotatoPeeler.
+
+        The first failure is reported on stderr; after `retry_count` failed
+        attempts (if it is not zero) the OSError is raised.  A socket that
+        was provided by the application is not retried.
         """
 
         # Factory that wires .server on the protocol BEFORE the socket can
@@ -182,31 +284,73 @@ class IPv4DatagramServer(Server[PDU]):
             protocol.server = self
             return protocol
 
+        if bind_socket:
+            return await loop.create_datagram_endpoint(
+                protocol_factory, sock=bind_socket
+            )
+
+        # Windows does not support SO_REUSEPORT
+        if "nt" in os.name:
+            reuse_port = False
+
+        attempt = 0
         while True:
             try:
-                if bind_socket:
-                    return await loop.create_datagram_endpoint(
-                        protocol_factory, sock=bind_socket
-                    )
-                reuse_port = "nt" not in os.name
                 return await loop.create_datagram_endpoint(
                     protocol_factory,
                     local_addr=addrTuple,
                     allow_broadcast=True,
                     reuse_port=reuse_port,
                 )
-            except OSError:
+            except OSError as err:
+                attempt += 1
                 if _debug:
                     IPv4DatagramServer._debug(
-                        "    - Could not create datagram endpoint, retrying..."
+                        "    - could not create datagram endpoint %r (%d): %r",
+                        addrTuple,
+                        attempt,
+                        err,
                     )
-                await asyncio.sleep(BACPYPES_ENDPOINT_RETRY_INTERVAL)
+                giving_up = self.retry_count and (attempt >= self.retry_count)
+                if giving_up:
+                    sys.stderr.write(
+                        f"bacpypes3: cannot bind UDP {addrTuple[0]}:{addrTuple[1]}:"
+                        f" {err}, giving up after {attempt} attempt(s)\n"
+                    )
+                    raise
+                if attempt == 1:
+                    sys.stderr.write(
+                        f"bacpypes3: cannot bind UDP {addrTuple[0]}:{addrTuple[1]}:"
+                        f" {err}, retrying every {self.retry_interval}s\n"
+                    )
+                await asyncio.sleep(self.retry_interval)
+
+    async def ready(self) -> None:
+        """
+        Wait for the socket(s) to be bound.  If binding failed (the retry
+        count was exhausted) the OSError is raised, every time.
+        """
+        if self._transport_tasks:
+            if _debug:
+                IPv4DatagramServer._debug(
+                    "ready, waiting for tasks: %r", self._transport_tasks
+                )
+            await asyncio.gather(*self._transport_tasks)
+            self._transport_tasks = []
 
     def set_local_transport_protocol(self, address, task):
         if _debug:
             IPv4DatagramServer._debug(
                 "set_local_transport_protocol %r, %r", address, task
             )
+
+        # closed before it finished, or the retries were exhausted, in which
+        # case the exception is raised by ready()
+        if task.cancelled():
+            return
+        if task.exception() is not None:
+            self._endpoint_error = task.exception()
+            return
 
         # get the results of creating the datagram endpoint
         transport, protocol = task.result()
@@ -224,7 +368,7 @@ class IPv4DatagramServer(Server[PDU]):
         # self.local_protocol.destination = address
 
         # Windows will use the same transport and protocol for broadcasts
-        if "nt" in os.name:
+        if self._shared_broadcast_transport:
             # make these the correct type
             self.broadcast_transport = cast(asyncio.DatagramTransport, transport)
             self.broadcast_protocol = cast(IPv4DatagramProtocol, protocol)
@@ -241,6 +385,14 @@ class IPv4DatagramServer(Server[PDU]):
             IPv4DatagramServer._debug(
                 "set_broadcast_transport_protocol %r, %r", address, task
             )
+
+        # closed before it finished, or the retries were exhausted, in which
+        # case the exception is raised by ready()
+        if task.cancelled():
+            return
+        if task.exception() is not None:
+            self._endpoint_error = task.exception()
+            return
 
         # get the results of creating the datagram endpoint
         transport, protocol = task.result()
@@ -264,13 +416,7 @@ class IPv4DatagramServer(Server[PDU]):
             IPv4DatagramServer._debug("indication %r", pdu)
 
         # wait for set_local_transport_protocol to have been called
-        if self._transport_tasks:
-            if _debug:
-                IPv4DatagramServer._debug(
-                    "    - waiting for tasks: %r", self._transport_tasks
-                )
-            await asyncio.gather(*self._transport_tasks)
-            self._transport_tasks = []
+        await self.ready()
 
         # downstream packets can have a specific or local broadcast address
         if isinstance(pdu.pduDestination, LocalStation):
@@ -346,6 +492,11 @@ class IPv4DatagramServer(Server[PDU]):
     def close(self) -> None:
         if _debug:
             IPv4DatagramServer._debug("close")
+
+        # stop trying to create endpoints
+        for task in self._transport_tasks:
+            if not task.done():
+                task.cancel()
 
         # close the transport(s)
         if self.local_transport:

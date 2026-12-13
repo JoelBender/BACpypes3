@@ -1051,6 +1051,31 @@ class Application(
 
     # -----
 
+    async def ready(self) -> None:
+        """
+        Wait for the link layer sockets to be bound.  If a socket could not
+        be bound within the `endpoint_retry_count` attempts, the OSError is
+        raised; with the default count of zero this keeps waiting while the
+        servers keep retrying.
+        """
+        if _debug:
+            Application._debug("ready")
+
+        # servers of the link layers and the server of the stacks built
+        # directly by the applications in bacpypes3.ipv4.app
+        servers = [
+            getattr(link_layer, "server", None)
+            for link_layer in self.link_layers.values()
+        ]
+        servers.append(getattr(self, "server", None))
+
+        for server in servers:
+            server_ready = getattr(server, "ready", None)
+            if server_ready is not None:
+                if _debug:
+                    Application._debug("    - server: %r", server)
+                await server_ready()
+
     def close(self):
         """
         Close the applications link layer objects.
