@@ -5,6 +5,7 @@ or address with a prefix.
 """
 
 import asyncio
+import os
 
 from typing import Callable, Optional, Union
 
@@ -52,8 +53,8 @@ class CustomDeviceInfo(DeviceInfo):
             [
                 str(x)
                 for x in (
-                    self.deviceIdentifier,
-                    self.address,
+                    self.device_instance,
+                    self.device_address,
                     self.max_apdu_length_accepted,
                     self.segmentation_supported,
                     self.vendor_identifier,
@@ -81,7 +82,8 @@ class CustomDeviceInfo(DeviceInfo):
         device_info = cls(device_instance, device_address)
         device_info.max_apdu_length_accepted = int(contents[2])
         device_info.segmentation_supported = Segmentation(contents[3])
-        device_info.vendor_identifier = int(contents[4])
+        if contents[4] != "None":
+            device_info.vendor_identifier = int(contents[4])
 
         if contents[5] == "None":
             services_supported = ServicesSupported()
@@ -149,33 +151,41 @@ class CustomDeviceInfoCache(DeviceInfoCache):
         device_address = apdu.pduSource
         device_instance = apdu.iAmDeviceIdentifier[1]
 
-        # build the keys
-        device_address_key = f"bacnet:dev:address:{device_address}"
-        if _debug:
-            CustomDeviceInfoCache._debug(
-                "    - device_address_key: %r", device_address_key
-            )
-        device_instance_key = f"bacnet:dev:instance:{device_instance}"
-        if _debug:
-            CustomDeviceInfoCache._debug(
-                "    - device_instance_key: %r", device_instance_key
-            )
-
-        # get the primary keys
-        device_address = apdu.pduSource
-        device_instance = apdu.iAmDeviceIdentifier[1]
-
         # create an entry
         device_info = self.device_info_class(device_instance, device_address)
-        device_info.deviceIdentifier = device_instance
-        device_info.address = device_address
 
         # update record contents
         device_info.max_apdu_length_accepted = apdu.maxAPDULengthAccepted
         device_info.segmentation_supported = apdu.segmentationSupported
         device_info.vendor_identifier = apdu.vendorID
 
-        # turn the apdu back into bytes
+        await self._store(device_info)
+
+        return device_info
+
+    async def update_device_info(self, device_info: DeviceInfo) -> None:
+        """
+        The segmentation state machine has learned something new about the
+        device (like it accepts segmented responses), save the change.
+        """
+        if _debug:
+            CustomDeviceInfoCache._debug("update_device_info %r", device_info)
+
+        await self._store(device_info)
+
+    async def _store(self, device_info: CustomDeviceInfo) -> None:
+        """
+        Save the device information under both its address and instance keys.
+        """
+        # build the keys
+        device_address_key = f"bacnet:dev:address:{device_info.device_address}"
+        device_instance_key = f"bacnet:dev:instance:{device_info.device_instance}"
+        if _debug:
+            CustomDeviceInfoCache._debug(
+                "    - keys: %r, %r", device_address_key, device_instance_key
+            )
+
+        # turn the device information into bytes
         device_info_blob = device_info.encode()
 
         # update redis
@@ -183,8 +193,6 @@ class CustomDeviceInfoCache(DeviceInfoCache):
         p.set(device_address_key, device_info_blob, ex=DEVICE_INFO_CACHE_EXPIRE)
         p.set(device_instance_key, device_info_blob, ex=DEVICE_INFO_CACHE_EXPIRE)
         await p.execute()
-
-        return device_info
 
 
 @bacpypes_debugging
