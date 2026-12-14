@@ -1,6 +1,7 @@
 """
 Local Object
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -410,8 +411,9 @@ class Object(_Object):
         if _debug:
             Object._debug("_post_init")
 
-        # link to the notification class object
-        notification_class = self.notificationClass
+        # link to the notification class object, not every object type has
+        # the property
+        notification_class = getattr(self, "notificationClass", None)
         if notification_class is not None:
             for objid, obj in self._app.objectIdentifier.items():
                 if isinstance(obj, NotificationClassObject):

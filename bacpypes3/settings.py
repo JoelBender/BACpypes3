@@ -32,6 +32,16 @@ settings = Settings(
     backup_count=5,
     route_aware=False,
     cov_lifetime=60,
+    # BACnet/SC operational credentials, PEM file paths
+    sc_operational_certificate="",
+    sc_private_key="",
+    sc_issuer_certificates="",
+    # socket binding: share the UDP port (SO_REUSEPORT), seconds between bind
+    # attempts, and the failed attempts before giving up, zero means keep
+    # trying forever (BACnet/SC also gives up on the first hub connection)
+    reuse_port=False,
+    endpoint_retry_interval=1.0,
+    endpoint_retry_count=0,
 )
 
 
@@ -46,7 +56,13 @@ def os_settings() -> None:
         ("max_bytes", "BACPYPES_MAX_BYTES"),
         ("backup_count", "BACPYPES_BACKUP_COUNT"),
         ("route_aware", "BACPYPES_ROUTE_AWARE"),
+        ("sc_operational_certificate", "BACPYPES_SC_OPERATIONAL_CERTIFICATE"),
+        ("sc_private_key", "BACPYPES_SC_PRIVATE_KEY"),
+        ("sc_issuer_certificates", "BACPYPES_SC_ISSUER_CERTIFICATES"),
         ("cov_lifetime", "BACPYPES_COV_LIFETIME"),
+        ("reuse_port", "BACPYPES_REUSE_PORT"),
+        ("endpoint_retry_interval", "BACPYPES_ENDPOINT_RETRY_INTERVAL"),
+        ("endpoint_retry_count", "BACPYPES_ENDPOINT_RETRY_COUNT"),
     ):
         env_value = os.getenv(env_name, None)
         if env_value is not None:
@@ -64,6 +80,11 @@ def os_settings() -> None:
             elif isinstance(cur_value, int):
                 try:
                     setting_value = int(env_value)
+                except Exception:
+                    raise ValueError("setting: " + setting_name)
+            elif isinstance(cur_value, float):
+                try:
+                    setting_value = float(env_value)
                 except Exception:
                     raise ValueError("setting: " + setting_name)
             elif isinstance(cur_value, str):
@@ -107,6 +128,13 @@ def dict_settings(**kwargs: Any) -> None:
                 pass
             elif isinstance(kw_value, str):
                 kw_value = int(kw_value)
+            else:
+                raise ValueError("setting: " + setting_name)
+        elif isinstance(cur_value, float):
+            if isinstance(kw_value, (int, float, str)) and not isinstance(
+                kw_value, bool
+            ):
+                kw_value = float(kw_value)
             else:
                 raise ValueError("setting: " + setting_name)
         elif isinstance(cur_value, set):

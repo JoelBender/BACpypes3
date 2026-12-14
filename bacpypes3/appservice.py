@@ -180,8 +180,12 @@ class SSM(DebugContents):
             self._timer_handle.cancel()
             self._timer_handle = None
 
+            # cancel a pending timer expired action, unless that is what is
+            # running now: a timeout handler that changes state ends up here
+            # and must not cancel itself
             if self._timer_expired_request:
-                self._timer_expired_request.cancel()
+                if self._timer_expired_request is not asyncio.current_task():
+                    self._timer_expired_request.cancel()
                 self._timer_expired_request = None
 
     def restart_timer(self, msecs: int) -> None:
@@ -325,7 +329,9 @@ class SSM(DebugContents):
         # add the content
         assert self.segmentSize
 
-        segment_data_size = self.segmentSize - self._get_seg_apdu_header_size(segAPDU, segAPDU.apduSeg)
+        segment_data_size = self.segmentSize - self._get_seg_apdu_header_size(
+            segAPDU, segAPDU.apduSeg
+        )
         offset = indx * segment_data_size
         segAPDU.put_data(self.segmentAPDU.pduData[offset : offset + segment_data_size])
 
@@ -377,8 +383,10 @@ class SSM(DebugContents):
             if not apdu.apduMor:
                 self.sentAllSegments = True
                 break
-                
-    def _get_seg_apdu_header_size(self, apdu: APDU, using_segmentation: bool = False) -> int:
+
+    def _get_seg_apdu_header_size(
+        self, apdu: APDU, using_segmentation: bool = False
+    ) -> int:
         # Segmentation adds the sequence number and window size (2B) to every segment header.
         if isinstance(apdu, ConfirmedRequestPDU):
             # Unsegmented: PDU type, max segments/APDU, invoke ID, service choice.
@@ -388,8 +396,8 @@ class SSM(DebugContents):
             header_size = 5 if using_segmentation else 3
         else:
             raise TypeError(f"Unsupported APDU Type: {type(apdu).__name__}")
-        
-        return header_size                
+
+        return header_size
 
 
 #
@@ -494,10 +502,14 @@ class ClientSSM(SSM):
             self.segmentCount = 1
         else:
             # split into chunks, maybe need one more
-            if len(apdu.pduData) <= (self.segmentSize - self._get_seg_apdu_header_size(apdu, False)):
+            if len(apdu.pduData) <= (
+                self.segmentSize - self._get_seg_apdu_header_size(apdu, False)
+            ):
                 self.segmentCount = 1
             else:
-                segment_data_size = self.segmentSize - self._get_seg_apdu_header_size(apdu, True)                
+                segment_data_size = self.segmentSize - self._get_seg_apdu_header_size(
+                    apdu, True
+                )
                 self.segmentCount, more = divmod(len(apdu.pduData), segment_data_size)
                 if more:
                     self.segmentCount += 1
@@ -742,7 +754,7 @@ class ClientSSM(SSM):
                     self.initialSequenceNumber,
                     self.actualWindowSize,
                 )
-                await self.request(segack)                
+                await self.request(segack)
 
         # some kind of problem
         elif (
@@ -899,7 +911,7 @@ class ClientSSM(SSM):
             if _debug:
                 ClientSSM._debug("    - segment ack(!?)")
             # ignore
-            return            
+            return
 
         # the only messages we should be getting are complex acks
         if apdu.apduType != ComplexAckPDU.pduType:
@@ -1145,13 +1157,19 @@ class ServerSSM(SSM):
                 self.segmentCount = 1
             else:
                 # split into chunks, maybe need one more
-                if len(apdu.pduData) <= (self.segmentSize - self._get_seg_apdu_header_size(apdu, False)):
+                if len(apdu.pduData) <= (
+                    self.segmentSize - self._get_seg_apdu_header_size(apdu, False)
+                ):
                     self.segmentCount = 1
                 else:
-                    segment_data_size = self.segmentSize - self._get_seg_apdu_header_size(apdu, True)                
-                    self.segmentCount, more = divmod(len(apdu.pduData), segment_data_size)
+                    segment_data_size = (
+                        self.segmentSize - self._get_seg_apdu_header_size(apdu, True)
+                    )
+                    self.segmentCount, more = divmod(
+                        len(apdu.pduData), segment_data_size
+                    )
                     if more:
-                        self.segmentCount += 1  
+                        self.segmentCount += 1
             if _debug:
                 ServerSSM._debug("    - segment count: %r", self.segmentCount)
 
@@ -1286,10 +1304,11 @@ class ServerSSM(SSM):
 
                 if _debug:
                     ServerSSM._debug("    - tell the cache the info has been updated")
-                self.ssmSAP.device_info_cache.update_device_info(self.device_info)
+                await self.ssmSAP.device_info_cache.update_device_info(self.device_info)
 
             elif (
-                self.device_info.segmentation_supported == Segmentation.segmentedTransmit
+                self.device_info.segmentation_supported
+                == Segmentation.segmentedTransmit
             ):
                 if _debug:
                     ServerSSM._debug(
@@ -1299,7 +1318,7 @@ class ServerSSM(SSM):
 
                 if _debug:
                     ServerSSM._debug("    - tell the cache the info has been updated")
-                self.ssmSAP.device_info_cache.update_device_info(self.device_info)
+                await self.ssmSAP.device_info_cache.update_device_info(self.device_info)
 
             elif (
                 self.device_info.segmentation_supported == Segmentation.segmentedReceive
@@ -1591,8 +1610,10 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
         ServiceAccessPoint.__init__(self, sap)
 
         # save a reference to the device object for segmentation settings
-        # and the device information cache for peer settings
-        self.device_object = device_object
+        # (used only when the bound application has none, see the
+        # device_object property) and the device information cache for
+        # peer settings
+        self._device_object = device_object
         self.device_info_cache = device_info_cache
 
         # running state machines
@@ -1616,6 +1637,26 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
         # how long the state machine is willing to wait for the application
         # layer to form a response and send it
         self.applicationTimeout = 3000
+
+    @property
+    def device_object(self):
+        """
+        The local device object that provides the segmentation and
+        transaction settings.  The device object of the bound application
+        (the service element) is preferred so the settings used in
+        transactions always match what the application advertises in
+        I-Am, regardless of the order the stack was built in.  The device
+        object given to the constructor is the fallback, and when neither
+        is available the SSMs use the defaults of this SAP.
+        """
+        device_object = getattr(self.serviceElement, "device_object", None)
+        if device_object is None:
+            device_object = self._device_object
+        return device_object
+
+    @device_object.setter
+    def device_object(self, device_object) -> None:
+        self._device_object = device_object
 
     async def request(self, apdu: APDU) -> None:
         """
@@ -1672,7 +1713,9 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
                     ApplicationServiceAccessPoint._debug("    - continue with Who-Is")
             else:
                 if _debug:
-                    ApplicationServiceAccessPoint._debug("    - not a Who-Has or Who-Is, dropped")
+                    ApplicationServiceAccessPoint._debug(
+                        "    - not a Who-Has or Who-Is, dropped"
+                    )
                 return
         elif self.dccEnableDisable == "disableInitiation":
             if _debug:

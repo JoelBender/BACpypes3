@@ -30,6 +30,7 @@ dependencies = []
 
 [project.optional-dependencies]
 websockets = ["websockets"]
+cryptography = ["cryptography>=42", "pywin32; sys_platform == 'win32'"]
 ifaddr = ["ifaddr"]
 yaml = ["PyYAML"]
 rdflib = ["rdflib"]
