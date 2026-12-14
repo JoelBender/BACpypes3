@@ -50,6 +50,7 @@ class SubscriptionContextManager:
     subscriber_process_identifier: int
     issue_confirmed_notifications: bool
     lifetime: int
+    refresh: Optional[float]
 
     def __init__(
         self,
@@ -59,6 +60,7 @@ class SubscriptionContextManager:
         subscriber_process_identifier: int,
         issue_confirmed_notifications: bool,
         lifetime: int,
+        refresh: Optional[float] = None,
     ):
         if _debug:
             SubscriptionContextManager._debug("__init__ ...")
@@ -72,6 +74,10 @@ class SubscriptionContextManager:
         self.subscriber_process_identifier = subscriber_process_identifier
         self.issue_confirmed_notifications = issue_confirmed_notifications
         self.lifetime = lifetime
+
+        # seconds between subscription requests, None means just before the
+        # lifetime runs out
+        self.refresh = refresh
 
         # queue of PropertyValue returned
         self.queue = asyncio.Queue()
@@ -109,6 +115,12 @@ class SubscriptionContextManager:
             if _debug:
                 SubscriptionContextManager._debug("    - cancel refresh")
             self.refresh_subscription_handle.cancel()
+
+        # a refresh that has started but not finished is abandoned
+        if self.refresh_subscription_task and not self.refresh_subscription_task.done():
+            if _debug:
+                SubscriptionContextManager._debug("    - cancel refresh task")
+            self.refresh_subscription_task.cancel()
 
         # delete the reference to this context
         del self.app._cov_contexts[(self.address, self.subscriber_process_identifier)]
@@ -177,9 +189,15 @@ class SubscriptionContextManager:
         if _debug:
             SubscriptionContextManager._debug("    - loop time: %r", loop.time())
 
-        # refresh time before it expires
+        # refresh time before it expires, or as requested
+        if self.refresh is not None:
+            refresh_delay = max(1.0, self.refresh)
+        else:
+            refresh_delay = max(1.0, self.lifetime - 2.0)
+        if self.refresh_subscription_handle:
+            self.refresh_subscription_handle.cancel()
         self.refresh_subscription_handle = loop.call_later(
-            max(1.0, self.lifetime - 2.0), self.create_refresh_task
+            refresh_delay, self.create_refresh_task
         )
         if _debug:
             SubscriptionContextManager._debug(
@@ -406,9 +424,12 @@ class ChangeOfValueServices:
         subscriber_process_identifier: Optional[int] = None,
         issue_confirmed_notifications: Optional[bool] = True,
         lifetime: Optional[int] = None,
+        refresh: Optional[float] = None,
     ) -> SubscriptionContextManager:
         """
-        Create and return an async subscription context manager.
+        Create and return an async subscription context manager.  The
+        subscription is renewed every `refresh` seconds when it is provided,
+        otherwise just before the lifetime runs out.
         """
         if _debug:
             ChangeOfValueServices._debug(
@@ -444,6 +465,7 @@ class ChangeOfValueServices:
             subscriber_process_identifier,
             issue_confirmed_notifications,
             lifetime,
+            refresh,
         )
         if _debug:
             ChangeOfValueServices._debug("    - scm: %r", scm)

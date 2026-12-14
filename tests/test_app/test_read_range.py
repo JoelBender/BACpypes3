@@ -584,3 +584,74 @@ async def test_stack_errors(stack):
             address, TREND_LOG, "log-buffer", range_params=("p", 1, None, None, 0)
         )
     assert isinstance(exc_info.value, RejectPDU)
+
+
+#
+#   log buffer stores
+#
+
+
+def _local_trend_log(store, records: List[LogRecord], total_record_count: int):
+    from bacpypes3.local.trendlog import TrendLogObject as LocalTrendLogObject
+
+    return LocalTrendLogObject(
+        log_buffer=store,
+        objectIdentifier=TREND_LOG,
+        objectName="TL",
+        enable=True,
+        stopWhenFull=False,
+        bufferSize=len(records),
+        logBuffer=records,
+        totalRecordCount=total_record_count,
+    )
+
+
+def _store(kind: str):
+    from bacpypes3.local.logbuffer import ListLogBuffer, SQLiteLogBuffer
+
+    return ListLogBuffer() if kind == "list" else SQLiteLogBuffer(":memory:")
+
+
+# the clock went backwards in the middle, and the total wrapped around
+_STORE_RECORDS = [record(8 + minute // 60, minute % 60) for minute in range(40)]
+_STORE_RECORDS[20:23] = [record(7, 0), record(7, 30), record(9, 5)]
+_STORE_TOTAL = 15
+
+
+@pytest.mark.parametrize("kind", ["list", "sqlite"])
+@pytest.mark.parametrize(
+    "range_, max_resp",
+    [
+        (None, None),
+        (None, 1),
+        (by_position(1, 5), None),
+        (by_position(40, -5), None),
+        (by_position(50, 1), None),
+        (by_sequence(MAX_SEQ, 4), None),
+        (by_sequence(3, -6), None),
+        (by_sequence(16, 1), None),
+        (by_sequence(0, 1), None),
+        (by_time(DateTime(datetime(2024, 1, 1, 7, 15)), 3), None),
+        (by_time(DateTime(datetime(2024, 1, 1, 8, 10)), -4), None),
+        (by_time(DateTime(datetime(2024, 1, 1, 6, 0)), -4), None),
+        (by_time(DateTime(datetime(2024, 1, 1, 8, 30)), 50), 1),
+        (by_time(DateTime(datetime(2154, 12, 31, 23, 59, 59)), -1), None),
+    ],
+)
+async def test_store_matches_plain_list(kind, range_, max_resp):
+    """A local log with a store answers the same as a plain list does."""
+    expected = await read_range(
+        trend_log(list(_STORE_RECORDS), total_record_count=_STORE_TOTAL),
+        range_,
+        max_resp=max_resp,
+    )
+    actual = await read_range(
+        _local_trend_log(_store(kind), list(_STORE_RECORDS), _STORE_TOTAL),
+        range_,
+        max_resp=max_resp,
+    )
+
+    assert actual.itemCount == expected.itemCount
+    assert flags(actual) == flags(expected)
+    assert actual.firstSequenceNumber == expected.firstSequenceNumber
+    assert values(actual) == values(expected)
