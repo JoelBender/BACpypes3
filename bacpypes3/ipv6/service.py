@@ -43,6 +43,9 @@ else:
 _debug = 0
 _log = ModuleLogger(globals())
 
+# globals
+REGISTRATION_TIMEOUT = 2.0
+
 #
 #   VirtualMACAddressTable
 #
@@ -540,7 +543,7 @@ class BIPForeign(BVLLServiceAccessPoint, DebugContents):
                         self._registration_event.wait(),
                         timeout=REGISTRATION_TIMEOUT,
                     )
-                except TimeoutError:
+                except asyncio.TimeoutError:
                     if _debug:
                         BIPForeign._debug("    - packet dropped, unregistered")
                     return  ###TODO raise TimeoutError?
