@@ -6,7 +6,8 @@ Test ReadRange
 --------------
 
 Clause 15.8, the server side of ReadRange against a Trend Log buffer, and
-the ReadRange-ACK as it goes over the wire.
+the ReadRange-ACK as it goes over the wire.  Trend Log Multiple and Event
+Log buffers are read the same way.
 """
 
 from __future__ import annotations
@@ -28,8 +29,14 @@ from bacpypes3.apdu import (
 from bacpypes3.app import Application
 from bacpypes3.basetypes import (
     DateTime,
+    EventLogRecord,
+    EventLogRecordLogDatum,
+    LogData,
+    LogDataLogData,
+    LogMultipleRecord,
     LogRecord,
     LogRecordLogDatum,
+    LogStatus,
     Range,
     RangeByPosition,
     RangeBySequenceNumber,
@@ -43,7 +50,12 @@ from bacpypes3.errors import (
     MissingRequiredParameter,
     ParameterOutOfRange,
 )
-from bacpypes3.object import DeviceObject, TrendLogObject
+from bacpypes3.object import (
+    DeviceObject,
+    EventLogObject,
+    TrendLogMultipleObject,
+    TrendLogObject,
+)
 from bacpypes3.pdu import PDU, Address
 from bacpypes3.primitivedata import Date, ObjectIdentifier, Time
 from bacpypes3.vlan import VirtualNetwork
@@ -449,6 +461,150 @@ async def test_ack_round_trip(count):
     assert values(result) == [hour * 100.0 for hour in HOURS[:count]]
     assert list(result.resultFlags) == ([1, 1, 0] if count else [0, 0, 0])
     assert result.firstSequenceNumber == (1 if count else None)
+
+
+#
+#   other log buffers, Trend Log Multiple and Event Log records have a
+#   timestamp too
+#
+
+TREND_LOG_MULTIPLE = ObjectIdentifier("trend-log-multiple,1")
+EVENT_LOG = ObjectIdentifier("event-log,1")
+
+
+def multiple_record(hour: int, minute: int = 0) -> LogMultipleRecord:
+    return LogMultipleRecord(
+        timestamp=DateTime(datetime(2024, 1, 1, hour, minute)),
+        logData=LogData(
+            logData=[
+                LogDataLogData(realValue=float(hour * 100 + minute)),
+                LogDataLogData(booleanValue=True),
+            ]
+        ),
+    )
+
+
+def status_record(hour: int) -> LogMultipleRecord:
+    return LogMultipleRecord(
+        timestamp=DateTime(datetime(2024, 1, 1, hour)),
+        logData=LogData(logStatus=LogStatus([0, 1, 0])),
+    )
+
+
+def trend_log_multiple(
+    records: List[LogMultipleRecord], total_record_count: Optional[int] = None
+):
+    if total_record_count is None:
+        total_record_count = len(records)
+    return TrendLogMultipleObject(
+        objectIdentifier=TREND_LOG_MULTIPLE,
+        objectName="TLM",
+        enable=True,
+        stopWhenFull=False,
+        bufferSize=len(records),
+        logBuffer=ListOf(LogMultipleRecord)(records),
+        recordCount=len(records),
+        totalRecordCount=total_record_count,
+        statusFlags=StatusFlags([0, 0, 0, 0]),
+    )
+
+
+def multiple_values(ack: ReadRangeACK) -> List[Optional[float]]:
+    """The first value of each record, None for a log status record."""
+    return [
+        item.logData.logData[0].realValue if item.logData.logData else None
+        for item in ack.itemData.cast_out(ListOf(LogMultipleRecord))
+    ]
+
+
+FIVE_MULTIPLE = [multiple_record(hour) for hour in HOURS]
+
+
+async def test_trend_log_multiple_by_position():
+    obj = trend_log_multiple(FIVE_MULTIPLE)
+
+    ack = await read_range(obj, by_position(2, 2), objid=TREND_LOG_MULTIPLE)
+    assert multiple_values(ack) == [900.0, 1000.0]
+    assert flags(ack) == [0, 0, 0]
+    assert ack.firstSequenceNumber is None
+
+    ack = await read_range(obj, by_position(5, -2), objid=TREND_LOG_MULTIPLE)
+    assert multiple_values(ack) == [1100.0, 1200.0]
+    assert flags(ack) == [0, 1, 0]
+
+
+async def test_trend_log_multiple_by_sequence_number_rollover():
+    obj = trend_log_multiple(FIVE_MULTIPLE, total_record_count=2)
+
+    ack = await read_range(obj, by_sequence(MAX_SEQ, 3), objid=TREND_LOG_MULTIPLE)
+    assert multiple_values(ack) == [1000.0, 1100.0, 1200.0]
+    assert flags(ack) == [0, 1, 0]
+    assert ack.firstSequenceNumber == MAX_SEQ
+
+
+async def test_trend_log_multiple_by_time():
+    obj = trend_log_multiple(
+        [multiple_record(8), status_record(9), multiple_record(10)]
+    )
+    half_past_eight = DateTime(datetime(2024, 1, 1, 8, 30))
+
+    # a log status record is an item like any other
+    ack = await read_range(obj, by_time(half_past_eight, 5), objid=TREND_LOG_MULTIPLE)
+    assert multiple_values(ack) == [None, 1000.0]
+    assert flags(ack) == [0, 1, 0]
+    assert ack.firstSequenceNumber == 2
+
+    ack = await read_range(obj, by_time(half_past_eight, -5), objid=TREND_LOG_MULTIPLE)
+    assert multiple_values(ack) == [800.0]
+    assert flags(ack) == [1, 0, 0]
+    assert ack.firstSequenceNumber == 1
+
+
+async def test_trend_log_multiple_truncated_round_trip():
+    obj = trend_log_multiple([multiple_record(8, minute) for minute in range(20)])
+
+    # max APDU length 50 octets, no segmentation
+    ack = await read_range(obj, max_resp=0, objid=TREND_LOG_MULTIPLE)
+    assert 0 < ack.itemCount < 20
+    assert flags(ack) == [1, 0, 1]
+
+    encoded = encode_ack(ack)
+    assert len(encoded) <= 50
+
+    result = APCISequence.decode(APDU.decode(PDU(encoded)))
+    assert isinstance(result, ReadRangeACK)
+    assert multiple_values(result) == [
+        800.0 + minute for minute in range(ack.itemCount)
+    ]
+
+
+async def test_event_log_by_time():
+    records = [
+        EventLogRecord(
+            timestamp=DateTime(datetime(2024, 1, 1, hour)),
+            logDatum=EventLogRecordLogDatum(timeChange=1.0),
+        )
+        for hour in (8, 9, 10)
+    ]
+    obj = EventLogObject(
+        objectIdentifier=EVENT_LOG,
+        objectName="EL",
+        enable=True,
+        stopWhenFull=False,
+        bufferSize=len(records),
+        logBuffer=ListOf(EventLogRecord)(records),
+        recordCount=len(records),
+        totalRecordCount=len(records),
+        statusFlags=StatusFlags([0, 0, 0, 0]),
+    )
+
+    ack = await read_range(
+        obj, by_time(DateTime(datetime(2024, 1, 1, 8, 30)), 5), objid=EVENT_LOG
+    )
+    items = ack.itemData.cast_out(ListOf(EventLogRecord))
+    assert [_timestamp_value(item.timestamp).hour for item in items] == [9, 10]
+    assert flags(ack) == [0, 1, 0]
+    assert ack.firstSequenceNumber == 2
 
 
 #
