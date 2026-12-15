@@ -34,6 +34,30 @@ page.
   MCP `read_property_multiple` tool returns it as an entry with `error` and
   `type` keys instead of `value`.
 
+- **IPv4 BBMDs check who sent a broadcast.** A `BIPBBMD` relays a
+  Forwarded-NPDU only when it comes from a peer in its BDT, and distributes
+  a Distribute-Broadcast-To-Network only when it comes from a registered
+  foreign device. Any other sender gets a Distribute-Broadcast-To-Network
+  NAK (`0x0060`) (Annex J.4.5). Previously both were relayed from any
+  sender. A BBMD that should accept forwarded broadcasts from another BBMD
+  now needs that BBMD in its BDT. The IPv6 BBMD already behaved this way
+  ([#228](https://github.com/JoelBender/BACpypes3/pull/228)).
+
+- **Routers announce themselves at start-up.** An `Application` built with
+  `from_object_list()`, `from_json()` or `from_args()` that routes between
+  networks broadcasts an I-Am-Router-To-Network on each port once its link
+  layers are ready (Clause 6.6.2). Set `Application._startup_disabled` or
+  `NetworkServiceElement._startup_disabled` to `True` to turn this off. An
+  application built before the event loop is running doesn't announce
+  automatically; await `app.ready()` and then `app.startup()`.
+  `NetworkServiceElement.startup()` is now a coroutine
+  ([#223](https://github.com/JoelBender/BACpypes3/issues/223), [#233](https://github.com/JoelBender/BACpypes3/pull/233)).
+
+- **I-Am-Router-To-Network answers are broadcast.** A router answers a
+  Who-Is-Router-To-Network, and a request for a network it can reach, with
+  a local broadcast rather than a unicast to the sender (Clause 6.4.2)
+  ([#223](https://github.com/JoelBender/BACpypes3/issues/223)).
+
 - **Proprietary objects are decoded leniently.** For proprietary object
   types (128 and above), a property value of a different datatype than
   expected, such as an `object-name` that is not a character string, is
@@ -52,3 +76,6 @@ page.
 - `read_property_multiple()` no longer raises `AttributeError` for an object
   type that has no registered class; simple values are decoded from their
   application tags and constructed values are returned as `None`.
+- An IPv4 BBMD without a network layer no longer raises `UnboundLocalError`
+  when it distributes a Distribute-Broadcast-To-Network to its foreign
+  devices ([#228](https://github.com/JoelBender/BACpypes3/pull/228)).
