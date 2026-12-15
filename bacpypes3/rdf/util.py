@@ -789,7 +789,7 @@ def graph_to_sequence(graph: Graph, node: URIRef, seq_class: type) -> Sequence:
                 elif literal.datatype is None:
                     value = characterstring_decode(graph, literal)
                 elif literal.datatype == BACNET.bitString:
-                    value = bitstring_decode(graph, literal)
+                    value = bitstring_decode(graph, literal, BitString)
                 elif literal.datatype in (BACNET.datePattern, XSD.date):
                     value = date_decode(graph, literal)
                 elif literal.datatype in (BACNET.timePattern, XSD.time):
