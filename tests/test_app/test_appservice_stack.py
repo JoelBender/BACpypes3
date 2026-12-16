@@ -645,3 +645,31 @@ async def test_segmented_confirmation_abort_received(clocked_test):
     assert abort.apduSrv
     assert abort.apduAbortRejectReason == AbortReason.outOfResources
     assert not stack.sap.clientTransactions
+
+
+@pytest.mark.parametrize("unexpected", ["request", "segment_ack"])
+async def test_segmented_request_unexpected_pdu(clocked_test, unexpected):
+    """
+    An unsegmented request or a SegmentAck from the client while the server
+    is receiving a segmented request is aborted to the client only, the
+    application has not seen the request and is not told (135-2024 5.4.5.2
+    UnexpectedPDU_Received).
+    """
+    stack = TStack(clocked_test)
+
+    if unexpected == "request":
+        apdu = read_request(1)
+    else:
+        apdu = SegmentAckPDU(False, False, 1, 0, 1)
+        apdu.pduSource = PEER
+
+    state = stack.peer.start_state.send(write_segment(1, 0))
+    state = state.receive(SegmentAckPDU, apduSrv=True, apduSeq=0)
+    state = state.send(apdu).receive(
+        AbortPDU, **abort_to(PEER, 1, AbortReason.invalidApduInThisState)
+    )
+    state.timeout(0.1).success()
+    await stack.run()
+
+    assert not stack.app.requests
+    assert not stack.sap.serverTransactions

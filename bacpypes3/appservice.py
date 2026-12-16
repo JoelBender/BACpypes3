@@ -1524,17 +1524,13 @@ class ServerSSM(SSM):
             self.set_state(ABORTED)
             return
 
-        # the only messages we should be getting are confirmed requests
-        elif apdu.apduType != ConfirmedRequestPDU.pduType:
+        # 135-2024 5.4.5.2 UnexpectedPDU_Received, the only messages we
+        # should be getting are segments of the request, abort to the client
+        # only, the application has not seen the request
+        elif (apdu.apduType != ConfirmedRequestPDU.pduType) or (not apdu.apduSeg):
+            if _debug:
+                ServerSSM._debug("    - unexpected PDU")
             abort = self.abort(AbortReason.invalidApduInThisState)
-            await self.request(abort)  # send it to the device
-            await self.response(abort)  # send it to the application
-            return
-
-        # it must be segmented
-        elif not apdu.apduSeg:
-            abort = self.abort(AbortReason.invalidApduInThisState)
-            await self.request(abort)  # send it to the application
             await self.response(abort)  # send it to the device
             return
 
