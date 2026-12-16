@@ -1988,6 +1988,18 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
 
         # confirmed requests need a ServerSSM
         if isinstance(apdu, ConfirmedRequestPDU):
+            # 135-2024 5.4.5.1 ConfirmedBroadcastReceived, ignore it
+            if apdu.pduDestination and apdu.pduDestination.addrType in (
+                Address.localBroadcastAddr,
+                Address.remoteBroadcastAddr,
+                Address.globalBroadcastAddr,
+            ):
+                if _debug:
+                    ApplicationServiceAccessPoint._debug(
+                        "    - confirmed request sent to a broadcast address"
+                    )
+                return
+
             # find duplicates of this request and count the transactions
             # that are still receiving their request, overall and with this
             # client, IDLE ones have not decided yet

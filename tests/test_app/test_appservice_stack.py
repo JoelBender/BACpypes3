@@ -37,7 +37,7 @@ from bacpypes3.basetypes import ErrorCode, Segmentation
 from bacpypes3.comm import ApplicationServiceElement, Server, bind
 from bacpypes3.constructeddata import Any
 from bacpypes3.local.device import DeviceObject
-from bacpypes3.pdu import Address
+from bacpypes3.pdu import Address, GlobalBroadcast, LocalBroadcast, RemoteBroadcast
 from bacpypes3.primitivedata import OctetString
 
 from ..state_machine import ServerStateMachine
@@ -1606,3 +1606,32 @@ async def test_segmented_request_final_timeout(clocked_test):
     assert isinstance(abort, AbortPDU)
     assert abort.apduAbortRejectReason == AbortReason.tsmTimeout
     assert not stack.sap.clientTransactions
+
+
+#
+#   Confirmed requests sent to a broadcast address
+#
+
+
+@pytest.mark.parametrize(
+    "destination",
+    [LocalBroadcast(), RemoteBroadcast(5), GlobalBroadcast()],
+    ids=["local", "remote", "global"],
+)
+@pytest.mark.parametrize("segmented", [False, True])
+async def test_confirmed_broadcast(clocked_test, destination, segmented):
+    """
+    A confirmed request sent to a broadcast address is ignored, nothing is
+    sent back and the application is not told (135-2024 5.4.5.1
+    ConfirmedBroadcastReceived).
+    """
+    stack = TStack(clocked_test)
+
+    request = write_segment(1, 0) if segmented else read_request(1)
+    request.pduDestination = destination
+
+    stack.peer.start_state.send(request).timeout(0.1).success()
+    await stack.run()
+
+    assert not stack.app.requests
+    assert not stack.sap.serverTransactions
