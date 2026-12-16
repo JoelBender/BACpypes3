@@ -58,12 +58,13 @@ class TApplication(ApplicationServiceElement):
     def __init__(self) -> None:
         ApplicationServiceElement.__init__(self)
         self.requests = []
+        self.confirmations = []
 
     async def indication(self, apdu) -> None:
         self.requests.append(apdu)
 
     async def confirmation(self, apdu) -> None:
-        pass
+        self.confirmations.append(apdu)
 
 
 class TStack:
@@ -605,3 +606,42 @@ async def test_segmented_response_abort_received(clocked_test):
     assert not abort.apduSrv
     assert abort.apduAbortRejectReason == AbortReason.other
     assert not stack.sap.serverTransactions
+
+
+async def test_segmented_confirmation_abort_received(clocked_test):
+    """
+    An abort from the server while the client is receiving a segmented
+    response is passed to the application with the server's reason, nothing
+    is sent back to the server (135-2024 5.4.4.4 AbortPDU_Received).
+    """
+    stack = TStack(clocked_test)
+
+    request = ReadPropertyRequest(
+        objectIdentifier=("device", 1), propertyIdentifier="objectName"
+    )
+    request.pduDestination = PEER
+    request.apduInvokeID = 1
+
+    segment = ComplexAckPDU(12, 1)  # readProperty
+    segment.pduSource = PEER
+    segment.apduSeg = True
+    segment.apduMor = True
+    segment.apduSeq = 0
+    segment.apduWin = 2
+    segment.put_data(b"\x00" * 1000)
+
+    state = stack.peer.start_state.receive(ConfirmedRequestPDU, apduInvokeID=1)
+    state = state.send(segment)
+    state = state.receive(SegmentAckPDU, apduSrv=False, apduSeq=0)
+    state = state.send(abort_from(PEER, 1, True, AbortReason.outOfResources))
+    state.timeout(0.1).success()
+
+    asyncio.ensure_future(stack.app.request(request))
+    await stack.run()
+
+    assert len(stack.app.confirmations) == 1
+    abort = stack.app.confirmations[0]
+    assert isinstance(abort, AbortPDU)
+    assert abort.apduSrv
+    assert abort.apduAbortRejectReason == AbortReason.outOfResources
+    assert not stack.sap.clientTransactions

@@ -987,6 +987,15 @@ class ClientSSM(SSM):
             # ignore
             return
 
+        # 135-2024 5.4.4.4 AbortPDU_Received, tell the application
+        if apdu.apduType == AbortPDU.pduType:
+            if _debug:
+                ClientSSM._debug("    - server aborted")
+
+            self.set_state(ABORTED)
+            await self.response(apdu)
+            return
+
         # the only messages we should be getting are complex acks
         if apdu.apduType != ComplexAckPDU.pduType:
             if _debug:
