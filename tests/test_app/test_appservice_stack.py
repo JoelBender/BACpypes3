@@ -673,3 +673,58 @@ async def test_segmented_request_unexpected_pdu(clocked_test, unexpected):
 
     assert not stack.app.requests
     assert not stack.sap.serverTransactions
+
+
+#
+#   The application takes too long to answer
+#
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+async def test_await_response_timeout(clocked_test, segmented):
+    """
+    When the application has not answered within the device's APDU_Timeout
+    (Tout) the request is aborted to the client and to the application with
+    application-exceeded-reply-time (135-2024 5.4.5.3 Timeout).
+    """
+    stack = TStack(clocked_test)
+    stack.sap.device_object.apduTimeout = 2000
+
+    state = stack.peer.start_state
+    if segmented:
+        state = send_segments(state, MAX_SEGMENTS_ACCEPTED, last=True)
+    else:
+        state = state.send(read_request(1))
+    state = state.timeout(1.9).receive(
+        AbortPDU, **abort_to(PEER, 1, AbortReason.applicationExceededReplyTime)
+    )
+    state.success()
+    await stack.run(2.5)
+
+    assert len(stack.app.requests) == 2
+    abort = stack.app.requests[1]
+    assert isinstance(abort, AbortPDU)
+    assert abort.apduSrv
+    assert abort.apduInvokeID == 1
+    assert abort.apduAbortRejectReason == AbortReason.applicationExceededReplyTime
+    assert not stack.sap.serverTransactions
+
+
+async def test_await_response_timeout_override(clocked_test):
+    """
+    The access point's applicationTimeout, when it is set, is used instead
+    of the device's APDU_Timeout.
+    """
+    stack = TStack(clocked_test)
+    assert stack.sap.applicationTimeout is None
+    stack.sap.applicationTimeout = 500
+
+    state = stack.peer.start_state.send(read_request(1))
+    state = state.timeout(0.4).receive(
+        AbortPDU, **abort_to(PEER, 1, AbortReason.applicationExceededReplyTime)
+    )
+    state.success()
+    await stack.run(1.0)
+
+    assert len(stack.app.requests) == 2
+    assert not stack.sap.serverTransactions

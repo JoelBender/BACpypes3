@@ -1353,6 +1353,16 @@ class ServerSSM(SSM):
         if fn:
             self._timer_expired_request = asyncio.ensure_future(fn())
 
+    def reply_timeout(self) -> int:
+        """
+        How long the application has to answer a request, the device's
+        APDU_Timeout (Tout in 135-2024 5.4.5.3) unless the access point's
+        applicationTimeout overrides it.
+        """
+        if self.ssmSAP.applicationTimeout is not None:
+            return self.ssmSAP.applicationTimeout
+        return self.apduTimeout
+
     def abort(self, reason):
         """This function is called when the application would like to abort the
         transaction.  There is no notification back to the application."""
@@ -1446,7 +1456,7 @@ class ServerSSM(SSM):
 
         # unsegmented request
         if not apdu.apduSeg:
-            self.set_state(AWAIT_RESPONSE, self.ssmSAP.applicationTimeout)
+            self.set_state(AWAIT_RESPONSE, self.reply_timeout())
             await self.request(apdu)
             return
 
@@ -1581,7 +1591,7 @@ class ServerSSM(SSM):
             await self.response(segack)
 
             # forward the whole thing to the application
-            self.set_state(AWAIT_RESPONSE, self.ssmSAP.applicationTimeout)
+            self.set_state(AWAIT_RESPONSE, self.reply_timeout())
             await self.request(self.segmentAPDU)
 
         elif apdu.apduSeq == (
@@ -1644,12 +1654,13 @@ class ServerSSM(SSM):
 
     async def await_response_timeout(self):
         """This function is called when the application has taken too long
-        to respond to a clients request.  The client has probably long since
-        given up."""
+        to respond to a clients request, 135-2024 5.4.5.3 Timeout, abort the
+        request to the client and tell the application."""
         if _debug:
             ServerSSM._debug("await_response_timeout")
 
-        abort = self.abort(AbortReason.serverTimeout)
+        abort = self.abort(AbortReason.applicationExceededReplyTime)
+        await self.response(abort)
         await self.request(abort)
 
     async def segmented_response(self, apdu):
@@ -1780,8 +1791,9 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
         self.dccEnableDisable = "enable"
 
         # how long the state machine is willing to wait for the application
-        # layer to form a response and send it
-        self.applicationTimeout = 3000
+        # layer to form a response and send it, None for the device's
+        # APDU_Timeout (135-2024 5.4.5.3)
+        self.applicationTimeout = None
 
         # the number of segmented requests that can be received at the same
         # time, overall and from one client, each holds up to
