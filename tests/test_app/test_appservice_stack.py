@@ -781,3 +781,146 @@ async def test_await_response_duplicate_unsegmented(clocked_test, segmented):
 
     assert len(stack.app.requests) == 1
     assert stack.transactions_with(PEER) == 1
+
+
+#
+#   Duplicate and out-of-order segments
+#
+
+# each step sends a segment (sequence number, more follows) and expects a
+# SegmentAck ("ack" or "nak" with a sequence number) or nothing, the
+# window is two segments so Ndup is two (135-2024 5.4.1)
+DUPLICATES = [
+    (0, True, ("ack", 0)),
+    (1, True, None),
+    (1, True, None),  # DuplicateSegmentReceived
+    (1, True, None),  # DuplicateSegmentReceived
+    (1, True, ("nak", 1)),  # TooManyDuplicateSegmentsReceived
+    (2, True, None),
+    (3, True, ("ack", 3)),  # the window starts again after segment 1
+    (4, False, ("ack", 4)),
+]
+OUT_OF_ORDER = [
+    (0, True, ("ack", 0)),
+    (1, True, None),
+    (3, True, ("nak", 1)),  # SegmentReceivedOutOfOrder
+    (2, True, None),
+    (3, True, ("ack", 3)),  # the window starts again after segment 1
+    (4, False, ("ack", 4)),
+]
+# 135.1-2011 13.1.4, the first segment again before the second, there is
+# nothing received in the window yet so it is out of order (135.1 expects
+# a positive ack, 135-2024 a negative one)
+FIRST_SEGMENT_AGAIN = [
+    (0, True, ("ack", 0)),
+    (0, True, ("nak", 0)),
+    (1, True, None),
+    (2, True, ("ack", 2)),
+    (3, False, ("ack", 3)),
+]
+SCENARIOS = {
+    "duplicates": DUPLICATES,
+    "out_of_order": OUT_OF_ORDER,
+    "first_segment_again": FIRST_SEGMENT_AGAIN,
+}
+
+
+def split_data(data: bytes, steps) -> list:
+    """Split the data into as many chunks as the scenario has segments."""
+    count = max(seq for seq, _, _ in steps) + 1
+    size = -(-len(data) // count)
+    return [data[i * size : (i + 1) * size] for i in range(count)]
+
+
+def run_scenario(state, steps, segment, server: bool):
+    """Send the segments of the scenario and match the SegmentAcks."""
+    for seq, more, expect in steps:
+        state = state.send(segment(seq, more))
+        if expect is None:
+            state = state.timeout(0.01)
+        else:
+            kind, ack_seq = expect
+            state = state.receive(
+                SegmentAckPDU,
+                apduNak=(kind == "nak"),
+                apduSrv=server,
+                apduInvokeID=1,
+                apduSeq=ack_seq,
+                apduWin=2,
+            )
+    return state
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+async def test_segmented_request_duplicates(clocked_test, scenario):
+    """
+    The server receiving a segmented request (135-2024 5.4.5.2).
+    """
+    stack = TStack(clocked_test)
+    steps = SCENARIOS[scenario]
+
+    data = (
+        WritePropertyRequest(
+            objectIdentifier=("analogValue", 1),
+            propertyIdentifier="description",
+            propertyValue=Any(OctetString(b"\x00" * 500)),
+        )
+        .encode()
+        .pduData
+    )
+    chunks = split_data(data, steps)
+
+    def segment(seq, more):
+        return write_segment(1, seq, more=more, data=chunks[seq])
+
+    run_scenario(stack.peer.start_state, steps, segment, server=True).success()
+    await stack.run()
+
+    assert len(stack.app.requests) == 1
+    assert isinstance(stack.app.requests[0], WritePropertyRequest)
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+async def test_segmented_confirmation_duplicates(clocked_test, scenario):
+    """
+    The client receiving a segmented ComplexAck (135-2024 5.4.4.4).
+    """
+    stack = TStack(clocked_test)
+    steps = SCENARIOS[scenario]
+
+    request = ReadPropertyRequest(
+        objectIdentifier=("device", 1), propertyIdentifier="description"
+    )
+    request.pduDestination = PEER
+    request.apduInvokeID = 1
+
+    data = (
+        ReadPropertyACK(
+            objectIdentifier=("device", 1),
+            propertyIdentifier="description",
+            propertyValue=Any(OctetString(b"\x00" * 500)),
+        )
+        .encode()
+        .pduData
+    )
+    chunks = split_data(data, steps)
+
+    def segment(seq, more):
+        apdu = ComplexAckPDU(12, 1)  # readProperty
+        apdu.pduSource = PEER
+        apdu.apduSeg = True
+        apdu.apduMor = more
+        apdu.apduSeq = seq
+        apdu.apduWin = 2
+        apdu.put_data(chunks[seq])
+        return apdu
+
+    state = stack.peer.start_state.receive(ConfirmedRequestPDU, apduInvokeID=1)
+    run_scenario(state, steps, segment, server=False).success()
+
+    asyncio.ensure_future(stack.app.request(request))
+    await stack.run()
+
+    assert len(stack.app.confirmations) == 1
+    assert isinstance(stack.app.confirmations[0], ReadPropertyACK)
+    assert not stack.sap.clientTransactions

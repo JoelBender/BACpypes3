@@ -91,6 +91,7 @@ class SSM(DebugContents):
         "lastSequenceNumber",
         "initialSequenceNumber",
         "actualWindowSize",
+        "duplicateCount",
     )
 
     invokeID: Optional[int]
@@ -134,6 +135,7 @@ class SSM(DebugContents):
         self.lastSequenceNumber = None
         self.initialSequenceNumber = None
         self.actualWindowSize = None
+        self.duplicateCount = 0  # duplicate segments in this window
 
         # local device object provides these or SAP provides defaults, make
         # copies here so they are consistent throughout the transaction but
@@ -401,6 +403,51 @@ class SSM(DebugContents):
             SSM._debug("    - rslt: %r", rslt)
 
         return rslt
+
+    def duplicate_in_window(self, seqA: int) -> bool:
+        """
+        135-2024 5.4.2.2 DuplicateInWindow, the segment is one already
+        received in the current incomplete window.
+        """
+        received_count = (self.lastSequenceNumber - self.initialSequenceNumber) % 256
+        if received_count == 0:
+            rslt = False
+        else:
+            rslt = ((seqA - self.initialSequenceNumber) % 256) <= received_count
+        if _debug:
+            SSM._debug("duplicate_in_window %r -> %r", seqA, rslt)
+
+        return rslt
+
+    def segment_not_in_order(self, seqA: int) -> Optional[SegmentAckPDU]:
+        """
+        A segment that is not the next one, 135-2024 5.4.4.4 and 5.4.5.2
+        DuplicateSegmentReceived, TooManyDuplicateSegmentsReceived and
+        SegmentReceivedOutOfOrder.  Returns the negative SegmentAck to send,
+        or None when the duplicate is dropped silently.  The window starts
+        again after LastSequenceNumber when a negative SegmentAck is sent.
+        """
+        if self.duplicate_in_window(seqA):
+            # Ndup is ActualWindowSize (5.4.1)
+            if self.duplicateCount < self.actualWindowSize:
+                if _debug:
+                    SSM._debug("    - duplicate segment %r", seqA)
+                self.duplicateCount += 1
+                return None
+            if _debug:
+                SSM._debug("    - too many duplicate segments")
+        elif _debug:
+            SSM._debug("    - segment %r received out of order", seqA)
+
+        self.initialSequenceNumber = self.lastSequenceNumber
+        self.duplicateCount = 0
+        return SegmentAckPDU(
+            True,
+            isinstance(self, ServerSSM),
+            self.invokeID,
+            self.lastSequenceNumber,
+            self.actualWindowSize,
+        )
 
     async def fill_window(self, seqNum: int) -> None:
         """This function sends all of the packets necessary to fill
@@ -809,6 +856,7 @@ class ClientSSM(SSM):
                 )
                 self.lastSequenceNumber = 0
                 self.initialSequenceNumber = 0
+                self.duplicateCount = 0
                 self.set_state(SEGMENTED_CONFIRMATION, self.segmentTimeout)
 
                 # send back a segment ack to let the server know we got segment 0
@@ -923,6 +971,7 @@ class ClientSSM(SSM):
                 self.actualWindowSize = apdu.apduWin
                 self.lastSequenceNumber = 0
                 self.initialSequenceNumber = 0
+                self.duplicateCount = 0
                 self.set_state(SEGMENTED_CONFIRMATION, self.segmentTimeout)
 
                 # send back a segment ack
@@ -1016,21 +1065,12 @@ class ClientSSM(SSM):
             await self.response(abort)  # send it to the application
             return
 
-        # proper segment number
+        # not the next segment, maybe a negative segment ack
         if apdu.apduSeq != (self.lastSequenceNumber + 1) % 256:
-            if _debug:
-                ClientSSM._debug(
-                    "    - segment %s received out of order, should be %s",
-                    apdu.apduSeq,
-                    (self.lastSequenceNumber + 1) % 256,
-                )
-
-            # segment received out of order
             self.restart_timer(self.segmentTimeout)
-            segack = SegmentAckPDU(
-                1, 0, self.invokeID, self.lastSequenceNumber, self.actualWindowSize
-            )
-            await self.request(segack)
+            segack = self.segment_not_in_order(apdu.apduSeq)
+            if segack:
+                await self.request(segack)
             return
 
         # more segments or data than this device accepts
@@ -1070,6 +1110,7 @@ class ClientSSM(SSM):
                 ClientSSM._debug("    - last segment in the group")
 
             self.initialSequenceNumber = self.lastSequenceNumber
+            self.duplicateCount = 0
             self.restart_timer(self.segmentTimeout)
             segack = SegmentAckPDU(
                 0, 0, self.invokeID, self.lastSequenceNumber, self.actualWindowSize
@@ -1512,6 +1553,7 @@ class ServerSSM(SSM):
         # initialize the state
         self.lastSequenceNumber = 0
         self.initialSequenceNumber = 0
+        self.duplicateCount = 0
         self.set_state(SEGMENTED_REQUEST, self.segmentTimeout)
 
         # send back a segment ack
@@ -1544,24 +1586,12 @@ class ServerSSM(SSM):
             await self.response(abort)  # send it to the device
             return
 
-        # proper segment number
+        # not the next segment, maybe a negative segment ack
         if apdu.apduSeq != (self.lastSequenceNumber + 1) % 256:
-            if _debug:
-                ServerSSM._debug(
-                    "    - segment %d received out of order, should be %d",
-                    apdu.apduSeq,
-                    (self.lastSequenceNumber + 1) % 256,
-                )
-
-            # segment received out of order
             self.restart_timer(self.segmentTimeout)
-
-            # send back a segment ack
-            segack = SegmentAckPDU(
-                1, 1, self.invokeID, self.initialSequenceNumber, self.actualWindowSize
-            )
-
-            await self.response(segack)
+            segack = self.segment_not_in_order(apdu.apduSeq)
+            if segack:
+                await self.response(segack)
             return
 
         # more segments or data than this device accepts
@@ -1601,11 +1631,12 @@ class ServerSSM(SSM):
                 ServerSSM._debug("    - last segment in the group")
 
             self.initialSequenceNumber = self.lastSequenceNumber
+            self.duplicateCount = 0
             self.restart_timer(self.segmentTimeout)
 
             # send back a segment ack
             segack = SegmentAckPDU(
-                0, 1, self.invokeID, self.initialSequenceNumber, self.actualWindowSize
+                0, 1, self.invokeID, self.lastSequenceNumber, self.actualWindowSize
             )
             await self.response(segack)
 
