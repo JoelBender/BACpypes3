@@ -326,19 +326,13 @@ class SSM(DebugContents):
             segAPDU.apduMor = indx < (self.segmentCount - 1)  # more follows
             segAPDU.apduSeq = indx % 256  # sequence number
 
-            # first segment sends proposed window size, rest get actual
-            if indx == 0:
-                if _debug:
-                    SSM._debug(
-                        "    - proposedWindowSize: %r", self.ssmSAP.proposedWindowSize
-                    )
-                segAPDU.apduWin = self.ssmSAP.proposedWindowSize
-            else:
-                if _debug:
-                    SSM._debug("    - actualWindowSize: %r", self.actualWindowSize)
-                assert self.actualWindowSize is not None
-
-                segAPDU.apduWin = self.actualWindowSize
+            # every segment carries the proposed window size, 135-2024
+            # 5.4.2.3 FillWindow
+            if _debug:
+                SSM._debug(
+                    "    - proposedWindowSize: %r", self.ssmSAP.proposedWindowSize
+                )
+            segAPDU.apduWin = self.ssmSAP.proposedWindowSize
         else:
             segAPDU.apduSeg = False
             segAPDU.apduMor = False

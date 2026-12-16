@@ -1325,3 +1325,52 @@ async def test_segmented_request_early_reject(clocked_test):
     assert len(stack.app.confirmations) == 1
     assert isinstance(stack.app.confirmations[0], RejectPDU)
     assert not stack.sap.clientTransactions
+
+
+#
+#   The window field in the segments that are sent
+#
+
+
+def proposed_window_steps(state, segment_type, server: bool):
+    """
+    The peer acks the first segment with a window of one, the next segment
+    still carries the proposed window of two (135-2024 5.4.2.3 FillWindow).
+    """
+    segment_ack = SegmentAckPDU(False, server, 1, 0, 1)
+    segment_ack.pduSource = PEER
+
+    state = state.receive(segment_type, apduSeq=0, apduWin=2)
+    state = state.send(segment_ack)
+    state = state.receive(segment_type, apduSeq=1, apduWin=2)
+    return state
+
+
+async def test_segmented_response_proposed_window(clocked_test):
+    """The server sending a segmented response."""
+    stack = TStack(clocked_test)
+    stack.app = TAnsweringApplication(size=8000)
+    stack.sap.serviceElement = None
+    bind(stack.app, stack.sap)
+
+    state = stack.peer.start_state.send(read_request(1))
+    proposed_window_steps(state, ComplexAckPDU, server=False).success()
+    await stack.run()
+
+    for tr in list(stack.sap.serverTransactions):
+        tr.stop_timer()
+
+
+async def test_segmented_request_proposed_window(clocked_test):
+    """The client sending a segmented request."""
+    stack = TStack(clocked_test)
+
+    proposed_window_steps(
+        stack.peer.start_state, ConfirmedRequestPDU, server=True
+    ).success()
+
+    asyncio.ensure_future(stack.app.request(write_to_peer(8000)))
+    await stack.run()
+
+    for tr in list(stack.sap.clientTransactions):
+        tr.stop_timer()
