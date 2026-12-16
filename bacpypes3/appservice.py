@@ -1508,10 +1508,11 @@ class ServerSSM(SSM):
         if _debug:
             ServerSSM._debug("segmented_request %r", apdu)
 
-        # some kind of problem
+        # 135-2024 5.4.5.2 AbortPDU_Received, the client is giving up
         if apdu.apduType == AbortPDU.pduType:
-            self.set_state(COMPLETED)
-            await self.response(apdu)
+            if _debug:
+                ServerSSM._debug("    - client aborting this request")
+            self.set_state(ABORTED)
             return
 
         # the only messages we should be getting are confirmed requests
@@ -1680,10 +1681,12 @@ class ServerSSM(SSM):
                 await self.fill_window(self.initialSequenceNumber)
                 self.restart_timer(self.segmentTimeout)
 
-        # some kind of problem
+        # 135-2024 5.4.5.4 AbortPDU_Received, tell the application
         elif apdu.apduType == AbortPDU.pduType:
-            self.set_state(COMPLETED)
-            await self.response(apdu)
+            if _debug:
+                ServerSSM._debug("    - client aborting this response")
+            self.set_state(ABORTED)
+            await self.request(apdu)
 
         # 135-2024 5.4.5.4 UnexpectedPDU_Received, abort to the client only
         elif apdu.apduType == ConfirmedRequestPDU.pduType:

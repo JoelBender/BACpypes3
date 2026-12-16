@@ -550,3 +550,58 @@ async def test_segmented_response_confirmed_request(clocked_test, segmented):
 
     assert len(stack.app.requests) == 1
     assert not stack.sap.serverTransactions
+
+
+#
+#   Aborts received
+#
+
+
+def abort_from(source: Address, invoke_id: int, server: bool, reason) -> AbortPDU:
+    """An abort from the peer."""
+    apdu = AbortPDU(server, invoke_id, reason)
+    apdu.pduSource = source
+    return apdu
+
+
+async def test_segmented_request_abort_received(clocked_test):
+    """
+    An abort from the client while the server is receiving a segmented
+    request ends the transaction, nothing is sent back to the client
+    (135-2024 5.4.5.2 AbortPDU_Received).
+    """
+    stack = TStack(clocked_test)
+
+    state = stack.peer.start_state.send(write_segment(1, 0))
+    state = state.receive(SegmentAckPDU, apduSrv=True, apduSeq=0)
+    state = state.send(abort_from(PEER, 1, False, AbortReason.other))
+    state.timeout(0.1).success()
+    await stack.run()
+
+    assert not stack.app.requests
+    assert not stack.sap.serverTransactions
+
+
+async def test_segmented_response_abort_received(clocked_test):
+    """
+    An abort from the client while the server is sending a segmented
+    response is passed to the application, nothing is sent back to the
+    client (135-2024 5.4.5.4 AbortPDU_Received).
+    """
+    stack = TStack(clocked_test)
+    stack.app = TAnsweringApplication()
+    stack.sap.serviceElement = None
+    bind(stack.app, stack.sap)
+
+    state = stack.peer.start_state.send(read_request(1))
+    state = state.receive(ComplexAckPDU, apduSeg=True, apduMor=True, apduSeq=0)
+    state = state.send(abort_from(PEER, 1, False, AbortReason.other))
+    state.timeout(0.1).success()
+    await stack.run()
+
+    assert len(stack.app.requests) == 2
+    abort = stack.app.requests[1]
+    assert isinstance(abort, AbortPDU)
+    assert not abort.apduSrv
+    assert abort.apduAbortRejectReason == AbortReason.other
+    assert not stack.sap.serverTransactions
