@@ -936,7 +936,7 @@ class ClientSSM(SSM):
             if _debug:
                 ClientSSM._debug("    - abort, no response from the device")
 
-            abort = self.abort(AbortReason.noResponse)
+            abort = self.abort(AbortReason.tsmTimeout)
             await self.response(abort)
 
     async def await_confirmation(self, apdu):
@@ -1065,7 +1065,7 @@ class ClientSSM(SSM):
         else:
             if _debug:
                 ClientSSM._debug("    - retry count exceeded")
-            abort = self.abort(AbortReason.noResponse)
+            abort = self.abort(AbortReason.tsmTimeout)
             await self.response(abort)
 
     async def segmented_confirmation(self, apdu):
@@ -1171,7 +1171,7 @@ class ClientSSM(SSM):
         if _debug:
             ClientSSM._debug("segmented_confirmation_timeout")
 
-        abort = self.abort(AbortReason.noResponse)
+        abort = self.abort(AbortReason.tsmTimeout)
         await self.response(abort)
 
 

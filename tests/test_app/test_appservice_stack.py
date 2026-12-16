@@ -1548,5 +1548,61 @@ async def test_segmented_confirmation_wait_for_segment(clocked_test):
     await stack.run(8.0)
 
     assert len(stack.app.confirmations) == 1
-    assert isinstance(stack.app.confirmations[0], AbortPDU)
+    abort = stack.app.confirmations[0]
+    assert isinstance(abort, AbortPDU)
+    assert not abort.apduSrv
+    assert abort.apduAbortRejectReason == AbortReason.tsmTimeout
+    assert not stack.sap.clientTransactions
+
+
+#
+#   The client gives up, TSM_TIMEOUT
+#
+
+
+async def test_await_confirmation_final_timeout(clocked_test):
+    """
+    The client sends the request and Number_Of_APDU_Retries retries, then
+    tells the application with tsm-timeout (135-2024 5.4.4.3 FinalTimeout).
+    """
+    stack = TStack(clocked_test)
+    assert stack.sap.device_object.numberOfApduRetries == 3
+
+    state = stack.peer.start_state
+    for _ in range(4):
+        state = state.receive(ConfirmedRequestPDU, apduInvokeID=1)
+    state.timeout(3.1).success()
+
+    asyncio.ensure_future(stack.app.request(read_from_peer()))
+    await stack.run(13.0)
+
+    assert len(stack.app.confirmations) == 1
+    abort = stack.app.confirmations[0]
+    assert isinstance(abort, AbortPDU)
+    assert not abort.apduSrv
+    assert abort.apduAbortRejectReason == AbortReason.tsmTimeout
+    assert not stack.sap.clientTransactions
+
+
+async def test_segmented_request_final_timeout(clocked_test):
+    """
+    The client sending a segmented request that is not acked resends the
+    window Number_Of_APDU_Retries times, then tells the application with
+    tsm-timeout (135-2024 5.4.4.2 FinalTimeout).  It does not start over
+    from the first segment as 135.1-2011 13.1.10 expects.
+    """
+    stack = TStack(clocked_test)
+
+    state = stack.peer.start_state
+    for _ in range(4):
+        state = state.receive(ConfirmedRequestPDU, apduSeq=0)
+    state.timeout(1.1).success()
+
+    asyncio.ensure_future(stack.app.request(write_to_peer(8000)))
+    await stack.run(5.0)
+
+    assert len(stack.app.confirmations) == 1
+    abort = stack.app.confirmations[0]
+    assert isinstance(abort, AbortPDU)
+    assert abort.apduAbortRejectReason == AbortReason.tsmTimeout
     assert not stack.sap.clientTransactions
