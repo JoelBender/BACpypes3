@@ -153,6 +153,10 @@ class SSM(DebugContents):
         self.segmentTimeout = getattr(
             sap.device_object, "apduSegmentTimeout", sap.segmentTimeout
         )
+
+        # how long a receiver waits for the next segment, Twait_for_seg is
+        # four times APDU_Segment_Timeout (135-2024 5.4.1)
+        self.segmentWaitTimeout = 4 * self.segmentTimeout
         self.maxSegmentsAccepted = getattr(
             sap.device_object, "maxSegmentsAccepted", sap.maxSegmentsAccepted
         )
@@ -869,7 +873,7 @@ class ClientSSM(SSM):
                 self.lastSequenceNumber = 0
                 self.initialSequenceNumber = 0
                 self.duplicateCount = 0
-                self.set_state(SEGMENTED_CONFIRMATION, self.segmentTimeout)
+                self.set_state(SEGMENTED_CONFIRMATION, self.segmentWaitTimeout)
 
                 # send back a segment ack to let the server know we got segment 0
                 segack = SegmentAckPDU(
@@ -1011,7 +1015,7 @@ class ClientSSM(SSM):
                 self.lastSequenceNumber = 0
                 self.initialSequenceNumber = 0
                 self.duplicateCount = 0
-                self.set_state(SEGMENTED_CONFIRMATION, self.segmentTimeout)
+                self.set_state(SEGMENTED_CONFIRMATION, self.segmentWaitTimeout)
 
                 # send back a segment ack
                 segack = SegmentAckPDU(
@@ -1106,7 +1110,7 @@ class ClientSSM(SSM):
 
         # not the next segment, maybe a negative segment ack
         if apdu.apduSeq != (self.lastSequenceNumber + 1) % 256:
-            self.restart_timer(self.segmentTimeout)
+            self.restart_timer(self.segmentWaitTimeout)
             segack = self.segment_not_in_order(apdu.apduSeq)
             if segack:
                 await self.request(segack)
@@ -1150,7 +1154,7 @@ class ClientSSM(SSM):
 
             self.initialSequenceNumber = self.lastSequenceNumber
             self.duplicateCount = 0
-            self.restart_timer(self.segmentTimeout)
+            self.restart_timer(self.segmentWaitTimeout)
             segack = SegmentAckPDU(
                 0, 0, self.invokeID, self.lastSequenceNumber, self.actualWindowSize
             )
@@ -1161,7 +1165,7 @@ class ClientSSM(SSM):
             if _debug:
                 ClientSSM._debug("    - wait for more segments")
 
-            self.restart_timer(self.segmentTimeout)
+            self.restart_timer(self.segmentWaitTimeout)
 
     async def segmented_confirmation_timeout(self):
         if _debug:
@@ -1594,7 +1598,7 @@ class ServerSSM(SSM):
         self.lastSequenceNumber = 0
         self.initialSequenceNumber = 0
         self.duplicateCount = 0
-        self.set_state(SEGMENTED_REQUEST, self.segmentTimeout)
+        self.set_state(SEGMENTED_REQUEST, self.segmentWaitTimeout)
 
         # send back a segment ack
         segack = SegmentAckPDU(
@@ -1628,7 +1632,7 @@ class ServerSSM(SSM):
 
         # not the next segment, maybe a negative segment ack
         if apdu.apduSeq != (self.lastSequenceNumber + 1) % 256:
-            self.restart_timer(self.segmentTimeout)
+            self.restart_timer(self.segmentWaitTimeout)
             segack = self.segment_not_in_order(apdu.apduSeq)
             if segack:
                 await self.response(segack)
@@ -1672,7 +1676,7 @@ class ServerSSM(SSM):
 
             self.initialSequenceNumber = self.lastSequenceNumber
             self.duplicateCount = 0
-            self.restart_timer(self.segmentTimeout)
+            self.restart_timer(self.segmentWaitTimeout)
 
             # send back a segment ack
             segack = SegmentAckPDU(
@@ -1685,7 +1689,7 @@ class ServerSSM(SSM):
             if _debug:
                 ServerSSM._debug("    - wait for more segments")
 
-            self.restart_timer(self.segmentTimeout)
+            self.restart_timer(self.segmentWaitTimeout)
 
     async def segmented_request_timeout(self):
         if _debug:

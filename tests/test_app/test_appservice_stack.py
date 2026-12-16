@@ -91,8 +91,8 @@ class TStack:
         """
         Run the peer for less than the application timeout, so requests the
         application has not answered are still open afterwards.  Requests
-        waiting for segments are freed by the segment timeout (1 second),
-        tests that want that run longer.
+        waiting for segments are freed by Twait_for_seg (4 seconds, four
+        times APDU_Segment_Timeout), tests that want that run longer.
         """
         await self.peer.run()
         await self.clocked_test.advance(time_limit)
@@ -100,6 +100,10 @@ class TStack:
 
     def transactions_with(self, address: Address) -> int:
         return sum(tr.pdu_address == address for tr in self.sap.serverTransactions)
+
+    def check_client_transactions(self, count: int) -> None:
+        """From a call transition, the client transactions still open."""
+        assert len(self.sap.clientTransactions) == count
 
     def check_receiving(self, address: Address, count: int) -> None:
         """From a call transition, the transactions still receiving."""
@@ -297,11 +301,11 @@ async def test_segmented_requests_per_peer(clocked_test, limit):
     )
     state = state.call(stack.check_receiving, PEER, limit)
 
-    # the client stops sending, the segment timer frees them
-    state = state.timeout(1.5).call(stack.check_receiving, PEER, 0)
+    # the client stops sending, Twait_for_seg (four seconds) frees them
+    state = state.timeout(4.5).call(stack.check_receiving, PEER, 0)
     state = start_segmented(state, limit + 1)
     state.success()
-    await stack.run(time_limit=2.0)
+    await stack.run(time_limit=5.0)
 
 
 async def test_segmented_requests_per_peer_unsegmented(clocked_test):
@@ -420,7 +424,7 @@ async def test_segmented_requests_per_peer_default(clocked_test):
         AbortPDU, **abort_to(PEER, limit, AbortReason.outOfResources)
     )
     state.call(stack.check_receiving, PEER, limit).success()
-    await stack.run(time_limit=2.0)
+    await stack.run(time_limit=5.0)
 
     assert not stack.sap.serverTransactions
     assert not stack.app.requests
@@ -1489,3 +1493,60 @@ async def test_segmented_request_more_than_256_segments(clocked_test):
 
     for tr in list(stack.sap.clientTransactions):
         tr.stop_timer()
+
+
+#
+#   Waiting for the next segment, Twait_for_seg
+#
+
+
+async def test_segmented_request_wait_for_segment(clocked_test):
+    """
+    The server receiving a segmented request waits Twait_for_seg, four times
+    APDU_Segment_Timeout, for the next segment, then ends the transaction
+    without sending anything (135-2024 5.4.1, 5.4.5.2 Timeout).
+    """
+    stack = TStack(clocked_test)
+    assert stack.sap.device_object.apduSegmentTimeout == 1000
+
+    state = stack.peer.start_state.send(write_segment(1, 0))
+    state = state.receive(SegmentAckPDU, apduSrv=True, apduSeq=0)
+    state = state.send(write_segment(1, 1)).timeout(3.5)
+    state = state.send(write_segment(1, 2))
+    state = state.receive(SegmentAckPDU, apduSrv=True, apduSeq=2)
+    state = state.timeout(3.9).call(stack.check_receiving, PEER, 1)
+    state.timeout(0.2).call(stack.check_receiving, PEER, 0).success()
+    await stack.run(8.0)
+
+    assert not stack.app.requests
+    assert not stack.sap.serverTransactions
+
+
+async def test_segmented_confirmation_wait_for_segment(clocked_test):
+    """
+    The client receiving a segmented response waits Twait_for_seg for the
+    next segment, then ends the transaction and tells the application
+    (135-2024 5.4.1, 5.4.4.4 Timeout).
+    """
+    stack = TStack(clocked_test)
+
+    def segment(seq):
+        apdu = first_response_segment(2)
+        apdu.apduSeq = seq
+        return apdu
+
+    state = stack.peer.start_state.receive(ConfirmedRequestPDU, apduInvokeID=1)
+    state = state.send(segment(0))
+    state = state.receive(SegmentAckPDU, apduSrv=False, apduSeq=0)
+    state = state.send(segment(1)).timeout(3.5)
+    state = state.send(segment(2))
+    state = state.receive(SegmentAckPDU, apduSrv=False, apduSeq=2)
+    state = state.timeout(3.9).call(stack.check_client_transactions, 1)
+    state.timeout(0.2).call(stack.check_client_transactions, 0).success()
+
+    asyncio.ensure_future(stack.app.request(read_from_peer()))
+    await stack.run(8.0)
+
+    assert len(stack.app.confirmations) == 1
+    assert isinstance(stack.app.confirmations[0], AbortPDU)
+    assert not stack.sap.clientTransactions
