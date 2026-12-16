@@ -38,7 +38,13 @@ from bacpypes3.basetypes import ErrorCode, Segmentation
 from bacpypes3.comm import ApplicationServiceElement, Server, bind
 from bacpypes3.constructeddata import Any
 from bacpypes3.local.device import DeviceObject
-from bacpypes3.pdu import Address, GlobalBroadcast, LocalBroadcast, RemoteBroadcast
+from bacpypes3.pdu import (
+    PDU,
+    Address,
+    GlobalBroadcast,
+    LocalBroadcast,
+    RemoteBroadcast,
+)
 from bacpypes3.primitivedata import OctetString
 
 from ..state_machine import ServerStateMachine
@@ -1739,4 +1745,74 @@ async def test_segmented_response_too_many_segments(clocked_test):
     await stack.run()
 
     assert len(stack.app.requests) == 1
+    assert not stack.sap.serverTransactions
+
+
+#
+#   Segment only when needed
+#
+
+
+class TSizeRecorder(TSegmentReceiver):
+    """Receives the segments like its parent and keeps the encoded sizes."""
+
+    def __init__(self) -> None:
+        TSegmentReceiver.__init__(self, ComplexAckPDU, server=False, limit=100)
+        self.sizes = []
+        self.segmented = []
+
+    async def indication(self, pdu) -> None:
+        data = bytes(pdu.pduData)
+        apdu = APDU.decode(PDU(data))
+        if isinstance(apdu, ComplexAckPDU):
+            self.sizes.append(len(data))
+            self.segmented.append(apdu.apduSeg)
+        await super().indication(PDU(data))
+
+
+def ack_data_of_length(length: int) -> bytes:
+    """Octet string data that makes the ReadPropertyACK service data this long."""
+    for size in range(length):
+        ack = ReadPropertyACK(
+            objectIdentifier=("device", 999),
+            propertyIdentifier="objectName",
+            propertyValue=Any(OctetString(b"\x00" * size)),
+        )
+        if len(ack.encode().pduData) == length:
+            return b"\x00" * size
+    raise ValueError(length)
+
+
+@pytest.mark.parametrize(
+    "length, sizes",
+    [
+        (46, [49]),
+        (47, [50]),
+        (48, [50, 8]),
+        (90, [50, 50]),
+        (91, [50, 50, 6]),
+    ],
+)
+async def test_segment_only_when_needed(clocked_test, length, sizes):
+    """
+    A reply that fits in the client's Max_APDU_Length_Accepted is not
+    segmented, a larger one is sent in segments as large as possible
+    (135.1 13.1.11).  An unsegmented ComplexACK header is three octets, a
+    segmented one five.
+    """
+    stack = TStack(clocked_test)
+    stack.app = TAnsweringApplication(data=ack_data_of_length(length))
+    stack.sap.serviceElement = None
+    bind(stack.app, stack.sap)
+
+    recorder = TSizeRecorder()
+    bind(stack.sap, recorder)
+
+    request = read_request(1)
+    request.apduMaxResp = 0  # 50 octets
+    await stack.sap.confirmation(request.encode())
+    await clocked_test.advance(0.5)
+
+    assert recorder.sizes == sizes
+    assert recorder.segmented == [len(sizes) > 1] * len(sizes)
     assert not stack.sap.serverTransactions
