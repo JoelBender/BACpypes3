@@ -1136,25 +1136,12 @@ class Integer(Atomic, int):
         if _debug:
             Integer._debug("Integer.encode")
 
-        # rip apart the number
-        data = bytearray(struct.pack(">I", self & 0xFFFFFFFF))
-
-        # reduce the value to the smallest number of bytes, be
-        # careful about sign extension
-        if self < 0:
-            while len(data) > 1:
-                if data[0] != 255:
-                    break
-                if data[1] < 128:
-                    break
-                del data[0]
-        else:
-            while len(data) > 1:
-                if data[0] != 0:
-                    break
-                if data[1] >= 128:
-                    break
-                del data[0]
+        # use the smallest number of bytes that keeps the sign, the value
+        # is not limited to 32 bits and decode() accepts any length
+        magnitude = ~self if self < 0 else self
+        data = bytearray(
+            int(self).to_bytes((magnitude.bit_length() + 8) // 8, "big", signed=True)
+        )
 
         tag: Tag
         if self._context is None:
