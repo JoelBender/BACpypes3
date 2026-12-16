@@ -778,7 +778,7 @@ class ClientSSM(SSM):
                     ClientSSM._debug(
                         "    - local device can't receive segmented messages"
                     )
-                abort = self.abort(AbortReason.invalidApduInThisState)
+                abort = self.abort(AbortReason.segmentationNotSupported)
                 await self.request(abort)  # send it to the device
                 await self.response(abort)  # send it to the application
 
@@ -900,7 +900,8 @@ class ClientSSM(SSM):
                         "    - local device can't receive segmented messages"
                     )
                 abort = self.abort(AbortReason.segmentationNotSupported)
-                await self.response(abort)
+                await self.request(abort)  # send it to the device
+                await self.response(abort)  # send it to the application
 
             elif (apdu.apduSeq == 0) and self.segment_limit_reached(apdu):
                 if _debug:
