@@ -877,16 +877,34 @@ class ClientSSM(SSM):
                 )
                 await self.request(segack)
 
-        # some kind of problem
-        elif (
-            (apdu.apduType == ErrorPDU.pduType)
-            or (apdu.apduType == RejectPDU.pduType)
-            or (apdu.apduType == AbortPDU.pduType)
-        ):
+        # 135-2024 5.4.4.2 ErrorPDU_Received when all of the segments have
+        # been sent, otherwise UnexpectedPDU_Received
+        elif apdu.apduType == ErrorPDU.pduType:
             if _debug:
-                ClientSSM._debug("    - error/reject/abort")
+                ClientSSM._debug("    - error")
+
+            if not self.sentAllSegments:
+                abort = self.abort(AbortReason.invalidApduInThisState)
+                await self.request(abort)  # send it to the device
+                await self.response(abort)  # send it to the application
+            else:
+                self.set_state(COMPLETED)
+                await self.response(apdu)
+
+        # 135-2024 5.4.4.2 RejectPDU_Received
+        elif apdu.apduType == RejectPDU.pduType:
+            if _debug:
+                ClientSSM._debug("    - reject")
 
             self.set_state(COMPLETED)
+            await self.response(apdu)
+
+        # 135-2024 5.4.4.2 AbortPDU_Received
+        elif apdu.apduType == AbortPDU.pduType:
+            if _debug:
+                ClientSSM._debug("    - server aborted")
+
+            self.set_state(ABORTED)
             await self.response(apdu)
 
         else:

@@ -21,6 +21,7 @@ from bacpypes3.apdu import (
     AbortReason,
     ComplexAckPDU,
     ConfirmedRequestPDU,
+    Error,
     ErrorPDU,
     ReadPropertyACK,
     ReadPropertyRequest,
@@ -31,7 +32,7 @@ from bacpypes3.apdu import (
 )
 from bacpypes3.app import DeviceInfoCache
 from bacpypes3.appservice import SEGMENTED_REQUEST, ApplicationServiceAccessPoint
-from bacpypes3.basetypes import Segmentation
+from bacpypes3.basetypes import ErrorCode, Segmentation
 from bacpypes3.comm import ApplicationServiceElement, Server, bind
 from bacpypes3.constructeddata import Any
 from bacpypes3.local.device import DeviceObject
@@ -1216,3 +1217,111 @@ async def test_segmented_request_window(clocked_test):
 
     for tr in list(stack.sap.clientTransactions):
         tr.stop_timer()
+
+
+#
+#   Answers before the client has sent all of its segments
+#
+
+
+def write_to_peer(size: int) -> WritePropertyRequest:
+    """A WriteProperty request to the peer that has to be segmented."""
+    request = WritePropertyRequest(
+        objectIdentifier=("analogValue", 1),
+        propertyIdentifier="description",
+        propertyValue=Any(OctetString(b"\x00" * size)),
+    )
+    request.pduDestination = PEER
+    request.apduInvokeID = 1
+    return request
+
+
+def error_from_peer() -> ErrorPDU:
+    """An Error answer to the WriteProperty request."""
+    apdu = Error(
+        errorClass="property",
+        errorCode="writeAccessDenied",
+        service_choice=15,  # writeProperty
+        invoke_id=1,
+    ).encode()
+    apdu.pduSource = PEER
+    return apdu
+
+
+def reject_from_peer() -> RejectPDU:
+    apdu = RejectPDU(1, 0)
+    apdu.pduSource = PEER
+    return apdu
+
+
+async def test_segmented_request_early_error(clocked_test):
+    """
+    An Error before the client has sent all of its segments is aborted to
+    the server and the application (135-2024 5.4.4.2 UnexpectedPDU_Received).
+    """
+    stack = TStack(clocked_test)
+
+    state = stack.peer.start_state.receive(ConfirmedRequestPDU, apduSeq=0)
+    state = state.send(error_from_peer()).receive(
+        AbortPDU,
+        pduDestination=PEER,
+        apduSrv=False,
+        apduInvokeID=1,
+        apduAbortRejectReason=AbortReason.invalidApduInThisState,
+    )
+    state.timeout(0.1).success()
+
+    asyncio.ensure_future(stack.app.request(write_to_peer(8000)))
+    await stack.run()
+
+    assert len(stack.app.confirmations) == 1
+    abort = stack.app.confirmations[0]
+    assert isinstance(abort, AbortPDU)
+    assert abort.apduAbortRejectReason == AbortReason.invalidApduInThisState
+    assert not stack.sap.clientTransactions
+
+
+async def test_segmented_request_final_error(clocked_test):
+    """
+    An Error after the client has sent its last segment, before the final
+    SegmentAck, goes to the application (135-2024 5.4.4.2
+    ErrorPDU_Received).
+    """
+    stack = TStack(clocked_test)
+
+    segment_ack = SegmentAckPDU(False, True, 1, 0, 2)
+    segment_ack.pduSource = PEER
+
+    state = stack.peer.start_state.receive(ConfirmedRequestPDU, apduSeq=0)
+    state = state.send(segment_ack)
+    state = state.receive(ConfirmedRequestPDU, apduSeq=1, apduMor=False)
+    state = state.send(error_from_peer())
+    state.timeout(0.1).success()
+
+    asyncio.ensure_future(stack.app.request(write_to_peer(2000)))
+    await stack.run()
+
+    assert len(stack.app.confirmations) == 1
+    error = stack.app.confirmations[0]
+    assert isinstance(error, Error)
+    assert error.errorCode == ErrorCode.writeAccessDenied
+    assert not stack.sap.clientTransactions
+
+
+async def test_segmented_request_early_reject(clocked_test):
+    """
+    A Reject before the client has sent all of its segments goes to the
+    application (135-2024 5.4.4.2 RejectPDU_Received).
+    """
+    stack = TStack(clocked_test)
+
+    state = stack.peer.start_state.receive(ConfirmedRequestPDU, apduSeq=0)
+    state = state.send(reject_from_peer())
+    state.timeout(0.1).success()
+
+    asyncio.ensure_future(stack.app.request(write_to_peer(8000)))
+    await stack.run()
+
+    assert len(stack.app.confirmations) == 1
+    assert isinstance(stack.app.confirmations[0], RejectPDU)
+    assert not stack.sap.clientTransactions
