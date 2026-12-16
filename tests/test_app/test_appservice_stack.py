@@ -517,13 +517,17 @@ async def test_await_response_segment_ack(clocked_test):
 class TAnsweringApplication(TApplication):
     """Answers ReadProperty requests with an ack that has to be segmented."""
 
+    def __init__(self, size: int = 3000) -> None:
+        TApplication.__init__(self)
+        self.size = size
+
     async def indication(self, apdu) -> None:
         await super().indication(apdu)
         if isinstance(apdu, ReadPropertyRequest):
             ack = ReadPropertyACK(
                 objectIdentifier=apdu.objectIdentifier,
                 propertyIdentifier=apdu.propertyIdentifier,
-                propertyValue=Any(OctetString(b"\x00" * 3000)),
+                propertyValue=Any(OctetString(b"\x00" * self.size)),
                 context=apdu,
             )
             await self.response(ack)
@@ -1064,5 +1068,151 @@ async def test_await_confirmation_segment_ack(clocked_test):
     await stack.run(3.2)
 
     assert not stack.app.confirmations
+    for tr in list(stack.sap.clientTransactions):
+        tr.stop_timer()
+
+
+#
+#   Window size
+#
+
+
+def first_response_segment(window: int) -> ComplexAckPDU:
+    """The first segment of a segmented ReadProperty ack from the peer."""
+    apdu = ComplexAckPDU(12, 1)  # readProperty
+    apdu.pduSource = PEER
+    apdu.apduSeg = True
+    apdu.apduMor = True
+    apdu.apduSeq = 0
+    apdu.apduWin = window
+    apdu.put_data(b"\x00" * 100)
+    return apdu
+
+
+def read_from_peer() -> ReadPropertyRequest:
+    request = ReadPropertyRequest(
+        objectIdentifier=("device", 1), propertyIdentifier="description"
+    )
+    request.pduDestination = PEER
+    request.apduInvokeID = 1
+    return request
+
+
+@pytest.mark.parametrize("proposed, actual", [(16, 2), (2, 2), (1, 1)])
+async def test_segmented_complex_ack_window(clocked_test, proposed, actual):
+    """
+    The client's ActualWindowSize is no larger than the window the server
+    proposes or the client's own proposed window (135-2024 5.4.4.3
+    SegmentedComplexACK_Received).
+    """
+    stack = TStack(clocked_test)
+    assert stack.sap.proposedWindowSize == 2
+
+    state = stack.peer.start_state.receive(ConfirmedRequestPDU, apduInvokeID=1)
+    state = state.send(first_response_segment(proposed))
+    state = state.receive(SegmentAckPDU, apduSrv=False, apduSeq=0, apduWin=actual)
+    state.success()
+
+    asyncio.ensure_future(stack.app.request(read_from_peer()))
+    await stack.run()
+
+    for tr in list(stack.sap.clientTransactions):
+        tr.stop_timer()
+
+
+async def test_segmented_complex_ack_window_zero(clocked_test):
+    """
+    A segmented response that proposes a window of zero has no valid
+    ActualWindowSize, it is aborted to the server and the application with
+    window-size-out-of-range.
+    """
+    stack = TStack(clocked_test)
+
+    state = stack.peer.start_state.receive(ConfirmedRequestPDU, apduInvokeID=1)
+    state = state.send(first_response_segment(0))
+    state = state.receive(
+        AbortPDU,
+        pduDestination=PEER,
+        apduSrv=False,
+        apduInvokeID=1,
+        apduAbortRejectReason=AbortReason.windowSizeOutOfRange,
+    )
+    state.timeout(0.1).success()
+
+    asyncio.ensure_future(stack.app.request(read_from_peer()))
+    await stack.run()
+
+    assert len(stack.app.confirmations) == 1
+    abort = stack.app.confirmations[0]
+    assert isinstance(abort, AbortPDU)
+    assert abort.apduAbortRejectReason == AbortReason.windowSizeOutOfRange
+    assert not stack.sap.clientTransactions
+
+
+def sender_window_steps(state, segment_type, server: bool):
+    """
+    The peer acks the first segment with a window of two, gets segments one
+    and two, sends a duplicate ack with a window of one, gets both segments
+    again after Tseg (the window is still two), then acks them and gets
+    segments three and four.
+    """
+
+    def segment_ack(seq, window):
+        apdu = SegmentAckPDU(False, server, 1, seq, window)
+        apdu.pduSource = PEER
+        return apdu
+
+    state = state.receive(segment_type, apduSeq=0)
+    state = state.send(segment_ack(0, 2))
+    state = state.receive(segment_type, apduSeq=1).receive(segment_type, apduSeq=2)
+    state = state.send(segment_ack(0, 1))  # DuplicateACK_Received
+    state = state.receive(segment_type, apduSeq=1).receive(segment_type, apduSeq=2)
+    state = state.send(segment_ack(2, 2))  # NewACK_Received
+    state = state.receive(segment_type, apduSeq=3).receive(segment_type, apduSeq=4)
+    return state
+
+
+async def test_segmented_response_window(clocked_test):
+    """
+    The server sending a segmented response changes ActualWindowSize only on
+    a new SegmentAck (135-2024 5.4.5.4 DuplicateACK_Received,
+    NewACK_Received).
+    """
+    stack = TStack(clocked_test)
+    stack.app = TAnsweringApplication(size=8000)
+    stack.sap.serviceElement = None
+    bind(stack.app, stack.sap)
+
+    state = stack.peer.start_state.send(read_request(1))
+    sender_window_steps(state, ComplexAckPDU, server=False).success()
+    await stack.run(1.5)
+
+    for tr in list(stack.sap.serverTransactions):
+        tr.stop_timer()
+
+
+async def test_segmented_request_window(clocked_test):
+    """
+    The client sending a segmented request changes ActualWindowSize only on
+    a new SegmentAck (135-2024 5.4.4.2 DuplicateACK_Received,
+    NewACK_Received).
+    """
+    stack = TStack(clocked_test)
+
+    request = WritePropertyRequest(
+        objectIdentifier=("analogValue", 1),
+        propertyIdentifier="description",
+        propertyValue=Any(OctetString(b"\x00" * 8000)),
+    )
+    request.pduDestination = PEER
+    request.apduInvokeID = 1
+
+    sender_window_steps(
+        stack.peer.start_state, ConfirmedRequestPDU, server=True
+    ).success()
+
+    asyncio.ensure_future(stack.app.request(request))
+    await stack.run(1.5)
+
     for tr in list(stack.sap.clientTransactions):
         tr.stop_timer()

@@ -660,7 +660,7 @@ class ClientSSM(SSM):
             self.retryCount = 0
             self.segmentRetryCount = 0
             self.initialSequenceNumber = 0
-            self.actualWindowSize = None  # segment ack will set value
+            self.actualWindowSize = 1  # 135-2024 5.4.4.1 SendConfirmedSegmented
             self.set_state(SEGMENTED_REQUEST, self.segmentTimeout)
 
         # deliver to the device
@@ -767,10 +767,8 @@ class ClientSSM(SSM):
             if _debug:
                 ClientSSM._debug("    - segment ack")
 
-            # actual window size is provided by server
-            self.actualWindowSize = apdu.apduWin
-
-            # duplicate ack received?
+            # duplicate ack received?  135-2024 5.4.4.2 DuplicateACK_Received,
+            # the window size changes only with a new ack
             if not self.in_window(apdu.apduSeq, self.initialSequenceNumber):
                 if _debug:
                     ClientSSM._debug("    - not in window")
@@ -787,7 +785,9 @@ class ClientSSM(SSM):
                 if _debug:
                     ClientSSM._debug("    - more segments to send")
 
+                # 135-2024 5.4.4.2 NewACK_Received
                 self.initialSequenceNumber = (apdu.apduSeq + 1) % 256
+                self.actualWindowSize = apdu.apduWin
                 self.segmentRetryCount = 0
                 await self.fill_window(self.initialSequenceNumber)
                 self.restart_timer(self.segmentTimeout)
@@ -838,6 +838,13 @@ class ClientSSM(SSM):
                 await self.request(abort)  # send it to the device
                 await self.response(abort)  # send it to the application
 
+            elif apdu.apduWin == 0:
+                if _debug:
+                    ClientSSM._debug("    - proposed window size is zero")
+                abort = self.abort(AbortReason.windowSizeOutOfRange)
+                await self.request(abort)  # send it to the device
+                await self.response(abort)  # send it to the application
+
             elif self.segment_limit_reached(apdu):
                 if _debug:
                     ClientSSM._debug("    - first segment too large")
@@ -850,7 +857,8 @@ class ClientSSM(SSM):
                 self.set_segmentation_context(apdu)
                 self.segmentsReceived = 1
 
-                # minimum of what the server is proposing and this client proposes
+                # minimum of what the server is proposing and this client
+                # proposes, 135-2024 5.4.4.2 SegmentedComplexACK_Received
                 self.actualWindowSize = min(
                     apdu.apduWin, self.ssmSAP.proposedWindowSize
                 )
@@ -953,6 +961,13 @@ class ClientSSM(SSM):
                 await self.request(abort)  # send it to the device
                 await self.response(abort)  # send it to the application
 
+            elif (apdu.apduSeq == 0) and (apdu.apduWin == 0):
+                if _debug:
+                    ClientSSM._debug("    - proposed window size is zero")
+                abort = self.abort(AbortReason.windowSizeOutOfRange)
+                await self.request(abort)  # send it to the device
+                await self.response(abort)  # send it to the application
+
             elif (apdu.apduSeq == 0) and self.segment_limit_reached(apdu):
                 if _debug:
                     ClientSSM._debug("    - first segment too large")
@@ -968,7 +983,11 @@ class ClientSSM(SSM):
                 self.set_segmentation_context(apdu)
                 self.segmentsReceived = 1
 
-                self.actualWindowSize = apdu.apduWin
+                # minimum of what the server is proposing and this client
+                # proposes, 135-2024 5.4.4.3 SegmentedComplexACK_Received
+                self.actualWindowSize = min(
+                    apdu.apduWin, self.ssmSAP.proposedWindowSize
+                )
                 self.lastSequenceNumber = 0
                 self.initialSequenceNumber = 0
                 self.duplicateCount = 0
@@ -1346,10 +1365,10 @@ class ServerSSM(SSM):
                     await self.response(abort)
                     return
 
-            # initialize the state
+            # initialize the state, 135-2024 5.4.5.3 SendSegmentedComplexACK
             self.segmentRetryCount = 0
             self.initialSequenceNumber = 0
-            self.actualWindowSize = None
+            self.actualWindowSize = 1
 
             # send out the first segment (or the whole thing)
             if self.segmentCount == 1:
@@ -1715,10 +1734,8 @@ class ServerSSM(SSM):
             if _debug:
                 ServerSSM._debug("    - segment ack")
 
-            # actual window size is provided by client
-            self.actualWindowSize = apdu.apduWin
-
-            # duplicate ack received?
+            # duplicate ack received?  135-2024 5.4.5.4 DuplicateACK_Received,
+            # the window size changes only with a new ack
             if not self.in_window(apdu.apduSeq, self.initialSequenceNumber):
                 if _debug:
                     ServerSSM._debug("    - not in window")
@@ -1734,6 +1751,7 @@ class ServerSSM(SSM):
                 if _debug:
                     ServerSSM._debug("    - more segments to send")
 
+                # 135-2024 5.4.5.4 NewACK_Received
                 self.initialSequenceNumber = (apdu.apduSeq + 1) % 256
                 self.actualWindowSize = apdu.apduWin
                 self.segmentRetryCount = 0
