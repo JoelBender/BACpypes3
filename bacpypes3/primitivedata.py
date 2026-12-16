@@ -2146,10 +2146,15 @@ class DatePattern(Atomic, tuple):
 
             # allow a full year
             year = arg[0]
-            if year > 1900:
+            if year >= 1900:
+                if year > 2154:
+                    raise ValueError("invalid year")
                 arg = (year - 1900,) + arg[1:]
 
         elif isinstance(arg, datetime.date):
+            # 1900 + 255 would be the unspecified year
+            if not (1900 <= arg.year <= 2154):
+                raise ValueError("invalid year")
             arg = (arg.year - 1900, arg.month, arg.day, arg.weekday() + 1)
 
         elif isinstance(arg, str):
@@ -2197,7 +2202,8 @@ class DatePattern(Atomic, tuple):
                     year += 2000
                 elif year < 100:
                     year += 1900
-                elif year < 1900:
+                elif (year < 1900) or (year > 2154):
+                    # 1900 + 255 would be the unspecified year
                     raise ValueError("invalid year")
 
             # extract the month and normalize
