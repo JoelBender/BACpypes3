@@ -474,3 +474,35 @@ async def test_segmented_requests_concurrent(clocked_test):
 
     for tr in list(sap.serverTransactions):
         tr.stop_timer()
+
+
+#
+#   Unexpected PDUs while the server is responding
+#
+
+
+async def test_await_response_segment_ack(clocked_test):
+    """
+    A SegmentAck from the client while the application is working on the
+    request is aborted to the client and to the application (135-2024
+    5.4.5.3 UnexpectedPDU_Received).
+    """
+    stack = TStack(clocked_test)
+
+    segment_ack = SegmentAckPDU(False, False, 1, 0, 1)
+    segment_ack.pduSource = PEER
+
+    state = stack.peer.start_state.send(read_request(1))
+    state = state.send(segment_ack).receive(
+        AbortPDU, **abort_to(PEER, 1, AbortReason.invalidApduInThisState)
+    )
+    state.success()
+    await stack.run()
+
+    assert len(stack.app.requests) == 2
+    abort = stack.app.requests[1]
+    assert isinstance(abort, AbortPDU)
+    assert abort.apduSrv
+    assert abort.apduInvokeID == 1
+    assert abort.apduAbortRejectReason == AbortReason.invalidApduInThisState
+    assert not stack.sap.serverTransactions

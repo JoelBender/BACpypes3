@@ -1623,6 +1623,16 @@ class ServerSSM(SSM):
             self.set_state(ABORTED)
             await self.request(apdu)
 
+        elif isinstance(apdu, SegmentAckPDU):
+            if _debug:
+                ServerSSM._debug("    - unexpected segment ack")
+
+            # 135-2024 5.4.5.3 UnexpectedPDU_Received, abort to the client
+            # and tell the application
+            abort = self.abort(AbortReason.invalidApduInThisState)
+            await self.response(abort)
+            await self.request(abort)
+
         else:
             raise RuntimeError("invalid APDU (6)")
 
