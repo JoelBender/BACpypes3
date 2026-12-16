@@ -21,9 +21,12 @@ from bacpypes3.apdu import (
     AbortReason,
     ComplexAckPDU,
     ConfirmedRequestPDU,
+    ErrorPDU,
     ReadPropertyACK,
     ReadPropertyRequest,
+    RejectPDU,
     SegmentAckPDU,
+    SimpleAckPDU,
     WritePropertyRequest,
 )
 from bacpypes3.app import DeviceInfoCache
@@ -924,3 +927,104 @@ async def test_segmented_confirmation_duplicates(clocked_test, scenario):
     assert len(stack.app.confirmations) == 1
     assert isinstance(stack.app.confirmations[0], ReadPropertyACK)
     assert not stack.sap.clientTransactions
+
+
+#
+#   PDUs that match no transaction
+#
+
+
+def no_transaction_pdu(kind: str):
+    """A PDU from the peer with invoke ID 7, which no transaction has."""
+    if kind == "segmented_complex_ack":
+        apdu = ComplexAckPDU(12, 7)
+        apdu.apduSeg = True
+        apdu.apduMor = True
+        apdu.apduSeq = 0
+        apdu.apduWin = 2
+        apdu.put_data(b"\x00" * 10)
+    elif kind == "complex_ack":
+        apdu = ComplexAckPDU(12, 7)
+        apdu.apduSeg = False
+        apdu.apduMor = False
+        apdu.put_data(b"\x00" * 10)
+    elif kind == "segment_ack_server":
+        apdu = SegmentAckPDU(False, True, 7, 0, 1)
+    elif kind == "segment_ack_client":
+        apdu = SegmentAckPDU(False, False, 7, 0, 1)
+    elif kind == "simple_ack":
+        apdu = SimpleAckPDU(15, 7)
+    elif kind == "error":
+        apdu = ErrorPDU(12, 7)
+    elif kind == "reject":
+        apdu = RejectPDU(7, 0)
+    elif kind == "abort_server":
+        apdu = AbortPDU(True, 7, AbortReason.other)
+    elif kind == "abort_client":
+        apdu = AbortPDU(False, 7, AbortReason.other)
+    else:
+        raise ValueError(kind)
+    apdu.pduSource = PEER
+    return apdu
+
+
+@pytest.mark.parametrize(
+    "kind, server",
+    [
+        # 135-2024 5.4.4.1 UnexpectedSegmentInfoReceived
+        ("segmented_complex_ack", False),
+        ("segment_ack_server", False),
+        # 135-2024 5.4.5.1 UnexpectedPDU_Received
+        ("segment_ack_client", True),
+    ],
+)
+async def test_no_transaction_aborted(clocked_test, kind, server):
+    """
+    A PDU that shows the peer has an active transaction this device does not
+    know about is aborted, so the peer stops retrying.
+    """
+    stack = TStack(clocked_test)
+
+    state = stack.peer.start_state.send(no_transaction_pdu(kind)).receive(
+        AbortPDU,
+        pduDestination=PEER,
+        apduSrv=server,
+        apduInvokeID=7,
+        apduAbortRejectReason=AbortReason.invalidApduInThisState,
+    )
+    state.timeout(0.1).success()
+    await stack.run()
+
+    assert not stack.app.requests
+    assert not stack.app.confirmations
+    assert not stack.sap.clientTransactions
+    assert not stack.sap.serverTransactions
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "complex_ack",
+        "simple_ack",
+        "error",
+        "reject",
+        "abort_server",
+        "abort_client",
+    ],
+)
+async def test_no_transaction_ignored(clocked_test, kind):
+    """
+    Other PDUs that match no transaction are dropped, nothing is sent and
+    the application is not told (135-2024 5.4.4.1 UnexpectedPDU_Received,
+    5.4.5.1 AbortPDU_Received).
+    """
+    stack = TStack(clocked_test)
+
+    state = stack.peer.start_state.send(no_transaction_pdu(kind))
+    state.timeout(0.1).success()
+    await stack.run()
+
+    assert not stack.app.requests
+    assert not stack.app.confirmations
+    assert not stack.sap.clientTransactions
+    assert not stack.sap.serverTransactions

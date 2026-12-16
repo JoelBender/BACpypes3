@@ -1883,6 +1883,21 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
         # now it can go
         await Client.request(self, pdu)
 
+    async def abort_no_transaction(self, apdu: APDU, server: bool) -> None:
+        """
+        Abort a PDU that shows the peer has an active transaction that does
+        not match one here, so the peer stops retrying (135-2024 5.4.4.1
+        UnexpectedSegmentInfoReceived and 5.4.5.1 UnexpectedPDU_Received).
+        """
+        if _debug:
+            ApplicationServiceAccessPoint._debug(
+                "abort_no_transaction %r %r", apdu, server
+            )
+
+        abort = AbortPDU(server, apdu.apduInvokeID, AbortReason.invalidApduInThisState)
+        abort.pduDestination = apdu.pduSource
+        await self.request(abort)
+
     async def confirmation(self, pdu: PDU) -> None:
         """
         Packets coming up the stack are PDUs.  First decode them as one
@@ -2008,6 +2023,9 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
                 ):
                     break
             else:
+                # a segment of a response means the server is still sending
+                if isinstance(apdu, ComplexAckPDU) and apdu.apduSeg:
+                    await self.abort_no_transaction(apdu, False)
                 return
 
             # send the packet on to the transaction
@@ -2039,7 +2057,7 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
                 await tr.indication(apdu)
 
         elif isinstance(apdu, SegmentAckPDU):
-            # find the transaction being aborted
+            # find the transaction being acked
             if apdu.apduSrv:
                 for tr in self.clientTransactions:
                     if (apdu.apduInvokeID == tr.invokeID) and (
@@ -2047,6 +2065,7 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
                     ):
                         break
                 else:
+                    await self.abort_no_transaction(apdu, False)
                     return
 
                 # send the packet on to the transaction
@@ -2058,6 +2077,7 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
                     ):
                         break
                 else:
+                    await self.abort_no_transaction(apdu, True)
                     return
 
                 # send the packet on to the transaction
