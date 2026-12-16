@@ -1628,7 +1628,19 @@ class ServerSSM(SSM):
             ServerSSM._debug("await_response %r", apdu)
 
         if isinstance(apdu, ConfirmedRequestPDU):
-            if _debug:
+            # 135-2024 5.4.5.3 DuplicateSegmentReceived, ack it again, the
+            # client may have lost the final segment ack
+            if apdu.apduSeg and (self.lastSequenceNumber is not None):
+                if _debug:
+                    ServerSSM._debug("    - duplicate segment")
+                segack = SegmentAckPDU(
+                    0, 1, self.invokeID, self.lastSequenceNumber, self.actualWindowSize
+                )
+                await self.response(segack)
+
+            # 135-2024 5.4.5.3 DuplicateRequestReceived, discard it, a segment
+            # of a request that was not segmented is discarded too
+            elif _debug:
                 ServerSSM._debug("    - client is trying this request again")
 
         elif isinstance(apdu, AbortPDU):

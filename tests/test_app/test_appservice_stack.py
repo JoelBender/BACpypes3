@@ -728,3 +728,56 @@ async def test_await_response_timeout_override(clocked_test):
 
     assert len(stack.app.requests) == 2
     assert not stack.sap.serverTransactions
+
+
+#
+#   Duplicates while the application is working on the request
+#
+
+
+@pytest.mark.parametrize("seq", [MAX_SEGMENTS_ACCEPTED - 1, 3])
+async def test_await_response_duplicate_segment(clocked_test, seq):
+    """
+    A segment of the request that arrives again after the whole request has
+    been received, for example because the client lost the final SegmentAck,
+    is acked again with the last sequence number and not passed to the
+    application (135-2024 5.4.5.3 DuplicateSegmentReceived).
+    """
+    stack = TStack(clocked_test)
+
+    state = send_segments(stack.peer.start_state, MAX_SEGMENTS_ACCEPTED, last=True)
+    state = state.send(
+        write_segment(1, seq, more=(seq != MAX_SEGMENTS_ACCEPTED - 1))
+    ).receive(
+        SegmentAckPDU,
+        pduDestination=PEER,
+        apduNak=False,
+        apduSrv=True,
+        apduInvokeID=1,
+        apduSeq=MAX_SEGMENTS_ACCEPTED - 1,
+        apduWin=2,
+    )
+    state.timeout(0.1).success()
+    await stack.run()
+
+    assert len(stack.app.requests) == 1
+    assert stack.transactions_with(PEER) == 1
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+async def test_await_response_duplicate_unsegmented(clocked_test, segmented):
+    """
+    After an unsegmented request a retry is discarded (135-2024 5.4.5.3
+    DuplicateRequestReceived).  A segment with the same invoke ID has no
+    last sequence number to ack, it is discarded too.
+    """
+    stack = TStack(clocked_test)
+
+    retry = write_segment(1, 0) if segmented else read_request(1)
+
+    state = stack.peer.start_state.send(read_request(1)).send(retry)
+    state.timeout(0.1).success()
+    await stack.run()
+
+    assert len(stack.app.requests) == 1
+    assert stack.transactions_with(PEER) == 1
