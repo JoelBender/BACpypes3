@@ -6,6 +6,9 @@ A device accepts at most Max_Segments_Accepted segments of a segmented
 request (server) or segmented ComplexAck (client), and at most that many
 APDUs of Max_APDU_Length_Accepted of data.  Without a limit the reassembly
 buffer grows for as long as the peer keeps sending segments.
+
+Reassembly also only starts with segment zero and, for a server, with a
+proposed window size in the range 1 to 127 (Clause 5.4.5.1, 5.4.4.2).
 """
 
 from __future__ import annotations
@@ -58,7 +61,9 @@ def make_sap(max_segments_accepted):
     return sap
 
 
-def request_segment(seq: int, more: bool, data: bytes = SEGMENT) -> ConfirmedRequestPDU:
+def request_segment(
+    seq: int, more: bool, data: bytes = SEGMENT, window: int = 4
+) -> ConfirmedRequestPDU:
     apdu = ConfirmedRequestPDU(15, 5)  # writeProperty
     apdu.apduSeg = True
     apdu.apduMor = more
@@ -66,7 +71,7 @@ def request_segment(seq: int, more: bool, data: bytes = SEGMENT) -> ConfirmedReq
     apdu.apduMaxSegs = 7  # more than 64 segments
     apdu.apduMaxResp = 5
     apdu.apduSeq = seq
-    apdu.apduWin = 4
+    apdu.apduWin = window
     apdu.put_data(data)
     return apdu
 
@@ -262,6 +267,78 @@ async def test_client_aborts_on_first_segment_too_large(entry_state):
         assert ssm.state == ABORTED
         assert [type(apdu) for apdu in sent(sap.request)] == [AbortPDU]
         assert sent(sap.request)[0].apduAbortRejectReason == AbortReason.bufferOverflow
+        assert ssm.segmentAPDU is None
+        assert [type(apdu) for apdu in sent(sap.sap_response)] == [AbortPDU]
+    finally:
+        ssm.stop_timer()
+
+
+@pytest.mark.parametrize("seq", [1, 17, 255])
+async def test_server_aborts_on_first_segment_not_zero(seq):
+    """
+    A segment of a request that is not being reassembled, for example one
+    that follows an abort, does not start a new reassembly.
+    """
+    sap = make_sap(16)
+    ssm = ServerSSM(sap, Address("1.2.3.4"))
+    try:
+        await ssm.indication(request_segment(seq, True))
+
+        assert ssm.state == ABORTED
+        assert [type(apdu) for apdu in sent(sap.request)] == [AbortPDU]
+        abort = sent(sap.request)[0]
+        assert abort.apduAbortRejectReason == AbortReason.invalidApduInThisState
+        assert abort.apduSrv
+        assert ssm.segmentAPDU is None
+        sap.sap_request.assert_not_awaited()
+    finally:
+        ssm.stop_timer()
+
+
+@pytest.mark.parametrize("window", [0, 128, 255])
+async def test_server_aborts_on_window_size_out_of_range(window):
+    sap = make_sap(16)
+    ssm = ServerSSM(sap, Address("1.2.3.4"))
+    try:
+        await ssm.indication(request_segment(0, True, window=window))
+
+        assert ssm.state == ABORTED
+        assert [type(apdu) for apdu in sent(sap.request)] == [AbortPDU]
+        abort = sent(sap.request)[0]
+        assert abort.apduAbortRejectReason == AbortReason.windowSizeOutOfRange
+        assert abort.apduSrv
+        assert ssm.segmentAPDU is None
+        sap.sap_request.assert_not_awaited()
+    finally:
+        ssm.stop_timer()
+
+
+@pytest.mark.parametrize("window", [1, 127])
+async def test_server_accepts_window_size_in_range(window):
+    sap = make_sap(16)
+    ssm = ServerSSM(sap, Address("1.2.3.4"))
+    try:
+        await ssm.indication(request_segment(0, True, window=window))
+
+        assert ssm.state == SEGMENTED_REQUEST
+        assert [type(apdu) for apdu in sent(sap.request)] == [SegmentAckPDU]
+        assert 1 <= sent(sap.request)[0].apduWin <= window
+    finally:
+        ssm.stop_timer()
+
+
+@pytest.mark.parametrize("entry_state", CLIENT_ENTRY_STATES)
+@pytest.mark.parametrize("seq", [1, 17, 255])
+async def test_client_aborts_on_first_segment_not_zero(entry_state, seq):
+    sap, ssm = make_client_ssm(16, entry_state)
+    try:
+        await ssm.confirmation(ack_segment(seq, True))
+
+        assert ssm.state == ABORTED
+        assert [type(apdu) for apdu in sent(sap.request)] == [AbortPDU]
+        abort = sent(sap.request)[0]
+        assert abort.apduAbortRejectReason == AbortReason.invalidApduInThisState
+        assert not abort.apduSrv
         assert ssm.segmentAPDU is None
         assert [type(apdu) for apdu in sent(sap.sap_response)] == [AbortPDU]
     finally:

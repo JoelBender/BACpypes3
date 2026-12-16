@@ -770,6 +770,13 @@ class ClientSSM(SSM):
                 self.set_state(COMPLETED)
                 await self.response(apdu)
 
+            elif apdu.apduSeq != 0:
+                if _debug:
+                    ClientSSM._debug("    - first segment is not segment zero")
+                abort = self.abort(AbortReason.invalidApduInThisState)
+                await self.request(abort)  # send it to the device
+                await self.response(abort)  # send it to the application
+
             elif self.segment_limit_reached(apdu):
                 if _debug:
                     ClientSSM._debug("    - first segment too large")
@@ -1426,6 +1433,23 @@ class ServerSSM(SSM):
         ):
             abort = self.abort(AbortReason.segmentationNotSupported)
             await self.response(abort)
+            return
+
+        # a segmented request starts with segment zero, anything else is a
+        # segment of a request that is not (or no longer) being reassembled
+        if apdu.apduSeq != 0:
+            if _debug:
+                ServerSSM._debug("    - first segment is not segment zero")
+            abort = self.abort(AbortReason.invalidApduInThisState)
+            await self.response(abort)  # send it to the device
+            return
+
+        # the proposed window size must be in the range 1 to 127
+        if not (1 <= apdu.apduWin <= 127):
+            if _debug:
+                ServerSSM._debug("    - window size out of range")
+            abort = self.abort(AbortReason.windowSizeOutOfRange)
+            await self.response(abort)  # send it to the device
             return
 
         # more data than this device accepts
