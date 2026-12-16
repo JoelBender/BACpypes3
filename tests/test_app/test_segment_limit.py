@@ -343,3 +343,45 @@ async def test_client_aborts_on_first_segment_not_zero(entry_state, seq):
         assert [type(apdu) for apdu in sent(sap.sap_response)] == [AbortPDU]
     finally:
         ssm.stop_timer()
+
+
+@pytest.mark.parametrize(
+    "segmentation_supported",
+    [Segmentation.segmentedTransmit, Segmentation.noSegmentation],
+)
+async def test_client_aborts_on_segmented_ack_not_supported(segmentation_supported):
+    """
+    A client that can send a segmented request but not receive a segmented
+    response aborts a segmented ComplexAck (Clause 5.4.4.2).
+    """
+    sap, ssm = make_client_ssm(16, SEGMENTED_REQUEST)
+    ssm.segmentationSupported = segmentation_supported
+    try:
+        await ssm.confirmation(ack_segment(0, True))
+
+        assert ssm.state == ABORTED
+        assert [type(apdu) for apdu in sent(sap.request)] == [AbortPDU]
+        abort = sent(sap.request)[0]
+        assert abort.apduAbortRejectReason == AbortReason.invalidApduInThisState
+        assert not abort.apduSrv
+        assert ssm.segmentAPDU is None
+        assert [type(apdu) for apdu in sent(sap.sap_response)] == [AbortPDU]
+    finally:
+        ssm.stop_timer()
+
+
+async def test_client_accepts_unsegmented_ack_not_supported():
+    """Without segmented receive an unsegmented ComplexAck is still fine."""
+    sap, ssm = make_client_ssm(16, SEGMENTED_REQUEST)
+    ssm.segmentationSupported = Segmentation.segmentedTransmit
+    try:
+        ack = ComplexAckPDU(12, 5)
+        ack.apduSeg = False
+        ack.put_data(SEGMENT)
+        await ssm.confirmation(ack)
+
+        assert ssm.state == COMPLETED
+        assert not sent(sap.request)
+        assert [type(apdu) for apdu in sent(sap.sap_response)] == [ComplexAckPDU]
+    finally:
+        ssm.stop_timer()

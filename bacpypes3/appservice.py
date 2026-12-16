@@ -770,6 +770,18 @@ class ClientSSM(SSM):
                 self.set_state(COMPLETED)
                 await self.response(apdu)
 
+            elif self.segmentationSupported not in (
+                Segmentation.segmentedReceive,
+                Segmentation.segmentedBoth,
+            ):
+                if _debug:
+                    ClientSSM._debug(
+                        "    - local device can't receive segmented messages"
+                    )
+                abort = self.abort(AbortReason.invalidApduInThisState)
+                await self.request(abort)  # send it to the device
+                await self.response(abort)  # send it to the application
+
             elif apdu.apduSeq != 0:
                 if _debug:
                     ClientSSM._debug("    - first segment is not segment zero")
