@@ -992,11 +992,11 @@ class ClientSSM(SSM):
                 await self.request(abort)  # send it to the device
                 await self.response(abort)  # send it to the application
 
+        # 135-2024 5.4.4.3 SegmentACK_Received, discard it as a duplicate,
+        # the RequestTimer keeps running
         elif apdu.apduType == SegmentAckPDU.pduType:
             if _debug:
-                ClientSSM._debug("    - segment ack(!?)")
-
-            self.restart_timer(self.segmentTimeout)
+                ClientSSM._debug("    - duplicate segment ack")
 
         else:
             raise RuntimeError("invalid APDU (3)")

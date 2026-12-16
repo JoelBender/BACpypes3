@@ -1028,3 +1028,41 @@ async def test_no_transaction_ignored(clocked_test, kind):
     assert not stack.app.confirmations
     assert not stack.sap.clientTransactions
     assert not stack.sap.serverTransactions
+
+
+#
+#   A stray SegmentAck while the client waits for the response
+#
+
+
+async def test_await_confirmation_segment_ack(clocked_test):
+    """
+    A SegmentAck from the server while the client waits for the response to
+    an unsegmented request is discarded, it does not cut the wait from
+    APDU_Timeout to APDU_Segment_Timeout (135-2024 5.4.4.3
+    SegmentACK_Received).
+    """
+    stack = TStack(clocked_test)
+    assert stack.sap.device_object.apduTimeout == 3000
+    assert stack.sap.device_object.apduSegmentTimeout == 1000
+
+    request = ReadPropertyRequest(
+        objectIdentifier=("device", 1), propertyIdentifier="objectName"
+    )
+    request.pduDestination = PEER
+    request.apduInvokeID = 1
+
+    segment_ack = SegmentAckPDU(False, True, 1, 0, 1)
+    segment_ack.pduSource = PEER
+
+    state = stack.peer.start_state.receive(ConfirmedRequestPDU, apduInvokeID=1)
+    state = state.timeout(0.5).send(segment_ack)
+    state = state.timeout(2.4).receive(ConfirmedRequestPDU, apduInvokeID=1)
+    state.success()
+
+    asyncio.ensure_future(stack.app.request(request))
+    await stack.run(3.2)
+
+    assert not stack.app.confirmations
+    for tr in list(stack.sap.clientTransactions):
+        tr.stop_timer()
