@@ -90,6 +90,7 @@ class SSM(DebugContents):
         "sentAllSegments",
         "lastSequenceNumber",
         "initialSequenceNumber",
+        "initialSegment",
         "actualWindowSize",
         "duplicateCount",
     )
@@ -134,6 +135,7 @@ class SSM(DebugContents):
         self.sentAllSegments = None
         self.lastSequenceNumber = None
         self.initialSequenceNumber = None
+        self.initialSegment = 0  # index of the segment at InitialSequenceNumber
         self.actualWindowSize = None
         self.duplicateCount = 0  # duplicate segments in this window
 
@@ -443,17 +445,20 @@ class SSM(DebugContents):
             self.actualWindowSize,
         )
 
-    async def fill_window(self, seqNum: int) -> None:
-        """This function sends all of the packets necessary to fill
-        out the segmentation window."""
+    async def fill_window(self, first_segment: int) -> None:
+        """
+        This function sends all of the packets necessary to fill out the
+        segmentation window, 135-2024 5.4.2.3 FillWindow.  The window starts
+        at the segment index, not the sequence number, which wraps at 256.
+        """
         if _debug:
-            SSM._debug("fill_window %r", seqNum)
+            SSM._debug("fill_window %r", first_segment)
         if _debug:
             SSM._debug("    - actualWindowSize: %r", self.actualWindowSize)
         assert self.actualWindowSize
 
         for ix in range(self.actualWindowSize):
-            apdu = self.get_segment(seqNum + ix)
+            apdu = self.get_segment(first_segment + ix)
 
             # now continue downstream
             await self.ssmSAP.request(apdu)
@@ -654,6 +659,7 @@ class ClientSSM(SSM):
             self.retryCount = 0
             self.segmentRetryCount = 0
             self.initialSequenceNumber = 0
+            self.initialSegment = 0
             self.actualWindowSize = 1  # 135-2024 5.4.4.1 SendConfirmedSegmented
             self.set_state(SEGMENTED_REQUEST, self.segmentTimeout)
 
@@ -779,11 +785,15 @@ class ClientSSM(SSM):
                 if _debug:
                     ClientSSM._debug("    - more segments to send")
 
-                # 135-2024 5.4.4.2 NewACK_Received
+                # 135-2024 5.4.4.2 NewACK_Received, the window moves past
+                # the acked segment
+                self.initialSegment += (
+                    apdu.apduSeq + 1 - self.initialSequenceNumber
+                ) % 256
                 self.initialSequenceNumber = (apdu.apduSeq + 1) % 256
                 self.actualWindowSize = apdu.apduWin
                 self.segmentRetryCount = 0
-                await self.fill_window(self.initialSequenceNumber)
+                await self.fill_window(self.initialSegment)
                 self.restart_timer(self.segmentTimeout)
 
         # simple ack
@@ -916,10 +926,8 @@ class ClientSSM(SSM):
             self.segmentRetryCount += 1
             self.start_timer(self.segmentTimeout)
 
-            if self.initialSequenceNumber == 0:
-                await self.request(self.get_segment(0))
-            else:
-                await self.fill_window(self.initialSequenceNumber)
+            # 135-2024 5.4.4.2 Timeout
+            await self.fill_window(self.initialSegment)
         else:
             if _debug:
                 ClientSSM._debug("    - abort, no response from the device")
@@ -1380,6 +1388,7 @@ class ServerSSM(SSM):
             # initialize the state, 135-2024 5.4.5.3 SendSegmentedComplexACK
             self.segmentRetryCount = 0
             self.initialSequenceNumber = 0
+            self.initialSegment = 0
             self.actualWindowSize = 1
 
             # send out the first segment (or the whole thing)
@@ -1763,11 +1772,15 @@ class ServerSSM(SSM):
                 if _debug:
                     ServerSSM._debug("    - more segments to send")
 
-                # 135-2024 5.4.5.4 NewACK_Received
+                # 135-2024 5.4.5.4 NewACK_Received, the window moves past
+                # the acked segment
+                self.initialSegment += (
+                    apdu.apduSeq + 1 - self.initialSequenceNumber
+                ) % 256
                 self.initialSequenceNumber = (apdu.apduSeq + 1) % 256
                 self.actualWindowSize = apdu.apduWin
                 self.segmentRetryCount = 0
-                await self.fill_window(self.initialSequenceNumber)
+                await self.fill_window(self.initialSegment)
                 self.restart_timer(self.segmentTimeout)
 
         # 135-2024 5.4.5.4 AbortPDU_Received, tell the application
@@ -1797,14 +1810,8 @@ class ServerSSM(SSM):
             self.segmentRetryCount += 1
             self.start_timer(self.segmentTimeout)
 
-            # if the client has not acknowledged the first segment yet the
-            # window size has not been negotiated, so fill_window() would
-            # assert.  Mirror the client-side segmented_request_timeout() and
-            # resend the first segment until a SegmentAck sets the window size.
-            if self.actualWindowSize is None:
-                await self.response(self.get_segment(0))
-            else:
-                await self.fill_window(self.initialSequenceNumber)
+            # 135-2024 5.4.5.4 Timeout
+            await self.fill_window(self.initialSegment)
         else:
             # give up
             self.set_state(ABORTED)

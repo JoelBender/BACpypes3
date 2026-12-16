@@ -12,6 +12,7 @@ without answering, so the server transactions stay open.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 
 import pytest
 
@@ -518,9 +519,9 @@ async def test_await_response_segment_ack(clocked_test):
 class TAnsweringApplication(TApplication):
     """Answers ReadProperty requests with an ack that has to be segmented."""
 
-    def __init__(self, size: int = 3000) -> None:
+    def __init__(self, size: int = 3000, data: bytes | None = None) -> None:
         TApplication.__init__(self)
-        self.size = size
+        self.data = b"\x00" * size if data is None else data
 
     async def indication(self, apdu) -> None:
         await super().indication(apdu)
@@ -528,7 +529,7 @@ class TAnsweringApplication(TApplication):
             ack = ReadPropertyACK(
                 objectIdentifier=apdu.objectIdentifier,
                 propertyIdentifier=apdu.propertyIdentifier,
-                propertyValue=Any(OctetString(b"\x00" * self.size)),
+                propertyValue=Any(OctetString(self.data)),
                 context=apdu,
             )
             await self.response(ack)
@@ -1371,6 +1372,120 @@ async def test_segmented_request_proposed_window(clocked_test):
 
     asyncio.ensure_future(stack.app.request(write_to_peer(8000)))
     await stack.run()
+
+    for tr in list(stack.sap.clientTransactions):
+        tr.stop_timer()
+
+
+#
+#   Messages longer than 256 segments
+#
+
+
+def unique_data(size: int) -> bytes:
+    """Data where no two segments are the same."""
+    blocks = (hashlib.sha256(i.to_bytes(4, "big")).digest() for i in range(size))
+    return b"".join(blocks)[:size]
+
+
+class TSegmentReceiver(Server):
+    """
+    Sits below the access point and receives the segments it sends, acking
+    the first one and then every window of two and the last one.  Segments
+    out of order are ignored, the sender's Tseg retransmit recovers.
+    """
+
+    def __init__(self, segment_type, server: bool, limit: int) -> None:
+        Server.__init__(self)
+        self.segment_type = segment_type
+        self.server = server
+        self.limit = limit
+        self.data = []
+        self.since_ack = 0
+        self.done = False
+
+    async def indication(self, pdu) -> None:
+        apdu = APDU.decode(pdu)
+        if not (isinstance(apdu, self.segment_type) and apdu.apduSeg):
+            return
+        if self.done or (len(self.data) >= self.limit):
+            return
+        if apdu.apduSeq != len(self.data) % 256:
+            return
+
+        self.data.append(apdu.pduData)
+        self.since_ack += 1
+        if (len(self.data) == 1) or (self.since_ack == 2) or (not apdu.apduMor):
+            self.since_ack = 0
+            self.done = not apdu.apduMor
+
+            ack = SegmentAckPDU(False, self.server, apdu.apduInvokeID, apdu.apduSeq, 2)
+            ack.pduSource = PEER
+            asyncio.ensure_future(self.response(ack.encode()))
+
+
+async def test_segmented_response_more_than_256_segments(clocked_test):
+    """
+    A segmented response longer than 256 segments is sent in order, the
+    sequence number wraps but the segment does not start over (135-2024
+    5.4.2.3 FillWindow, 'sequence-number' modulo 256).
+    """
+    stack = TStack(clocked_test)
+    data = unique_data(300 * 45)  # 50 octet segments carry 45 octets
+    stack.app = TAnsweringApplication(data=data)
+    stack.sap.serviceElement = None
+    bind(stack.app, stack.sap)
+
+    receiver = TSegmentReceiver(ComplexAckPDU, server=False, limit=400)
+    bind(stack.sap, receiver)
+
+    request = read_request(1)
+    request.apduMaxSegs = 7  # more than 64
+    request.apduMaxResp = 0  # 50 octets
+    await stack.sap.confirmation(request.encode())
+    await clocked_test.advance(0.5)
+
+    expected = (
+        ReadPropertyACK(
+            objectIdentifier=("device", 999),
+            propertyIdentifier="objectName",
+            propertyValue=Any(OctetString(data)),
+        )
+        .encode()
+        .pduData
+    )
+    assert len(receiver.data) > 256
+    assert receiver.done
+    assert b"".join(receiver.data) == expected
+    assert not stack.sap.serverTransactions
+
+
+async def test_segmented_request_more_than_256_segments(clocked_test):
+    """
+    A segmented request longer than 256 segments is sent in order, the
+    sequence number wraps but the segment does not start over.
+    """
+    stack = TStack(clocked_test)
+    data = unique_data(300 * 1470)
+
+    receiver = TSegmentReceiver(ConfirmedRequestPDU, server=True, limit=400)
+    bind(stack.sap, receiver)
+
+    request = WritePropertyRequest(
+        objectIdentifier=("analogValue", 1),
+        propertyIdentifier="description",
+        propertyValue=Any(OctetString(data)),
+    )
+    request.pduDestination = PEER
+    request.apduInvokeID = 1
+    expected = request.encode().pduData
+
+    asyncio.ensure_future(stack.app.request(request))
+    await clocked_test.advance(0.5)
+
+    assert len(receiver.data) > 256
+    assert receiver.done
+    assert b"".join(receiver.data) == expected
 
     for tr in list(stack.sap.clientTransactions):
         tr.stop_timer()
