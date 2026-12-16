@@ -15,7 +15,7 @@ from typing import (
 
 from .debugging import ModuleLogger, DebugContents, bacpypes_debugging
 from .comm import Client, ServiceAccessPoint
-from .errors import CommuncationError
+from .errors import CommuncationError, RejectException
 
 from .pdu import Address, PDU
 from .basetypes import Segmentation
@@ -33,9 +33,11 @@ from .apdu import (
     Error,
     ErrorPDU,
     RejectPDU,
+    RejectReason,
     SegmentAckPDU,
     SimpleAckPDU,
     UnconfirmedRequestPDU,
+    confirmed_request_types,
 )
 
 # some debugging
@@ -1224,11 +1226,18 @@ class ServerSSM(SSM):
             except Exception as err:
                 if _debug:
                     ServerSSM._debug("    - decoding error: %r", err)
-                # send an abort back to the client
-                abort = AbortPDU(reason=AbortReason.other)
-                abort.pduSource = self.pdu_address
-                abort.pduDestination = None
-                await self.ssmSAP.sap_request(abort)
+
+                # 135-2024 18.9, a request that cannot be decoded is rejected
+                # to the client and the application never sees it
+                if isinstance(err, RejectException):
+                    reason = err.rejectReason
+                elif apdu.apduService not in confirmed_request_types:
+                    reason = RejectReason.unrecognizedService
+                else:
+                    reason = RejectReason.invalidTag
+
+                self.set_state(COMPLETED)
+                await self.response(RejectPDU(self.invokeID, reason))
                 return
             if _debug:
                 ServerSSM._debug("    - apdu: %r", apdu)

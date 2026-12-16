@@ -20,6 +20,7 @@ import pytest
 from bacpypes3.apdu import (
     AbortPDU,
     AbortReason,
+    APCISequence,
     ComplexAckPDU,
     ConfirmedRequestPDU,
     SegmentAckPDU,
@@ -76,6 +77,15 @@ def request_segment(
     return apdu
 
 
+@pytest.fixture
+def decodes(monkeypatch):
+    """
+    The filler segments are not service data, a request that does not decode
+    is rejected, so pass the reassembled request to the application as is.
+    """
+    monkeypatch.setattr(APCISequence, "decode", staticmethod(lambda apdu: apdu))
+
+
 def sent(mock):
     return [call.args[0] for call in mock.await_args_list]
 
@@ -85,7 +95,7 @@ def aborts_sent(mock):
 
 
 @pytest.mark.parametrize("max_segments_accepted", [2, 16])
-async def test_server_accepts_max_segments(max_segments_accepted):
+async def test_server_accepts_max_segments(max_segments_accepted, decodes):
     sap = make_sap(max_segments_accepted)
     ssm = ServerSSM(sap, Address("1.2.3.4"))
     try:
@@ -118,7 +128,7 @@ async def test_server_aborts_on_too_many_segments(max_segments_accepted):
         ssm.stop_timer()
 
 
-async def test_server_accepts_large_segments_that_fit():
+async def test_server_accepts_large_segments_that_fit(decodes):
     """
     A client that does not know the APDU size this device accepts may send
     larger segments, that is fine while the whole message fits.

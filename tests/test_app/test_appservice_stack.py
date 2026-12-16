@@ -27,6 +27,7 @@ from bacpypes3.apdu import (
     ReadPropertyACK,
     ReadPropertyRequest,
     RejectPDU,
+    RejectReason,
     SegmentAckPDU,
     SimpleAckPDU,
     WritePropertyRequest,
@@ -1631,6 +1632,82 @@ async def test_confirmed_broadcast(clocked_test, destination, segmented):
     request.pduDestination = destination
 
     stack.peer.start_state.send(request).timeout(0.1).success()
+    await stack.run()
+
+    assert not stack.app.requests
+    assert not stack.sap.serverTransactions
+
+
+#
+#   Requests that cannot be decoded are rejected
+#
+
+
+def malformed_request(service: int, data: bytes) -> ConfirmedRequestPDU:
+    """An unsegmented confirmed request with the given service data."""
+    apdu = ConfirmedRequestPDU(service, 1)
+    apdu.pduSource = PEER
+    apdu.apduSeg = False
+    apdu.apduMor = False
+    apdu.apduSA = True
+    apdu.apduMaxSegs = 4
+    apdu.apduMaxResp = 5
+    apdu.put_data(data)
+    return apdu
+
+
+@pytest.mark.parametrize(
+    "service, data, reason",
+    [
+        # 135.1 13.4.3, the tag runs past the end of the data
+        (12, bytes.fromhex("0c0200"), RejectReason.invalidTag),
+        # 135.1 13.4.4, the property identifier is missing, INVALID_TAG is
+        # one of the reasons the test accepts
+        (12, bytes.fromhex("0c02000001"), RejectReason.invalidTag),
+        # a service the device does not know
+        (255, b"", RejectReason.unrecognizedService),
+    ],
+    ids=["invalid-tag", "missing-parameter", "unrecognized-service"],
+)
+async def test_malformed_request_rejected(clocked_test, service, data, reason):
+    """
+    A confirmed request that cannot be decoded is rejected to the client
+    and the application never sees it (135-2024 18.9, 135.1 13.4).
+    """
+    stack = TStack(clocked_test)
+
+    state = stack.peer.start_state.send(malformed_request(service, data))
+    state = state.receive(
+        RejectPDU,
+        pduDestination=PEER,
+        apduInvokeID=1,
+        apduAbortRejectReason=reason,
+    )
+    state.timeout(0.1).success()
+    await stack.run()
+
+    assert not stack.app.requests
+    assert not stack.sap.serverTransactions
+
+
+async def test_malformed_segmented_request_rejected(clocked_test):
+    """
+    A segmented request whose service data cannot be decoded once all of
+    the segments have arrived is rejected to the client.
+    """
+    stack = TStack(clocked_test)
+
+    state = stack.peer.start_state.send(write_segment(1, 0, data=b"\x0c\x02"))
+    state = state.receive(SegmentAckPDU, apduSrv=True, apduSeq=0)
+    state = state.send(write_segment(1, 1, more=False, data=b"\x00"))
+    state = state.receive(SegmentAckPDU, apduSrv=True, apduSeq=1)
+    state = state.receive(
+        RejectPDU,
+        pduDestination=PEER,
+        apduInvokeID=1,
+        apduAbortRejectReason=RejectReason.invalidTag,
+    )
+    state.timeout(0.1).success()
     await stack.run()
 
     assert not stack.app.requests
