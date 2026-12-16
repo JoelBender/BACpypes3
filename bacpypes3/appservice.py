@@ -1388,13 +1388,14 @@ class ServerSSM(SSM):
                     return
 
                 # make sure we dont exceed the number of segments in our response
-                # that the client said it was willing to accept in the request
+                # that the client said it was willing to accept in the request,
+                # 135-2024 5.4.5.3 CannotSendSegmentedComplexACK case (c)
                 if (self.maxSegmentsAccepted is not None) and (
                     self.segmentCount > self.maxSegmentsAccepted
                 ):
                     if _debug:
                         ServerSSM._debug("    - client can't receive enough segments")
-                    abort = self.abort(AbortReason.apduTooLong)
+                    abort = self.abort(AbortReason.bufferOverflow)
                     await self.response(abort)
                     return
 

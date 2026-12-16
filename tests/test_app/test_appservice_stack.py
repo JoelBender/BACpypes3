@@ -1712,3 +1712,31 @@ async def test_malformed_segmented_request_rejected(clocked_test):
 
     assert not stack.app.requests
     assert not stack.sap.serverTransactions
+
+
+#
+#   The client accepts too few segments
+#
+
+
+async def test_segmented_response_too_many_segments(clocked_test):
+    """
+    A response that needs more segments than the client's max-segments-accepted
+    is aborted to the client with BUFFER_OVERFLOW (135-2024 5.4.5.3
+    CannotSendSegmentedComplexACK case (c), 135.1 13.1.12.3 step 4).
+    """
+    stack = TStack(clocked_test)
+    stack.app = TAnsweringApplication(5000)
+    stack.sap.serviceElement = None
+    bind(stack.app, stack.sap)
+
+    request = read_request(1)
+    request.apduMaxSegs = 1  # two segments
+
+    state = stack.peer.start_state.send(request)
+    state = state.receive(AbortPDU, **abort_to(PEER, 1, AbortReason.bufferOverflow))
+    state.timeout(0.1).success()
+    await stack.run()
+
+    assert len(stack.app.requests) == 1
+    assert not stack.sap.serverTransactions
