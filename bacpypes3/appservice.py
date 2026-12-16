@@ -155,7 +155,9 @@ class SSM(DebugContents):
 
         # the number of segments this device accepts when it receives a
         # segmented message, kept separately because a server replaces
-        # maxSegmentsAccepted with the value from the request
+        # maxSegmentsAccepted with the value from the request.  A value
+        # above 64 goes out in a request as "greater than 64" (Clause
+        # 20.1.2.4), a server that sends more than this value is aborted.
         self.localMaxSegmentsAccepted = self.maxSegmentsAccepted
         self.segmentsReceived = 0
         self.maxApduLengthAccepted = getattr(
@@ -1755,6 +1757,15 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
         # layer to form a response and send it
         self.applicationTimeout = 3000
 
+        # the number of segmented requests that can be received at the same
+        # time, overall and from one client, each holds up to
+        # Max_Segments_Accepted APDUs.  The first segment of a new one beyond
+        # either limit is aborted with out-of-resources, None or 0 for no
+        # limit.  Unsegmented requests are not limited, they are one APDU
+        # and most are answered as soon as they arrive.
+        self.maxSegmentedRequests = 256
+        self.maxSegmentedRequestsPerPeer = 64
+
     @property
     def device_object(self):
         """
@@ -1840,13 +1851,44 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
 
         # confirmed requests need a ServerSSM
         if isinstance(apdu, ConfirmedRequestPDU):
-            # find duplicates of this request
+            # find duplicates of this request and count the transactions
+            # that are still receiving their request, overall and with this
+            # client, IDLE ones have not decided yet
+            receiving = peer_receiving = 0
             for tr in self.serverTransactions:
                 if (apdu.apduInvokeID == tr.invokeID) and (
                     apdu.pduSource == tr.pdu_address
                 ):
                     break
+                if tr.state in (IDLE, SEGMENTED_REQUEST):
+                    receiving += 1
+                    if apdu.pduSource == tr.pdu_address:
+                        peer_receiving += 1
             else:
+                # too many segmented requests, overall or from this client
+                if apdu.apduSeg and (
+                    (
+                        self.maxSegmentedRequests
+                        and receiving >= self.maxSegmentedRequests
+                    )
+                    or (
+                        self.maxSegmentedRequestsPerPeer
+                        and peer_receiving >= self.maxSegmentedRequestsPerPeer
+                    )
+                ):
+                    if _debug:
+                        ApplicationServiceAccessPoint._debug(
+                            "    - too many segmented requests: %r, %r",
+                            receiving,
+                            peer_receiving,
+                        )
+                    abort = AbortPDU(
+                        True, apdu.apduInvokeID, AbortReason.outOfResources
+                    )
+                    abort.pduDestination = apdu.pduSource
+                    await self.request(abort)
+                    return
+
                 # build a server transaction
                 tr = ServerSSM(self, apdu.pduSource)
 

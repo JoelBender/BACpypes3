@@ -1,0 +1,476 @@
+"""
+Test Application Service Stack
+------------------------------
+
+These tests drive a real ApplicationServiceAccessPoint with the state machine
+harness and the virtual clock.  The peer below it plays the network, it sends
+encoded APDUs up as if they came from clients and matches the decoded APDUs
+that come back down.  The application above it keeps the requests it gets
+without answering, so the server transactions stay open.
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from bacpypes3.apdu import (
+    APDU,
+    AbortPDU,
+    AbortReason,
+    ConfirmedRequestPDU,
+    ReadPropertyRequest,
+    SegmentAckPDU,
+    WritePropertyRequest,
+)
+from bacpypes3.app import DeviceInfoCache
+from bacpypes3.appservice import SEGMENTED_REQUEST, ApplicationServiceAccessPoint
+from bacpypes3.basetypes import Segmentation
+from bacpypes3.comm import ApplicationServiceElement, Server, bind
+from bacpypes3.constructeddata import Any
+from bacpypes3.local.device import DeviceObject
+from bacpypes3.pdu import Address
+from bacpypes3.primitivedata import OctetString
+
+from ..state_machine import ServerStateMachine
+
+PEER = Address("192.168.0.99")
+MAX_APDU_LENGTH = 1476
+MAX_SEGMENTS_ACCEPTED = 16
+
+
+class TPeer(ServerStateMachine):
+    """Sits below the access point and plays the network."""
+
+    async def send(self, apdu) -> None:
+        await self.response(apdu.encode())
+
+    async def indication(self, pdu) -> None:
+        await self.receive(APDU.decode(pdu))
+
+
+class TApplication(ApplicationServiceElement):
+    """Sits above the access point and keeps the requests."""
+
+    def __init__(self) -> None:
+        ApplicationServiceElement.__init__(self)
+        self.requests = []
+
+    async def indication(self, apdu) -> None:
+        self.requests.append(apdu)
+
+    async def confirmation(self, apdu) -> None:
+        pass
+
+
+class TStack:
+    def __init__(self, clocked_test) -> None:
+        self.clocked_test = clocked_test
+
+        device = DeviceObject(objectIdentifier=("device", 999), objectName="dut")
+        device.maxApduLengthAccepted = MAX_APDU_LENGTH
+        device.maxSegmentsAccepted = MAX_SEGMENTS_ACCEPTED
+
+        self.sap = ApplicationServiceAccessPoint(
+            device_object=device, device_info_cache=DeviceInfoCache()
+        )
+        self.app = TApplication()
+        self.peer = TPeer(name="peer")
+        bind(self.app, self.sap, self.peer)
+
+    async def run(self, time_limit: float = 0.5) -> None:
+        """
+        Run the peer for less than the application timeout, so requests the
+        application has not answered are still open afterwards.  Requests
+        waiting for segments are freed by the segment timeout (1 second),
+        tests that want that run longer.
+        """
+        await self.peer.run()
+        await self.clocked_test.advance(time_limit)
+        assert self.peer.is_success_state
+
+    def transactions_with(self, address: Address) -> int:
+        return sum(tr.pdu_address == address for tr in self.sap.serverTransactions)
+
+    def check_receiving(self, address: Address, count: int) -> None:
+        """From a call transition, the transactions still receiving."""
+        receiving = [
+            tr
+            for tr in self.sap.serverTransactions
+            if tr.pdu_address == address and tr.state == SEGMENTED_REQUEST
+        ]
+        assert len(receiving) == count
+
+
+# the service data of a WriteProperty request that takes all of the
+# segments the device accepts
+SEGMENT_SIZE = 1400
+WRITE_DATA = (
+    WritePropertyRequest(
+        objectIdentifier=("analogValue", 1),
+        propertyIdentifier="description",
+        propertyValue=Any(
+            OctetString(b"\x00" * (MAX_SEGMENTS_ACCEPTED * SEGMENT_SIZE - 20))
+        ),
+    )
+    .encode()
+    .pduData
+)
+
+
+def read_request(invoke_id: int, source: Address = PEER) -> ConfirmedRequestPDU:
+    """An unsegmented ReadProperty request."""
+    apdu = ReadPropertyRequest(
+        objectIdentifier=("device", 999), propertyIdentifier="objectName"
+    ).encode()
+    apdu.pduSource = source
+    apdu.apduInvokeID = invoke_id
+    apdu.apduSeg = False
+    apdu.apduMor = False
+    apdu.apduSA = True
+    apdu.apduMaxSegs = 4
+    apdu.apduMaxResp = 5
+    return apdu
+
+
+def write_segment(
+    invoke_id: int,
+    seq: int,
+    more: bool = True,
+    data: bytes | None = None,
+    source: Address = PEER,
+) -> ConfirmedRequestPDU:
+    """
+    One segment of the WriteProperty request, past the end of the request
+    data the segments are filled with zeros.
+    """
+    if data is None:
+        data = WRITE_DATA[seq * SEGMENT_SIZE : (seq + 1) * SEGMENT_SIZE]
+        data = data or b"\x00" * SEGMENT_SIZE
+
+    apdu = ConfirmedRequestPDU(15, invoke_id)  # writeProperty
+    apdu.pduSource = source
+    apdu.apduSeg = True
+    apdu.apduMor = more
+    apdu.apduSA = True
+    apdu.apduMaxSegs = 4
+    apdu.apduMaxResp = 5
+    apdu.apduSeq = seq
+    apdu.apduWin = 16
+    apdu.put_data(data)
+    return apdu
+
+
+def abort_to(source: Address, invoke_id: int, reason: AbortReason) -> dict:
+    """Match criteria for an abort from the server to the client."""
+    return {
+        "pduDestination": source,
+        "apduSrv": True,
+        "apduInvokeID": invoke_id,
+        "apduAbortRejectReason": reason,
+    }
+
+
+#
+#   Segmented requests
+#
+
+
+def send_segments(state, count: int, last: bool):
+    """
+    Send segments 0 to count - 1 of a request with invoke ID 1 and match the
+    segment acks.  The access point proposes a window of two, so it acks
+    segment zero and then every even segment, and always the last one.
+    """
+    for seq in range(count):
+        is_last = last and (seq == count - 1)
+        state = state.send(write_segment(1, seq, more=not is_last))
+        if (seq % 2 == 0) or is_last:
+            state = state.receive(SegmentAckPDU, apduSrv=True, apduSeq=seq)
+    return state
+
+
+async def test_segmented_request_within_limits(clocked_test):
+    """A client that stays within Max_Segments_Accepted is not affected."""
+    assert -(-len(WRITE_DATA) // SEGMENT_SIZE) == MAX_SEGMENTS_ACCEPTED
+    stack = TStack(clocked_test)
+
+    send_segments(stack.peer.start_state, MAX_SEGMENTS_ACCEPTED, last=True).success()
+    await stack.run()
+
+    # the application gets the whole request, waiting for an answer
+    assert len(stack.app.requests) == 1
+    request = stack.app.requests[0]
+    assert isinstance(request, WritePropertyRequest)
+    assert request.pduSource == PEER
+    assert stack.transactions_with(PEER) == 1
+
+
+async def test_segmented_request_too_many_segments(clocked_test):
+    """
+    One segment more than Max_Segments_Accepted is aborted with
+    buffer-overflow, a segment that follows does not start a new reassembly
+    and is aborted too, and nothing is left open.
+    """
+    stack = TStack(clocked_test)
+
+    state = send_segments(stack.peer.start_state, MAX_SEGMENTS_ACCEPTED, last=False)
+    state = state.send(write_segment(1, MAX_SEGMENTS_ACCEPTED)).receive(
+        AbortPDU, **abort_to(PEER, 1, AbortReason.bufferOverflow)
+    )
+    state = state.send(write_segment(1, MAX_SEGMENTS_ACCEPTED + 1)).receive(
+        AbortPDU, **abort_to(PEER, 1, AbortReason.invalidApduInThisState)
+    )
+    state.success()
+    await stack.run()
+
+    assert not stack.app.requests
+    assert not stack.sap.serverTransactions
+
+
+async def test_segmented_request_too_much_data(clocked_test):
+    """
+    Segments larger than Max_APDU_Length_Accepted are accepted until the
+    data would be more than Max_Segments_Accepted of them.
+    """
+    stack = TStack(clocked_test)
+    data = b"\x00" * (4 * MAX_APDU_LENGTH)
+
+    state = stack.peer.start_state
+    state = state.send(write_segment(1, 0, data=data)).receive(SegmentAckPDU, apduSeq=0)
+    state = state.send(write_segment(1, 1, data=data))
+    state = state.send(write_segment(1, 2, data=data)).receive(SegmentAckPDU, apduSeq=2)
+    state = state.send(write_segment(1, 3, data=data))
+    state = state.send(write_segment(1, 4, data=data)).receive(
+        AbortPDU, **abort_to(PEER, 1, AbortReason.bufferOverflow)
+    )
+    state.success()
+    await stack.run()
+
+    assert not stack.app.requests
+    assert not stack.sap.serverTransactions
+
+
+#
+#   Segmented request limits
+#
+
+
+def start_segmented(state, invoke_id: int, source: Address = PEER):
+    """Send segment zero of a request and match the segment ack."""
+    return state.send(write_segment(invoke_id, 0, source=source)).receive(
+        SegmentAckPDU, pduDestination=source, apduInvokeID=invoke_id, apduSeq=0
+    )
+
+
+def test_segmented_request_limit_defaults():
+    sap = ApplicationServiceAccessPoint()
+    assert sap.maxSegmentedRequests == 256
+    assert sap.maxSegmentedRequestsPerPeer == 64
+
+
+@pytest.mark.parametrize("limit", [1, 4, 64])
+async def test_segmented_requests_per_peer(clocked_test, limit):
+    """
+    A client can be sending at most maxSegmentedRequestsPerPeer segmented
+    requests, the first segment of the next one is aborted with
+    out-of-resources.  When the segment timer frees them there is room
+    again.
+    """
+    stack = TStack(clocked_test)
+    stack.sap.maxSegmentedRequestsPerPeer = limit
+
+    state = stack.peer.start_state
+    for invoke_id in range(limit):
+        state = start_segmented(state, invoke_id)
+    state = state.send(write_segment(limit, 0)).receive(
+        AbortPDU, **abort_to(PEER, limit, AbortReason.outOfResources)
+    )
+    state = state.call(stack.check_receiving, PEER, limit)
+
+    # the client stops sending, the segment timer frees them
+    state = state.timeout(1.5).call(stack.check_receiving, PEER, 0)
+    state = start_segmented(state, limit + 1)
+    state.success()
+    await stack.run(time_limit=2.0)
+
+
+async def test_segmented_requests_per_peer_unsegmented(clocked_test):
+    """Unsegmented requests are not limited."""
+    stack = TStack(clocked_test)
+    stack.sap.maxSegmentedRequestsPerPeer = 2
+
+    state = stack.peer.start_state
+    state = start_segmented(state, 0)
+    state = start_segmented(state, 1)
+    state = state.send(write_segment(2, 0)).receive(
+        AbortPDU, **abort_to(PEER, 2, AbortReason.outOfResources)
+    )
+
+    # nothing comes back for requests that are accepted
+    state = state.send(read_request(3)).send(read_request(4))
+    state.timeout(0.1).success()
+    await stack.run()
+
+    assert [type(apdu) for apdu in stack.app.requests] == [ReadPropertyRequest] * 2
+    assert stack.transactions_with(PEER) == 4
+
+
+async def test_segmented_requests_per_peer_received(clocked_test):
+    """
+    A segmented request that has been received completely and waits for the
+    application is no longer counted.
+    """
+    stack = TStack(clocked_test)
+    stack.sap.maxSegmentedRequestsPerPeer = 1
+
+    state = send_segments(stack.peer.start_state, MAX_SEGMENTS_ACCEPTED, last=True)
+    state = start_segmented(state, 2)
+    state.success()
+    await stack.run()
+
+    assert len(stack.app.requests) == 1
+    assert stack.transactions_with(PEER) == 2
+
+
+async def test_segmented_requests_per_peer_other_peer(clocked_test):
+    """The limit for one client does not affect another."""
+    stack = TStack(clocked_test)
+    stack.sap.maxSegmentedRequestsPerPeer = 2
+    other = Address("192.168.0.100")
+
+    state = stack.peer.start_state
+    state = start_segmented(state, 0)
+    state = start_segmented(state, 1)
+    state = state.send(write_segment(2, 0)).receive(
+        AbortPDU, **abort_to(PEER, 2, AbortReason.outOfResources)
+    )
+    state = start_segmented(state, 0, source=other)
+    state = start_segmented(state, 1, source=other)
+    state.call(stack.check_receiving, other, 2).success()
+    await stack.run()
+
+
+async def test_segmented_requests_per_peer_duplicate(clocked_test):
+    """
+    A retransmitted segment belongs to its open transaction, it is not a new
+    one and is not aborted when the client is at the limit.
+    """
+    stack = TStack(clocked_test)
+    stack.sap.maxSegmentedRequestsPerPeer = 2
+
+    state = stack.peer.start_state
+    state = start_segmented(state, 0)
+    state = start_segmented(state, 1)
+
+    # segment zero again is out of order, the transaction asks for segment one
+    state = state.send(write_segment(1, 0)).receive(
+        SegmentAckPDU, apduInvokeID=1, apduNak=True
+    )
+    state.call(stack.check_receiving, PEER, 2).success()
+    await stack.run()
+
+
+async def test_segmented_requests_total(clocked_test):
+    """
+    At most maxSegmentedRequests are being received from all clients
+    together, a new one beyond that is aborted, an unsegmented request is
+    not.
+    """
+    stack = TStack(clocked_test)
+    stack.sap.maxSegmentedRequests = 4
+    sources = [Address(f"192.168.0.{10 + i}") for i in range(5)]
+
+    state = stack.peer.start_state
+    for source in sources[:4]:
+        state = start_segmented(state, 0, source=source)
+    state = state.send(write_segment(0, 0, source=sources[4])).receive(
+        AbortPDU, **abort_to(sources[4], 0, AbortReason.outOfResources)
+    )
+    state = state.send(read_request(1, source=sources[4]))
+    state.timeout(0.1).success()
+    await stack.run()
+
+    assert len(stack.sap.serverTransactions) == 5
+    assert [apdu.pduSource for apdu in stack.app.requests] == [sources[4]]
+
+
+async def test_segmented_requests_per_peer_default(clocked_test):
+    """
+    With the default limit the memory one client can hold is bounded by the
+    limit times a whole reassembly.  The segment timer frees them when the
+    client stops sending.
+    """
+    stack = TStack(clocked_test)
+    limit = stack.sap.maxSegmentedRequestsPerPeer
+
+    state = stack.peer.start_state
+    for invoke_id in range(limit):
+        state = start_segmented(state, invoke_id)
+    state = state.send(write_segment(limit, 0)).receive(
+        AbortPDU, **abort_to(PEER, limit, AbortReason.outOfResources)
+    )
+    state.call(stack.check_receiving, PEER, limit).success()
+    await stack.run(time_limit=2.0)
+
+    assert not stack.sap.serverTransactions
+    assert not stack.app.requests
+
+
+@pytest.mark.parametrize("limit", [None, 0])
+async def test_segmented_requests_no_limit(clocked_test, limit):
+    stack = TStack(clocked_test)
+    stack.sap.maxSegmentedRequests = limit
+    stack.sap.maxSegmentedRequestsPerPeer = limit
+
+    state = stack.peer.start_state
+    for invoke_id in range(256):
+        state = start_segmented(state, invoke_id)
+    state.call(stack.check_receiving, PEER, 256).success()
+    await stack.run()
+
+
+class SlowDeviceInfoCache(DeviceInfoCache):
+    """A cache that has to look things up, so a new transaction waits."""
+
+    async def get_device_info(self, addr):
+        await asyncio.sleep(0.01)
+        return await super().get_device_info(addr)
+
+
+class TRecorder(Server):
+    """Sits below the access point and keeps what it sends."""
+
+    def __init__(self) -> None:
+        Server.__init__(self)
+        self.sent = []
+
+    async def indication(self, pdu) -> None:
+        self.sent.append(APDU.decode(pdu))
+
+
+async def test_segmented_requests_concurrent(clocked_test):
+    """
+    First segments that arrive together count while their transactions are
+    still deciding (IDLE), they are not all let through.
+    """
+    sap = ApplicationServiceAccessPoint(device_info_cache=SlowDeviceInfoCache())
+    sap.segmentationSupported = Segmentation.segmentedBoth
+    sap.maxSegmentsAccepted = MAX_SEGMENTS_ACCEPTED
+    sap.maxSegmentedRequestsPerPeer = 4
+    recorder = TRecorder()
+    bind(TApplication(), sap, recorder)
+
+    for invoke_id in range(6):
+        asyncio.ensure_future(sap.confirmation(write_segment(invoke_id, 0).encode()))
+    await clocked_test.advance(0.1)
+
+    acks = [apdu for apdu in recorder.sent if isinstance(apdu, SegmentAckPDU)]
+    aborts = [apdu for apdu in recorder.sent if isinstance(apdu, AbortPDU)]
+    assert sorted(apdu.apduInvokeID for apdu in acks) == [0, 1, 2, 3]
+    assert sorted(apdu.apduInvokeID for apdu in aborts) == [4, 5]
+    assert all(a.apduAbortRejectReason == AbortReason.outOfResources for a in aborts)
+
+    for tr in list(sap.serverTransactions):
+        tr.stop_timer()
