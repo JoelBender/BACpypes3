@@ -1685,6 +1685,14 @@ class ServerSSM(SSM):
             self.set_state(COMPLETED)
             await self.response(apdu)
 
+        # 135-2024 5.4.5.4 UnexpectedPDU_Received, abort to the client only
+        elif apdu.apduType == ConfirmedRequestPDU.pduType:
+            if _debug:
+                ServerSSM._debug("    - unexpected confirmed request")
+
+            abort = self.abort(AbortReason.invalidApduInThisState)
+            await self.response(abort)
+
         else:
             raise RuntimeError("invalid APDU (7)")
 

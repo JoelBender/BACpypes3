@@ -19,7 +19,9 @@ from bacpypes3.apdu import (
     APDU,
     AbortPDU,
     AbortReason,
+    ComplexAckPDU,
     ConfirmedRequestPDU,
+    ReadPropertyACK,
     ReadPropertyRequest,
     SegmentAckPDU,
     WritePropertyRequest,
@@ -505,4 +507,46 @@ async def test_await_response_segment_ack(clocked_test):
     assert abort.apduSrv
     assert abort.apduInvokeID == 1
     assert abort.apduAbortRejectReason == AbortReason.invalidApduInThisState
+    assert not stack.sap.serverTransactions
+
+
+class TAnsweringApplication(TApplication):
+    """Answers ReadProperty requests with an ack that has to be segmented."""
+
+    async def indication(self, apdu) -> None:
+        await super().indication(apdu)
+        if isinstance(apdu, ReadPropertyRequest):
+            ack = ReadPropertyACK(
+                objectIdentifier=apdu.objectIdentifier,
+                propertyIdentifier=apdu.propertyIdentifier,
+                propertyValue=Any(OctetString(b"\x00" * 3000)),
+                context=apdu,
+            )
+            await self.response(ack)
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+async def test_segmented_response_confirmed_request(clocked_test, segmented):
+    """
+    A request from the client while the server is sending a segmented
+    response is aborted to the client, the application is not told (135-2024
+    5.4.5.4 UnexpectedPDU_Received).  This differs from 135.1-2011 13.1.2
+    steps 5 and 6, which expect a retried request to be ignored.
+    """
+    stack = TStack(clocked_test)
+    stack.app = TAnsweringApplication()
+    stack.sap.serviceElement = None
+    bind(stack.app, stack.sap)
+
+    retry = write_segment(1, 0) if segmented else read_request(1)
+
+    state = stack.peer.start_state.send(read_request(1))
+    state = state.receive(ComplexAckPDU, apduSeg=True, apduMor=True, apduSeq=0)
+    state = state.send(retry).receive(
+        AbortPDU, **abort_to(PEER, 1, AbortReason.invalidApduInThisState)
+    )
+    state.success()
+    await stack.run()
+
+    assert len(stack.app.requests) == 1
     assert not stack.sap.serverTransactions
