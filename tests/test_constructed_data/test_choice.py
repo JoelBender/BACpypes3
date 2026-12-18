@@ -127,3 +127,14 @@ class TestThing000(unittest.TestCase):
 
         # encode and decode
         choice_endec(Thing000, j=4.5)
+
+    def test_repr(self):
+        if _debug:
+            TestThing000._debug("test_repr")
+
+        # the choice and its value are shown, not just the class (#115)
+        assert repr(Thing000(i=1)) == "<Thing000(i) 1>"
+        assert repr(Thing000(j=4.5)) == "<Thing000(j) 4.5>"
+
+        # no choice made yet
+        assert repr(Thing000()) == "<Thing000(?)>"
