@@ -4,11 +4,14 @@ Application Module
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from typing import Any as _Any
 from typing import Callable, Optional, Tuple, Union
 
 from ..apdu import (
+    AbortPDU,
+    AbortReason,
     ErrorRejectAbortNack,
     ReadPropertyACK,
     ReadPropertyMultipleACK,
@@ -39,17 +42,113 @@ from ..constructeddata import Any, Array, List, SequenceOf
 from ..debugging import ModuleLogger, bacpypes_debugging
 from ..errors import (
     ExecutionError,
+    InvalidTag,
     ObjectError,
     PropertyError,
 )
 from ..object import DeviceObject
 from ..pdu import Address
-from ..primitivedata import Atomic, Date, Null, ObjectIdentifier, Time, Unsigned
+from ..primitivedata import (
+    Atomic,
+    Date,
+    Null,
+    ObjectIdentifier,
+    TagClass,
+    Time,
+    Unsigned,
+)
 from ..vendor import VendorInfo, get_vendor_info
 
 # some debugging
 _debug = 0
 _log = ModuleLogger(globals())
+
+# object types 128 and above are proprietary
+_FIRST_PROPRIETARY_OBJECT_TYPE = 128
+
+
+def _native_value(property_value: Any) -> Optional[Atomic]:
+    """
+    Decode the contents of the Any using the datatype of its application
+    tag, ignoring the datatype the property is supposed to have.  Returns
+    None if the contents are not exactly one application tagged value
+    (e.g., it is a constructed value).
+    """
+    tag_list = list(property_value.tagList)
+
+    # strip off the opening and closing tags of a context encoded Any
+    if (
+        tag_list
+        and (tag_list[0].tag_class == TagClass.opening)
+        and (tag_list[-1].tag_class == TagClass.closing)
+    ):
+        tag_list = tag_list[1:-1]
+
+    if (len(tag_list) != 1) or (tag_list[0].tag_class != TagClass.application):
+        return None
+    return tag_list[0].app_to_object()
+
+
+@bacpypes_debugging
+def decode_property_value(
+    property_value: Any,
+    property_type: type,
+    object_identifier: ObjectIdentifier,
+    property_identifier: PropertyIdentifier,
+    property_array_index: Optional[int] = None,
+    null: bool = False,
+) -> _Any:
+    """
+    Cast the property value returned by a device out of the Any as the
+    datatype of the property.
+
+    If the device returned a value that does not match the datatype for a
+    proprietary object type (e.g., an object name that is not a character
+    string), decode it as the application tagged type that was actually
+    returned and log a warning.
+
+    Otherwise errors are raised with the same exception type, prefixed with
+    the object identifier, property identifier, and array index so the
+    problem value can be found, see issue #42.
+    """
+    if _debug:
+        decode_property_value._debug(
+            "decode_property_value %r %r %r %r",
+            property_type,
+            object_identifier,
+            property_identifier,
+            property_array_index,
+        )
+
+    try:
+        return property_value.cast_out(property_type, null=null)
+    except (ValueError, TypeError, InvalidTag) as err:
+        if _debug:
+            decode_property_value._debug("    - exception: %r", err)
+
+        # some proprietary objects return values of a different datatype
+        if isinstance(err, InvalidTag) and (
+            object_identifier[0] >= _FIRST_PROPRIETARY_OBJECT_TYPE
+        ):
+            value = _native_value(property_value)
+            if value is not None:
+                decode_property_value._warning(
+                    "%s %s: %s expected, got %s",
+                    object_identifier,
+                    property_identifier,
+                    property_type.__name__,
+                    value.__class__.__name__,
+                )
+                return value
+
+        # add the context to the message, keep the exception type
+        reference = f"{object_identifier} {property_identifier}"
+        if property_array_index is not None:
+            reference += f"[{property_array_index}]"
+        message = f"{reference}: {err.args[0]}" if err.args else reference
+        err.args = (message,) + err.args[1:]
+        raise
+
 
 #
 #   ReadProperty and WriteProperty Services
@@ -67,7 +166,7 @@ class ReadWritePropertyServices:
         self,
         address: Union[Address, str],
         objid: Union[ObjectIdentifier, str],
-        prop: Union[PropertyIdentifier, str],
+        prop: Union[PropertyIdentifier, int, str],
         array_index: Optional[int] = None,
     ) -> _Any:
         """
@@ -106,7 +205,13 @@ class ReadWritePropertyServices:
                 if array_index is not None:
                     raise ValueError("array index conflict")
                 array_index = property_reference.propertyArrayIndex
-        elif not isinstance(prop, PropertyIdentifier):
+        elif isinstance(prop, PropertyIdentifier):
+            pass
+        elif isinstance(prop, int):
+            # enumeration class attributes like PropertyIdentifier.presentValue
+            # are plain ints, translate them in the vendor context
+            prop = vendor_info.property_identifier(prop)
+        else:
             raise TypeError("prop")
 
         # create a request
@@ -164,8 +269,13 @@ class ReadWritePropertyServices:
 
         # cast it out of the Any
         # some devices return a Null https://github.com/JoelBender/BACpypes3/pull/101
-        property_value = response.propertyValue.cast_out(
-            property_type, null=issubclass(property_type, Atomic)
+        property_value = decode_property_value(
+            response.propertyValue,
+            property_type,
+            objid,
+            prop,
+            array_index,
+            null=issubclass(property_type, Atomic),
         )
         if _debug:
             ReadWritePropertyServices._debug(
@@ -174,11 +284,111 @@ class ReadWritePropertyServices:
 
         return property_value
 
+    async def read_object_list(
+        self,
+        address: Union[Address, str],
+        device_identifier: Union[ObjectIdentifier, str],
+        *,
+        concurrency: int = 4,
+    ) -> list[ObjectIdentifier]:
+        """
+        Read the object-list of a device and return it as a list of object
+        identifiers.
+
+        The whole array is read first.  If that is aborted because the
+        response is too big and cannot be segmented (buffer-overflow or
+        segmentation-not-supported) the length is read from element zero
+        and then each element is read individually, at most `concurrency`
+        requests at a time, and returned in order.  Any other error,
+        reject, or abort is raised.
+        """
+        if _debug:
+            ReadWritePropertyServices._debug(
+                "read_object_list %r %r %r", address, device_identifier, concurrency
+            )
+        if concurrency < 1:
+            raise ValueError("concurrency")
+
+        # parse the address if needed
+        if isinstance(address, str):
+            address = Address(address)
+        elif not isinstance(address, Address):
+            raise TypeError("address")
+
+        # parse the device identifier if needed
+        if isinstance(device_identifier, str):
+            vendor_info = await self.get_vendor_info(device_address=address)
+            device_identifier = await self.parse_object_identifier(
+                device_identifier, vendor_info=vendor_info
+            )
+        elif not isinstance(device_identifier, ObjectIdentifier):
+            raise TypeError("device_identifier")
+
+        object_list_property = PropertyIdentifier("object-list")
+
+        async def read_element(array_index: Optional[int] = None) -> _Any:
+            # read_property raises or returns an error/reject/abort, so
+            # make it always raise
+            value = await self.read_property(
+                address,
+                device_identifier,
+                object_list_property,
+                array_index=array_index,
+            )
+            if isinstance(value, ErrorRejectAbortNack):
+                raise value
+            return value
+
+        # try reading the whole thing at once
+        try:
+            object_list = await read_element()
+            if not isinstance(object_list, list):
+                raise TypeError(f"unexpected object-list value: {object_list!r}")
+            return list(object_list)
+        except AbortPDU as err:
+            if err.apduAbortRejectReason not in (
+                AbortReason.bufferOverflow,
+                AbortReason.segmentationNotSupported,
+            ):
+                raise
+            if _debug:
+                ReadWritePropertyServices._debug("    - fall back: %r", err)
+
+        # read the length
+        object_list_length = int(await read_element(0))
+        if _debug:
+            ReadWritePropertyServices._debug(
+                "    - object_list_length: %r", object_list_length
+            )
+
+        # a small pool of workers reads the elements, filling in the results
+        # by position so the order is preserved
+        results: list[_Any] = [None] * object_list_length
+        indexes = iter(range(object_list_length))
+
+        async def worker() -> None:
+            for i in indexes:
+                results[i] = await read_element(i + 1)
+
+        tasks = [
+            asyncio.ensure_future(worker())
+            for _ in range(min(concurrency, object_list_length))
+        ]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+        return results
+
     async def write_property(
         self,
         address: Union[Address, str],
         objid: Union[ObjectIdentifier, str],
-        prop: Union[PropertyIdentifier, str],
+        prop: Union[PropertyIdentifier, int, str],
         value: _Any,
         array_index: Optional[int] = None,
         priority: Optional[int] = None,
@@ -225,7 +435,13 @@ class ReadWritePropertyServices:
                 if array_index is not None:
                     raise ValueError("array index conflict")
                 array_index = property_reference.propertyArrayIndex
-        elif not isinstance(prop, PropertyIdentifier):
+        elif isinstance(prop, PropertyIdentifier):
+            pass
+        elif isinstance(prop, int):
+            # enumeration class attributes like PropertyIdentifier.presentValue
+            # are plain ints, translate them in the vendor context
+            prop = vendor_info.property_identifier(prop)
+        else:
             raise TypeError("prop")
 
         # using the vendor information, look up the class
@@ -504,7 +720,7 @@ class ReadWritePropertyMultipleServices:
         parameter_list: List[
             Tuple[
                 Union[ObjectIdentifier, str],
-                List[Union[PropertyReference, PropertyIdentifier, str]],
+                List[Union[PropertyReference, PropertyIdentifier, int, str]],
             ],
         ],
         vendor_info: Optional[VendorInfo] = None,
@@ -530,12 +746,33 @@ class ReadWritePropertyMultipleServices:
                     "    - vendor_info: %r", vendor_info
                 )
 
+        # make a copy so any iterable (including a generator) can be indexed
+        parameter_list = list(parameter_list)
+
         list_of_read_access_specs = []
         while parameter_list:
             read_access_spec = ReadAccessSpecification()
             list_of_read_access_specs.append(read_access_spec)
 
-            object_identifier, property_reference_list, *parameter_list = parameter_list
+            # accept both the (object identifier, property reference list)
+            # pairs from the type annotation and the flat, alternating
+            # [objid, [prop, ...], objid, [prop, ...], ...] form
+            if isinstance(parameter_list[0], (tuple, list)) and not isinstance(
+                parameter_list[0], ObjectIdentifier
+            ):
+                (
+                    (
+                        object_identifier,
+                        property_reference_list,
+                    ),
+                    *parameter_list,
+                ) = parameter_list
+            else:
+                (
+                    object_identifier,
+                    property_reference_list,
+                    *parameter_list,
+                ) = parameter_list
 
             # parse the object identifier if needed
             if isinstance(object_identifier, str):
@@ -564,6 +801,14 @@ class ReadWritePropertyMultipleServices:
                     property_reference = PropertyReference(
                         propertyIdentifier=property_reference
                     )
+                elif isinstance(property_reference, int):
+                    # enumeration class attributes like PropertyIdentifier.required
+                    # are plain ints, translate them in the vendor context
+                    property_reference = PropertyReference(
+                        propertyIdentifier=vendor_info.property_identifier(
+                            property_reference
+                        )
+                    )
                 elif isinstance(property_reference, str):
                     property_reference = await self.parse_property_reference(
                         property_reference, vendor_info=vendor_info
@@ -582,7 +827,7 @@ class ReadWritePropertyMultipleServices:
             raise TypeError("read access specification expected")
 
         read_property_multiple_request = ReadPropertyMultipleRequest(
-            listOfReadAccessSpecs=SequenceOf(ReadAccessSpecification)(
+            listOfReadAccessSpecifications=SequenceOf(ReadAccessSpecification)(
                 list_of_read_access_specs
             ),
             destination=address,
@@ -644,6 +889,24 @@ class ReadWritePropertyMultipleServices:
                     )
                     continue
 
+                # an object type that is not registered (typically a
+                # proprietary object) can only be decoded by its tags
+                if object_class is None:
+                    property_value = _native_value(read_result.propertyValue)
+                    if property_value is None:
+                        ReadWritePropertyMultipleServices._warning(
+                            "%s not supported", object_identifier[0]
+                        )
+                    result_list.append(
+                        (
+                            object_identifier,
+                            property_identifier,
+                            property_array_index,
+                            property_value,
+                        )
+                    )
+                    continue
+
                 # get the datatype
                 property_type = object_class.get_property_type(property_identifier)
                 if _debug:
@@ -676,7 +939,19 @@ class ReadWritePropertyMultipleServices:
                             "    - other property_type: %r", property_type
                         )
 
-                property_value = read_result.propertyValue.cast_out(property_type)
+                # a value that cannot be decoded is returned as the exception
+                # rather than failing the rest of the results, see issue #42
+                try:
+                    property_value = decode_property_value(
+                        read_result.propertyValue,
+                        property_type,
+                        object_identifier,
+                        property_identifier,
+                        property_array_index,
+                    )
+                except (ValueError, TypeError, InvalidTag) as err:
+                    ReadWritePropertyMultipleServices._warning("%s", err)
+                    property_value = err
                 if _debug:
                     ReadWritePropertyMultipleServices._debug(
                         "    - property_value: %r %r",
@@ -707,7 +982,7 @@ class ReadWritePropertyMultipleServices:
 
         # first pass - make sure all of the objects exist
         object_reference_exists = False
-        for read_access_spec in apdu.listOfReadAccessSpecs:
+        for read_access_spec in apdu.listOfReadAccessSpecifications:
             # get the object identifier
             object_identifier = read_access_spec.objectIdentifier
             if _debug:
@@ -743,7 +1018,7 @@ class ReadWritePropertyMultipleServices:
         read_access_result_list = []
 
         # loop through the request
-        for read_access_spec in apdu.listOfReadAccessSpecs:
+        for read_access_spec in apdu.listOfReadAccessSpecifications:
             # get the object identifier
             object_identifier = read_access_spec.objectIdentifier
             if _debug:
@@ -784,6 +1059,16 @@ class ReadWritePropertyMultipleServices:
                     ReadWritePropertyMultipleServices._debug(
                         "    - propertyArrayIndex: %r", propertyArrayIndex
                     )
+
+                # there are no properties to expand for an unknown object,
+                # return the error for the property as it was requested
+                if obj is None:
+                    read_access_result_element_list.append(
+                        await read_property_to_result_element(
+                            obj, propertyIdentifier, propertyArrayIndex
+                        )
+                    )
+                    continue
 
                 # make a set of the required properties
                 required_properties = set()
@@ -901,7 +1186,7 @@ class ReadWritePropertyMultipleServices:
 
         # make sure at least one object reference exists
         object_reference_exists = False
-        for write_access_spec in apdu.listOfWriteAccessSpecs:
+        for write_access_spec in apdu.listOfWriteAccessSpecifications:
             object_identifier = write_access_spec.objectIdentifier
 
             # wildcard device identifier resolves to the application device object
@@ -917,7 +1202,7 @@ class ReadWritePropertyMultipleServices:
             raise ObjectError("unknown-object")
 
         # process each write access specification in order
-        for write_access_spec in apdu.listOfWriteAccessSpecs:
+        for write_access_spec in apdu.listOfWriteAccessSpecifications:
             object_identifier = write_access_spec.objectIdentifier
 
             if (
@@ -966,7 +1251,7 @@ class ReadWritePropertyMultipleServices:
                         property_type = property_type._subtype
 
                 try:
-                    value = prop_value.value.cast_out(
+                    value = prop_value.propertyValue.cast_out(
                         property_type, null=(priority is not None)
                     )
                     await obj.write_property(

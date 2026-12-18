@@ -41,6 +41,18 @@ Glossary
         Any device, real or virtual, that supports digital communication using
         the BACnet protocol.
 
+    foreign device
+        A BACnet/IP device on an IP subnet that is not part of the BACnet
+        network's broadcast distribution, for example a workstation on a
+        different subnet or connected over a VPN.  It registers with a BACnet
+        Broadcast Management Device (BBMD) using Register-Foreign-Device with a
+        time-to-live, and registers again before the time-to-live expires.  The
+        BBMD forwards BACnet broadcasts to the foreign device as IP unicast
+        messages, and the foreign device sends its own broadcasts to the BBMD
+        with Distribute-Broadcast-To-Network to be distributed (Annex J.5).
+        In BACpypes3 see the ``--foreign`` and ``--ttl`` options and
+        ``ForeignLinkLayer``.
+
     ephemeral port
         An ephemeral port is a communications endpoint (port) of a transport
         layer protocol of the Internet protocol suite that is used for only a

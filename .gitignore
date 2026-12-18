@@ -60,3 +60,20 @@ docs/_build/
 
 # PyBuilder
 target/
+
+# Claude Code resume note (personal scratchpad)
+claude-resume-session
+
+# Publishing credentials (should not be committed even if left in the tree
+# by mistake). The canonical location for both is $HOME.
+.pypirc
+.uv-publish.*.env
+
+# BACnet/SC operational credentials - never commit private keys or certificates
+*.pem
+*.key
+
+# BACnet/SC CARI sample, samples/sc/cari.py
+samples/sc/*.pending
+cari-request.zip
+cari-response.zip

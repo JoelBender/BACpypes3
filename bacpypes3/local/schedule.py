@@ -5,8 +5,8 @@ from time import mktime as _mktime
 from typing import Any, Optional, Tuple
 
 from ..debugging import bacpypes_debugging, ModuleLogger
-from ..primitivedata import Atomic, Null, Unsigned, Date, Time
-from ..basetypes import CalendarEntry, WeekNDay, Reliability
+from ..primitivedata import Atomic, Null, Unsigned, Date, DatePattern, Time
+from ..basetypes import CalendarEntry, DateRange, WeekNDay, Reliability
 from ..constructeddata import Array
 from ..object import ScheduleObject as _ScheduleObject
 from ..vendor import get_vendor_info
@@ -17,12 +17,14 @@ from .object import Object as _Object
 _debug = 0
 _log = ModuleLogger(globals())
 
+_write_tasks: "set[asyncio.Future]" = set()
+
 #
 #   match_date
 #
 
 
-def match_date(date: Date, date_pattern: Date) -> bool:
+def match_date(date: Date, date_pattern: DatePattern) -> bool:
     """
     Match a specific date, a four-tuple with no special values, with a date
     pattern, four-tuple possibly having special values.
@@ -93,13 +95,37 @@ def match_date(date: Date, date_pattern: Date) -> bool:
 #
 
 
-def match_date_range(date: Date, date_range: Date) -> bool:
+def match_date_range(date: Date, date_range: DateRange) -> bool:
     """
     Match a specific date, a four-tuple with no special values, with a DateRange
-    object which as a start date and end date.
+    object which as a start date and end date.  Both ends are inclusive.
+
+    An unspecified (X'FF') year, month, or day in the start or end date takes
+    its value from the date being matched, and the day of the week is ignored:
+
+    - "*-*-* *" as the start date is the beginning of time and as the end date
+      is the end of time
+    - "*-06-01" .. "*-08-31" is from the first of June to the end of August of
+      the same year, every year; a range like "*-11-01" .. "*-02-28" does not
+      wrap into the next year so it never matches
     """
-    return (date[:3] >= date_range.startDate[:3]) and (
-        date[:3] <= date_range.endDate[:3]
+    date_ymd = tuple(date[:3])
+
+    return (
+        _resolve_date(date_range.startDate, date_ymd)
+        <= date_ymd
+        <= _resolve_date(date_range.endDate, date_ymd)
+    )
+
+
+def _resolve_date(date_pattern: DatePattern, date_ymd: tuple) -> tuple:
+    """
+    Return the (year, month, day) of a date pattern with each unspecified field
+    replaced by the same field of the date being matched.
+    """
+    return tuple(
+        date_field if pattern_field == 255 else pattern_field
+        for pattern_field, date_field in zip(date_pattern[:3], date_ymd)
     )
 
 
@@ -206,8 +232,8 @@ def date_in_calendar_entry(date: Date, calendar_entry: CalendarEntry) -> bool:
         match = match_date(date, calendar_entry.date)
     elif calendar_entry.dateRange:
         match = match_date_range(date, calendar_entry.dateRange)
-    elif calendar_entry.weekNDay:
-        match = match_weeknday(date, calendar_entry.weekNDay)
+    elif calendar_entry.weeknday:
+        match = match_weeknday(date, calendar_entry.weeknday)
     else:
         raise RuntimeError("")
     if _debug:
@@ -460,17 +486,31 @@ class ScheduleObject(_Object, _ScheduleObject):
 
             # try to change the value
             try:
-                obj.write_property(
-                    obj_prop_ref.propertyIdentifier,
-                    atomic_value,
-                    arrayIndex=obj_prop_ref.propertyArrayIndex,
-                    priority=self.priorityForWriting,
+                write_task = asyncio.ensure_future(
+                    obj.write_property(
+                        obj_prop_ref.propertyIdentifier,
+                        atomic_value,
+                        index=obj_prop_ref.propertyArrayIndex,
+                        priority=self.priorityForWriting,
+                    )
                 )
-                if _debug:
-                    ScheduleObject._debug("    - success")
+                _write_tasks.add(write_task)
+                write_task.add_done_callback(self._write_done)
             except Exception as err:
                 if _debug:
                     ScheduleObject._debug("    - error: %r", err)
+
+    def _write_done(self, write_task: asyncio.Future) -> None:
+        _write_tasks.discard(write_task)
+        if write_task.cancelled():
+            return
+
+        err = write_task.exception()
+        if err:
+            if _debug:
+                ScheduleObject._debug("    - error: %r", err)
+        elif _debug:
+            ScheduleObject._debug("    - success")
 
     def schedule_changed(self, old_value, new_value):
         """
@@ -526,7 +566,12 @@ class ScheduleObject(_Object, _ScheduleObject):
                 ScheduleObject._debug("    - current_time: %r", current_time)
 
         # evaluate the time
-        current_value, next_transition = self.eval(current_date, current_time)
+        eval_result = self.eval(current_date, current_time)
+        if eval_result is None:
+            if _debug:
+                ScheduleObject._debug("    - outside effectivePeriod")
+            return
+        current_value, next_transition = eval_result
         if _debug:
             ScheduleObject._debug(
                 "    - current_value, next_transition: %r, %r",
@@ -616,7 +661,11 @@ class ScheduleObject(_Object, _ScheduleObject):
                         ScheduleObject._debug("    - no matching calendar entry")
                     continue
 
-                # event priority array index
+                # event priority array index (1..16)
+                if not (1 <= special_event.eventPriority <= 16):
+                    raise ValueError(
+                        f"eventPriority out of range (1..16): {special_event.eventPriority}"
+                    )
                 priority = special_event.eventPriority - 1
                 if _debug:
                     ScheduleObject._debug("    - priority: %r", priority)
@@ -625,7 +674,12 @@ class ScheduleObject(_Object, _ScheduleObject):
                 for time_value in special_event.listOfTimeValues:
                     tval = time_value.time
                     if tval <= etime:
-                        if isinstance(time_value.value, Null):
+                        time_value_value = (
+                            time_value.value.get_value()
+                            if hasattr(time_value.value, "get_value")
+                            else time_value.value
+                        )
+                        if isinstance(time_value_value, Null):
                             if _debug:
                                 ScheduleObject._debug(
                                     "    - relinquish exception @ %r", tval
@@ -637,7 +691,7 @@ class ScheduleObject(_Object, _ScheduleObject):
                                 ScheduleObject._debug(
                                     "    - consider exception @ %r", tval
                                 )
-                            event_priority[priority] = time_value.value
+                            event_priority[priority] = time_value_value
                             next_transition_time[priority] = next_day
                     else:
                         next_transition_time[priority] = tval
@@ -661,7 +715,7 @@ class ScheduleObject(_Object, _ScheduleObject):
         daily_value = self.scheduleDefault
 
         # check the daily schedule
-        if self.weeklySchedule:
+        if self.weeklySchedule and 1 <= edate[3] <= 7:
             # the day-of-week is 1=Monday, ... and arrays are zero-based
             daily_schedule = self.weeklySchedule[edate[3] - 1]
             if _debug:
@@ -674,14 +728,19 @@ class ScheduleObject(_Object, _ScheduleObject):
 
                 tval = time_value.time
                 if tval <= etime:
-                    if isinstance(time_value.value, Null):
+                    time_value_value = (
+                        time_value.value.get_value()
+                        if hasattr(time_value.value, "get_value")
+                        else time_value.value
+                    )
+                    if isinstance(time_value_value, Null):
                         if _debug:
                             ScheduleObject._debug("    - back to normal @ %r", tval)
                         daily_value = self.scheduleDefault
                     else:
                         if _debug:
                             ScheduleObject._debug("    - new value @ %r", tval)
-                        daily_value = time_value.value
+                        daily_value = time_value_value
                 else:
                     earliest_transition = min(earliest_transition, tval)
                     break
