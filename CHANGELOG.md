@@ -185,3 +185,9 @@ page.
     Previously they raised `RuntimeError`.
   - A segment or SegmentAck that matches no transaction gets an Abort, so
     the peer stops retrying.
+- A network layer message of a type BACpypes3 doesn't know, such as a
+  proprietary message from another vendor, is dropped with a debug message
+  instead of raising `RuntimeError`
+  ([#102](https://github.com/JoelBender/BACpypes3/issues/102)).
+- `NetworkCodec` decodes Who-Is-Router-To-Network, message type zero.
+  Previously it passed it up as a plain `NPDU`.
