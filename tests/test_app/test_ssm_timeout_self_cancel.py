@@ -65,6 +65,6 @@ async def test_retries_then_aborts(waits):
     # the first send and every retry go out, then the request is aborted
     with pytest.raises(AbortPDU) as exc_info:
         await asyncio.wait_for(future, TIMEOUT_MS / 1000 * (RETRIES + 1) * 10)
-    assert exc_info.value.apduAbortRejectReason == AbortReason.noResponse
+    assert exc_info.value.apduAbortRejectReason == AbortReason.tsmTimeout
     assert link.sent == RETRIES + 1
     assert not app.asap.clientTransactions

@@ -24,7 +24,6 @@ _log = ModuleLogger(globals())
 
 
 class Transition:
-
     """
     Transition
     ~~~~~~~~~~
@@ -133,34 +132,35 @@ class TimeoutTask:
         self.task = None
         self.handle = None
 
+    def _start(self) -> None:
+        # the time has come, run the callback as a task
+        self.handle = None
+        self.task = asyncio.get_event_loop().create_task(self.process_task())
+
     def call_soon(self) -> None:
-        loop = asyncio.get_event_loop()
-        self.task = loop.create_task(self.process_task())
-        self.handle = asyncio.get_event_loop().call_soon(self.task)
+        self.handle = asyncio.get_event_loop().call_soon(self._start)
         if _debug:
             TimeoutTask._debug("call_soon %r", self.handle)
 
     def call_later(self, delay: float) -> None:
-        loop = asyncio.get_event_loop()
-        self.task = loop.create_task(self.process_task())
-        self.handle = asyncio.get_event_loop().call_later(delay, self.task)
+        self.handle = asyncio.get_event_loop().call_later(delay, self._start)
         if _debug:
             TimeoutTask._debug("call_later %r", self.handle)
 
     def call_at(self, when: float) -> None:
-        loop = asyncio.get_event_loop()
-        self.task = loop.create_task(self.process_task())
-        self.handle = asyncio.get_event_loop().call_at(when, self.task)
+        self.handle = asyncio.get_event_loop().call_at(when, self._start)
         if _debug:
             TimeoutTask._debug("call_at %r", self.handle)
 
     def cancel(self) -> None:
         if _debug:
             TimeoutTask._debug("cancel")
-        assert self.handle
 
-        self.handle.cancel()
-        self.handle = None
+        # nothing to do when it has already started, the callback is what
+        # leaves the state and cancels it
+        if self.handle:
+            self.handle.cancel()
+            self.handle = None
 
     async def process_task(self) -> None:
         if _debug:
@@ -186,7 +186,6 @@ class TimeoutTask:
 
 @bacpypes_debugging
 class State:
-
     """
     State
     ~~~~~
@@ -539,7 +538,7 @@ class State:
         fn: Callable[..., None],
         *args: Any,
         next_state: Optional["State"] = None,
-        **kwargs: Any
+        **kwargs: Any,
     ) -> "State":
         """Create a CallTransition from this state to another, possibly new,
         state.  The next state is returned for method chaining.
@@ -584,7 +583,6 @@ class State:
 
 @bacpypes_debugging
 class StateMachine:
-
     """
     StateMachine
     ~~~~~~~~~~~~
@@ -1201,7 +1199,6 @@ class StateMachine:
 
 @bacpypes_debugging
 class StateMachineGroup:
-
     """
     StateMachineGroup
     ~~~~~~~~~~~~~~~~~
@@ -1457,7 +1454,6 @@ class StateMachineGroup:
 
 @bacpypes_debugging
 class ClientStateMachine(Client, StateMachine):
-
     """
     ClientStateMachine
     ~~~~~~~~~~~~~~~~~~
@@ -1489,7 +1485,6 @@ class ClientStateMachine(Client, StateMachine):
 
 @bacpypes_debugging
 class ServerStateMachine(Server, StateMachine):
-
     """
     ServerStateMachine
     ~~~~~~~~~~~~~~~~~~
