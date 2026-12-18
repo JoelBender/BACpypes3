@@ -684,7 +684,7 @@ class ConfirmedServiceChoice(Enumerated):
     readProperty = 12
     readPropertyMultiple = 14
     readPropertyConditional = 13  ###TODO
-    readRange = 26  ###TODO
+    readRange = 26
     reinitializeDevice = 20
     removeListElement = 9
     requestKey = 25  ###TODO

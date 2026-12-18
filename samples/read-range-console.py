@@ -1,5 +1,5 @@
 """
-Simple example that sends Read Property requests.
+Simple example that sends ReadRange requests.
 """
 
 import asyncio
@@ -51,21 +51,26 @@ class SampleCmd(Cmd):
         """
         usage: read_range address object_identifier property_identifier type first date time count
 
+        type is one of:
+            p - by position, uses first and count
+            s - by sequence number, uses first and count
+            t - by time, uses date and time and count
+        first: the position (starting at 1) or sequence number of the
+            reference item
+        date: "YYYY-mm-DD", time: "HH:MM:SS"
+        count: positive for the reference item and the ones after it (by time,
+            items newer than the reference time), negative for the reference
+            item and the ones before it (by time, items older than it)
+
+        Items come back in the order they are in the list, and there may be
+        fewer than asked for if they don't fit in the response.
+
         ex.
+            read_range 192.168.0.10 trend-log,1 log-buffer p 1 - - 10
+            read_range 192.168.0.10 trend-log,1 log-buffer s 1200 - - -5
+            read_range 192.168.0.10 trend-log,1 log-buffer t - 2023-10-18 10:00:00 -2
 
-        range_params=('t', None, '2023-10-18', '10:00:00', -2)
-        range_type: one of ['p', 's', 't']
-                        p - RangeByPosition:
-                                uses (first, count)
-                        s - RangeBySequenceNumber:
-                                uses (first, count)
-                        t - RangeByTime: Filter by the given time
-                                uses (date, time, count)
-            first: int, first element when querying by Position or Sequence Number
-            date: str, "YYYY-mm-DD" passed to bacpypes.primitivedata.Date constructor
-            time: str, "HH:MM:SS" passed to bacpypes.primitivedata.Time constructor
-            count: int, number of elements to return, negative numbers reverse direction of search
-
+        See read-range-server.py for a device to try this with.
         """
         if _debug:
             SampleCmd._debug(
