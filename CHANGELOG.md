@@ -6,63 +6,16 @@ page.
 
 ## Unreleased
 
+### Fixes
+
+- A `Choice` shows which choice is made and its value, for example
+  `<PriorityValue(real) 72.5>` when the console reads a priority array,
+  rather than `<bacpypes3.basetypes.PriorityValue object at 0x...>`
+  ([#115](https://github.com/JoelBender/BACpypes3/issues/115)).
+
+## 0.2.1 (2026-12-18)
+
 ### Behavior changes
-
-- **`read_property_multiple()` can return exceptions as values.** When a
-  device returns a value that cannot be decoded, for example an empty
-  `object-name` (which must be at least one character), that one result
-  now carries the exception in the value slot of its
-  `(object_identifier, property_identifier, property_array_index, value)`
-  tuple, and a warning is logged. Previously the exception was raised and
-  every other value in the response was lost
-  ([#42](https://github.com/JoelBender/BACpypes3/issues/42)).
-
-  Code that processes the results and only checks for `ErrorType` should
-  also check for exceptions:
-
-  ```python
-  for objid, prop, index, value in await app.read_property_multiple(...):
-      if isinstance(value, ErrorType):
-          ...  # the device returned an error for this property
-      elif isinstance(value, Exception):
-          ...  # the device returned a value that could not be decoded
-      else:
-          ...
-  ```
-
-  `BatchRead` callbacks receive the exception for just that point, and the
-  MCP `read_property_multiple` tool returns it as an entry with `error` and
-  `type` keys instead of `value`.
-
-- **IPv4 BBMDs check who sent a broadcast.** A `BIPBBMD` relays a
-  Forwarded-NPDU only when it comes from a peer in its BDT, and distributes
-  a Distribute-Broadcast-To-Network only when it comes from a registered
-  foreign device. Any other sender gets a Distribute-Broadcast-To-Network
-  NAK (`0x0060`) (Annex J.4.5). Previously both were relayed from any
-  sender. A BBMD that should accept forwarded broadcasts from another BBMD
-  now needs that BBMD in its BDT. The IPv6 BBMD already behaved this way
-  ([#228](https://github.com/JoelBender/BACpypes3/pull/228)).
-
-- **Routers announce themselves at start-up.** An `Application` built with
-  `from_object_list()`, `from_json()` or `from_args()` that routes between
-  networks broadcasts an I-Am-Router-To-Network on each port once its link
-  layers are ready (Clause 6.6.2). Set `Application._startup_disabled` or
-  `NetworkServiceElement._startup_disabled` to `True` to turn this off. An
-  application built before the event loop is running doesn't announce
-  automatically; await `app.ready()` and then `app.startup()`.
-  `NetworkServiceElement.startup()` is now a coroutine
-  ([#223](https://github.com/JoelBender/BACpypes3/issues/223), [#233](https://github.com/JoelBender/BACpypes3/pull/233)).
-
-- **I-Am-Router-To-Network answers are broadcast.** A router answers a
-  Who-Is-Router-To-Network, and a request for a network it can reach, with
-  a local broadcast rather than a unicast to the sender (Clause 6.4.2)
-  ([#223](https://github.com/JoelBender/BACpypes3/issues/223)).
-
-- **Proprietary objects are decoded leniently.** For proprietary object
-  types (128 and above), a property value of a different datatype than
-  expected, such as an `object-name` that is not a character string, is
-  decoded as the datatype the device returned and a warning is logged,
-  rather than raising an error. Standard object types are still strict.
 
 - **Abort reasons follow the standard.** Applications that check the
   reason of an `AbortPDU` see these instead
@@ -134,19 +87,6 @@ page.
   ([#148](https://github.com/JoelBender/BACpypes3/issues/148)).
 - `samples/sc/sc-node.py` keeps running when reading a device's name fails,
   for example while it switches to the failover hub.
-- Decoding errors from `read_property()` and `read_property_multiple()`
-  identify the object, property, and array index, for example
-  `analog-input,1 object-name: CharacterString minimum length 1, got 0`.
-  The exception type is unchanged
-  ([#42](https://github.com/JoelBender/BACpypes3/issues/42)).
-- `CharacterString` and `OctetString` length errors include the class name
-  and the actual length.
-- `read_property_multiple()` no longer raises `AttributeError` for an object
-  type that has no registered class; simple values are decoded from their
-  application tags and constructed values are returned as `None`.
-- An IPv4 BBMD without a network layer no longer raises `UnboundLocalError`
-  when it distributes a Distribute-Broadcast-To-Network to its foreign
-  devices ([#228](https://github.com/JoelBender/BACpypes3/pull/228)).
 - Segmented messages follow Clause 5.4 of ASHRAE 135-2024
   ([#237](https://github.com/JoelBender/BACpypes3/pull/237)):
   - A reassembled message is limited to this device's
@@ -185,7 +125,156 @@ page.
     Previously they raised `RuntimeError`.
   - A segment or SegmentAck that matches no transaction gets an Abort, so
     the peer stops retrying.
-- A `Choice` shows which choice is made and its value, for example
-  `<PriorityValue(real) 72.5>` when the console reads a priority array,
-  rather than `<bacpypes3.basetypes.PriorityValue object at 0x...>`
-  ([#115](https://github.com/JoelBender/BACpypes3/issues/115)).
+- `Integer` values outside the 32-bit range are encoded in full instead of
+  being cut to their low 32 bits, so they decode to the same value
+  ([#238](https://github.com/JoelBender/BACpypes3/pull/238)).
+- `Date` accepts the year 1900 in a full-year tuple, and rejects a year
+  after 2154, or a tuple year that is neither a full year nor the year
+  octet, when it is created. Previously 2155 was read as the unspecified
+  year and the others failed later in `encode()`
+  ([#239](https://github.com/JoelBender/BACpypes3/pull/239)).
+
+## 0.2.0 (2026-12-15)
+
+### New features
+
+- **BACnet/SC.** Secure-connect network ports: a node connects to a
+  primary hub and fails over to a failover hub, and can make direct
+  connections to other nodes. An application can also be the hub, and a
+  router can join a secure-connect network to IP networks. The TLS
+  credentials come from the network port's File objects or from the
+  settings, and the certificates can be replaced in place with
+  GENERATE_CSR_FILE, VALIDATE_CHANGES, ACTIVATE_CHANGES (also through
+  ReinitializeDevice) and DISCARD_CHANGES (Clause 12.56). It needs the
+  `websockets` extra, and `cryptography` for the certificate functions.
+  `samples/sc/README.md` walks through a hub, nodes, routers, a failover
+  hub and direct connections ([#231](https://github.com/JoelBender/BACpypes3/pull/231)).
+
+- **File services.** AtomicReadFile and AtomicWriteFile are served for
+  local File objects (`LocalStreamAccessFileObject`,
+  `LocalRecordAccessFileObject`), and `read_stream()`, `write_stream()`,
+  `read_record()` and `write_record()` read and write files on other
+  devices ([#231](https://github.com/JoelBender/BACpypes3/pull/231)).
+
+- **Socket bind retries.** New settings `reuse_port` (`False`),
+  `endpoint_retry_interval` (1.0 seconds) and `endpoint_retry_count` (0,
+  keep trying), also as `BACPYPES_REUSE_PORT`,
+  `BACPYPES_ENDPOINT_RETRY_INTERVAL` and `BACPYPES_ENDPOINT_RETRY_COUNT`
+  and the `--reuse-port`, `--endpoint-retry-interval` and
+  `--endpoint-retry-count` options. `await app.ready()` waits for the link
+  layer sockets and raises the `OSError` when binding gives up.
+  `samples/endpoint-retry.py` shows backing off and rebuilding the
+  application ([#214](https://github.com/JoelBender/BACpypes3/pull/214)).
+
+### Behavior changes
+
+- **`read_property_multiple()` can return exceptions as values.** When a
+  device returns a value that cannot be decoded, for example an empty
+  `object-name` (which must be at least one character), that one result
+  now carries the exception in the value slot of its
+  `(object_identifier, property_identifier, property_array_index, value)`
+  tuple, and a warning is logged. Previously the exception was raised and
+  every other value in the response was lost
+  ([#42](https://github.com/JoelBender/BACpypes3/issues/42)).
+
+  Code that processes the results and only checks for `ErrorType` should
+  also check for exceptions:
+
+  ```python
+  for objid, prop, index, value in await app.read_property_multiple(...):
+      if isinstance(value, ErrorType):
+          ...  # the device returned an error for this property
+      elif isinstance(value, Exception):
+          ...  # the device returned a value that could not be decoded
+      else:
+          ...
+  ```
+
+  `BatchRead` callbacks receive the exception for just that point, and the
+  MCP `read_property_multiple` tool returns it as an entry with `error` and
+  `type` keys instead of `value`.
+
+- **IPv4 BBMDs check who sent a broadcast.** A `BIPBBMD` relays a
+  Forwarded-NPDU only when it comes from a peer in its BDT, and distributes
+  a Distribute-Broadcast-To-Network only when it comes from a registered
+  foreign device. Any other sender gets a Distribute-Broadcast-To-Network
+  NAK (`0x0060`) (Annex J.4.5). Previously both were relayed from any
+  sender. A BBMD that should accept forwarded broadcasts from another BBMD
+  now needs that BBMD in its BDT. The IPv6 BBMD already behaved this way
+  ([#228](https://github.com/JoelBender/BACpypes3/pull/228)).
+
+- **Routers announce themselves at start-up.** An `Application` built with
+  `from_object_list()`, `from_json()` or `from_args()` that routes between
+  networks broadcasts an I-Am-Router-To-Network on each port once its link
+  layers are ready (Clause 6.6.2). Set `Application._startup_disabled` or
+  `NetworkServiceElement._startup_disabled` to `True` to turn this off. An
+  application built before the event loop is running doesn't announce
+  automatically; await `app.ready()` and then `app.startup()`.
+  `NetworkServiceElement.startup()` is now a coroutine
+  ([#223](https://github.com/JoelBender/BACpypes3/issues/223), [#233](https://github.com/JoelBender/BACpypes3/pull/233)).
+
+- **I-Am-Router-To-Network answers are broadcast.** A router answers a
+  Who-Is-Router-To-Network, and a request for a network it can reach, with
+  a local broadcast rather than a unicast to the sender (Clause 6.4.2)
+  ([#223](https://github.com/JoelBender/BACpypes3/issues/223)).
+
+- **Proprietary objects are decoded leniently.** For proprietary object
+  types (128 and above), a property value of a different datatype than
+  expected, such as an `object-name` that is not a character string, is
+  decoded as the datatype the device returned and a warning is logged,
+  rather than raising an error. Standard object types are still strict.
+
+- **`DeviceInfoCache.update_device_info()` is a coroutine.** The
+  application service access point awaits it when it learns that a client
+  accepts segmented responses, so a cache that keeps its records
+  elsewhere, like the redis one in `samples/custom-device-cache.py`, can
+  override it and store the change. Code that calls or overrides it needs
+  `await` and `async def` ([#21](https://github.com/JoelBender/BACpypes3/issues/21), [#217](https://github.com/JoelBender/BACpypes3/pull/217)).
+
+- **The IPv4 unicast socket is exclusive.** Unless `reuse_port` is set,
+  binding a port that another process holds is an error, which
+  `app.ready()` raises, rather than silently sharing unicast traffic with
+  that process. The broadcast socket is still shared ([#214](https://github.com/JoelBender/BACpypes3/pull/214)).
+
+### Fixes
+
+- Decoding errors from `read_property()` and `read_property_multiple()`
+  identify the object, property, and array index, for example
+  `analog-input,1 object-name: CharacterString minimum length 1, got 0`.
+  The exception type is unchanged
+  ([#42](https://github.com/JoelBender/BACpypes3/issues/42)).
+- `CharacterString` and `OctetString` length errors include the class name
+  and the actual length.
+- `read_property_multiple()` no longer raises `AttributeError` for an object
+  type that has no registered class; simple values are decoded from their
+  application tags and constructed values are returned as `None`.
+- An IPv4 BBMD without a network layer no longer raises `UnboundLocalError`
+  when it distributes a Distribute-Broadcast-To-Network to its foreign
+  devices ([#228](https://github.com/JoelBender/BACpypes3/pull/228)).
+- Transactions use the application's device object for the APDU size,
+  segmentation and segment count, whatever order the stack is built in.
+  Previously they could use the defaults (1024 octets, no segmentation)
+  while I-Am advertised the device object's values ([#7](https://github.com/JoelBender/BACpypes3/issues/7), [#216](https://github.com/JoelBender/BACpypes3/pull/216)).
+- `Application.request()` no longer spins at 100% CPU when all 256 invoke
+  IDs to a destination are in use; the request fails with an `AbortPDU`
+  with reason `outOfResources` ([#221](https://github.com/JoelBender/BACpypes3/issues/221), [#224](https://github.com/JoelBender/BACpypes3/pull/224)).
+- A client request that times out is retried and then aborted. Previously
+  the timeout handler cancelled itself, so the request was never retried
+  and never aborted ([#222](https://github.com/JoelBender/BACpypes3/issues/222), [#225](https://github.com/JoelBender/BACpypes3/pull/225)).
+- ReadPropertyMultiple answers `unknown-object` for `all`, `required` and
+  `optional` on an object that doesn't exist, instead of raising
+  `AttributeError` ([#219](https://github.com/JoelBender/BACpypes3/issues/219), [#229](https://github.com/JoelBender/BACpypes3/pull/229)).
+- Commandable local objects can be created without a `presentValue`, so
+  `Application.from_json()` can build them ([#220](https://github.com/JoelBender/BACpypes3/issues/220), [#230](https://github.com/JoelBender/BACpypes3/pull/230)).
+- `BDTEntry.address` keeps the port of an entry with a broadcast mask, so
+  a BBMD forwards broadcasts to a peer on a port other than 47808
+  ([#227](https://github.com/JoelBender/BACpypes3/pull/227)).
+- `NormalApplication` passes `bind_socket` on to its link layer
+  ([#157](https://github.com/JoelBender/BACpypes3/issues/157), [#214](https://github.com/JoelBender/BACpypes3/pull/214)).
+- An IPv6 foreign device no longer raises `NameError` for a broadcast sent
+  while it is registering ([#232](https://github.com/JoelBender/BACpypes3/pull/232)).
+- Decoding an `AnyAtomic` bit string from RDF no longer raises `TypeError`
+  ([#234](https://github.com/JoelBender/BACpypes3/pull/234)).
+- A SubscribeCOV renewal updates whether the notifications are confirmed
+  ([#209](https://github.com/JoelBender/BACpypes3/pull/209)).
+- Schedules unwrap `AnyAtomic` Null values ([#211](https://github.com/JoelBender/BACpypes3/pull/211)).
