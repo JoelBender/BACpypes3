@@ -676,13 +676,17 @@ class EventAlgorithm(Algorithm, DebugContents):
                 "    - current_date, current_time: %r, %r", current_date, current_time
             )
 
+        # the day of the week is 1 for Monday through 7 for Sunday, the bits of
+        # Valid_Days are 0 for Monday through 6 for Sunday
+        day_of_week_index = current_date[3] - 1
+
         # build up a set of request calls
         recipient_futures = set()
 
         for destination in notification_class_object.recipientList:
             if _debug:
                 EventAlgorithm._debug("    - destination: %r", destination)
-            if not destination.validDays[3]:
+            if not destination.validDays[day_of_week_index]:
                 if _debug:
                     EventAlgorithm._debug("    - not today")
                 continue
