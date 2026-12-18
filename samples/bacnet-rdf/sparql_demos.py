@@ -43,7 +43,7 @@ Ran python sparql_demos.py on 2026-11-10 against that file.
 Optional: python sparql_demos.py --shacl runs the object-basics shapes
 (object_basics.ttl) with pyshifty if installed, otherwise pyshacl.
 python sparql_demos.py --csml bacnet.ttl validates against the csml2rdf
-ontology shapes (see the csml2rdf note in NOTES.md for this file's result).
+RDF data model shapes (see the csml2rdf note in NOTES.md for this file's result).
 Older scans in the http://data.ashrae.org/bacnet/ namespace still load: the
 terms are moved to 2024# in memory before the queries run.
 For a per-object completeness CSV (blank vs missing), use completeness_report.py.
@@ -287,7 +287,7 @@ ORDER BY ?kind ?subject
     # q5_nonstandard_terms asks: every predicate or rdf:type used in the graph
     # whose namespace is not bacnet / rdf / rdfs / xsd. Those are the scan's own
     # extensions (scan:, prov:) or anything unexpected. Useful for reviewing what
-    # a downstream consumer must understand beyond the BACnet ontology.
+    # a downstream consumer must understand beyond the BACnet RDF data model.
     # Bench return: scan: and prov: terms only (activePriority, linkLayer,
     # onNetwork, reachedVia, propertyNotRead, tool, readAt, Network, Router, ...).
     #
@@ -296,7 +296,7 @@ ORDER BY ?kind ?subject
         "title": "Terms outside the standard BACnet / RDF / RDFS / XSD namespaces",
         "about": (
             "Lists each predicate or class IRI that is not under the BACnet "
-            "ontology, rdf, rdfs, or xsd. The scan namespace (urn:bacnet-site-scan:) "
+            "RDF data model, rdf, rdfs, or xsd. The scan namespace (urn:bacnet-site-scan:) "
             "and prov: are expected here; anything else deserves a closer look."
         ),
         "sparql": PREFIX
@@ -554,8 +554,8 @@ def run_shacl(graph: Graph, shapes_path: Path) -> int:
 
 
 def run_csml(graph: Graph, csml_path: Path) -> int:
-    """Validate against the csml2rdf ontology shapes (bacnet.ttl from
-    https://github.com/JoelBender/csml2rdf). The ontology is merged into the
+    """Validate against the csml2rdf data model shapes (bacnet.ttl from
+    https://github.com/JoelBender/csml2rdf). The data model is merged into the
     data so enumeration values (bacnet:EngineeringUnits.*) resolve their
     classes. Prints a count per constraint and path. Returns 0 on conformant."""
     from collections import Counter
@@ -580,7 +580,7 @@ def run_csml(graph: Graph, csml_path: Path) -> int:
     for result in results_graph.subjects(RDF.type, SH.ValidationResult):
         focus = str(results_graph.value(result, SH.focusNode))
         if not focus.startswith("bacnet://"):
-            continue  # ontology nodes, not scan data
+            continue  # data model nodes, not scan data
         key = (
             str(results_graph.value(result, SH.sourceConstraintComponent)).rsplit("#", 1)[-1],
             compact(results_graph.value(result, SH.resultPath)),
