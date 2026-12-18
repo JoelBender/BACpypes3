@@ -68,6 +68,9 @@ from .local.file import FileObject
 # network port interpretation
 from .local.networkport import NetworkPortObject
 
+# the implementations of local objects
+from .local import local_vendor_info
+
 # objects with specialized interpreters
 from .local.schedule import ScheduleObject
 from .netservice import (
@@ -76,6 +79,7 @@ from .netservice import (
     RouterInfoCache,
 )
 from .object import DeviceObject, Object
+from .object import NetworkPortObject as StandardNetworkPortObject
 from .pdu import Address, SecureConnectAddress
 from .primitivedata import ObjectIdentifier, ObjectType
 from .service.cov import ChangeOfValueServices
@@ -109,6 +113,19 @@ _log = ModuleLogger(globals())
 
 # 'property[index]' matching
 property_index_re = re.compile(r"^([0-9A-Za-z-_]+)(?:\[([0-9]+)\])?$")
+
+
+def _local_object_class(vendor_info: VendorInfo, object_type: int) -> Optional[type]:
+    """
+    Return the class for a local object of this type: the one the vendor
+    registered, otherwise the implementation in bacpypes3.local, otherwise
+    the standard class.  The standard classes only describe objects, so a
+    vendor that only registers its proprietary objects still gets a device
+    object and network ports that work (#98).
+    """
+    return vendor_info.registered_object_classes.get(
+        object_type, None
+    ) or local_vendor_info.get_object_class(object_type)
 
 
 #
@@ -463,16 +480,16 @@ class Application(
             if _debug:
                 Application._debug("    - object_identifier: %r", object_identifier)
 
-            object_type = obj.get("object-type", None)
-            implicit_type = object_identifier.split(",")[0]
-            if not object_type:
-                object_type = implicit_type
-            elif object_type != implicit_type:
-                raise RuntimeError("mismatched object type")
+            # the object types are checked in the second pass when the vendor
+            # is known, a proprietary object type isn't a device object
+            try:
+                object_type = ObjectType(object_identifier.split(",")[0])
+            except ValueError:
+                continue
             if _debug:
                 Application._debug("    - object_type: %r", object_type)
 
-            if object_type != "device":
+            if object_type != ObjectType.device:
                 continue
             if vendor_identifier is not None:
                 raise RuntimeError("multiple device objects")
@@ -497,21 +514,33 @@ class Application(
             if not object_identifier:
                 raise RuntimeError("missing object identifier")
 
-            object_type = obj.get("object-type", None)
+            # the object type in the identifier and the object type property,
+            # if there is one, can each be a name or a number (#98)
             implicit_type = object_identifier.split(",")[0]
-            if not object_type:
-                object_type = implicit_type
-            elif object_type != implicit_type:
-                raise RuntimeError("mismatched object type")
+            explicit_type = obj.get("object-type", None)
+            try:
+                object_type = vendor_info.object_type(implicit_type)
+            except ValueError:
+                raise RuntimeError(f"unknown object type: {implicit_type!r}")
+            if explicit_type not in (None, ""):
+                try:
+                    explicit_object_type = vendor_info.object_type(explicit_type)
+                except ValueError:
+                    raise RuntimeError(f"unknown object type: {explicit_type!r}")
+                if int(explicit_object_type) != int(object_type):
+                    raise RuntimeError(
+                        f"mismatched object type: {explicit_type!r}"
+                        f" and {object_identifier!r}"
+                    )
+            if _debug:
+                Application._debug("    - object_type: %r", object_type)
 
             # using vendor info get the appropriate class for this type
-            object_class = vendor_info.get_object_class(
-                vendor_info.object_type(object_type)
-            )
+            object_class = _local_object_class(vendor_info, object_type)
             if _debug:
                 Application._debug("    - object_class: %r", object_class)
             if not object_class:
-                raise RuntimeError("unsupported object type: " + object_type)
+                raise RuntimeError(f"unsupported object type: {object_type}")
 
             # the conversion takes the properties it knows, what is left over
             # can be used by the object, e.g., the data of a File object
@@ -555,7 +584,7 @@ class Application(
             raise RuntimeError(f"missing vendor info: {args.vendoridentifier}")
 
         # get the device object class and make an instance
-        device_object_class = vendor_info.get_object_class(ObjectType.device)
+        device_object_class = _local_object_class(vendor_info, ObjectType.device)
         if not device_object_class:
             raise RuntimeError(
                 f"vendor indentifier {args.vendoridentifier} missing device object class"
@@ -574,7 +603,9 @@ class Application(
             device_object.deviceUUID = uuid.UUID(sc_uuid).bytes
 
         # get the network port object class and make an instance
-        network_port_object_class = vendor_info.get_object_class(ObjectType.networkPort)
+        network_port_object_class = _local_object_class(
+            vendor_info, ObjectType.networkPort
+        )
         if not network_port_object_class:
             raise RuntimeError(
                 f"vendor indentifier {args.vendoridentifier} missing network port object class"
@@ -908,6 +939,17 @@ class Application(
 
             else:
                 raise NotImplementedError(f"{obj.networkType}")
+
+        elif isinstance(obj, StandardNetworkPortObject):
+            # a network port of the standard class only describes a port,
+            # it doesn't have what's needed to make a link layer (#98)
+            Application._warning(
+                "%s is a %s.%s, not a bacpypes3.local.networkport.NetworkPortObject,"
+                " so it has no link layer",
+                obj.objectIdentifier,
+                type(obj).__module__,
+                type(obj).__name__,
+            )
 
         # if this is a schedule object interpret it which will also schedule it
         # to be interpreted again at the next transition

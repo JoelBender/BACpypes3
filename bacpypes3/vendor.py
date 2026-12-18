@@ -118,7 +118,7 @@ class VendorInfo(DebugContents):
         # version built in the __init__ above
         object_type_class = object_class._elements["objectType"]
         if object_type_class is not ObjectType:
-            object_class._elements['objectIdentifier'] = self.object_identifier
+            object_class._elements["objectIdentifier"] = self.object_identifier
 
         self.registered_object_classes[object_type] = object_class
 
