@@ -4,7 +4,44 @@ Notable changes to BACpypes3. Each release also has the full list of merged
 pull requests on the [GitHub releases](https://github.com/JoelBender/BACpypes3/releases)
 page.
 
-## 0.2.1 (2026-12-18)
+## Unreleased
+
+### New features
+
+- **ReadRange server.** ReadRange requests are served for BACnetLIST
+  properties, and for lists that are elements of an array, by position,
+  by sequence number and by time. Log buffers (Trend Log, Trend Log
+  Multiple and Event Log) number their records from Total_Record_Count,
+  wrapping from 4294967295 back to 1. The response is trimmed to what the
+  client accepts and sets the more-items flag. Before, the service was
+  listed in Protocol_Services_Supported but raised `NotImplementedError`.
+  `samples/read-range-server.py` serves a Trend Log with a filled-in
+  buffer, and `samples/read-range-console.py` reads it
+  ([#171](https://github.com/JoelBender/BACpypes3/issues/171),
+  [#215](https://github.com/JoelBender/BACpypes3/pull/215)).
+
+- **Trend Log recording.** `bacpypes3.local.trendlog.TrendLogObject`
+  records a local or remote object property by polling, by COV or when
+  triggered, with the Enable flag, the Start_Time/Stop_Time window,
+  Stop_When_Full, and purging by writing Record_Count = 0. A remote COV
+  source that stops sending notifications puts the log in FAULT.
+  `TrendLogObjectIR` adds BUFFER_READY intrinsic reporting. The records
+  are kept in a store from `bacpypes3.local.logbuffer`: `ListLogBuffer`
+  in memory (the default) or `SQLiteLogBuffer`, which keeps the records
+  and counters so a log carries on after a restart. Trend Log Multiple
+  objects don't record yet. `samples/trend-log-server.py` and
+  `samples/trend-log-sqlite.py` show both stores
+  ([#171](https://github.com/JoelBender/BACpypes3/issues/171),
+  [#236](https://github.com/JoelBender/BACpypes3/pull/236)).
+
+- `change_of_value()` takes a `refresh` interval in seconds to renew the
+  subscription on a fixed schedule, and leaving the context cancels a
+  renewal in progress
+  ([#236](https://github.com/JoelBender/BACpypes3/pull/236)).
+
+- `Application.delete_object()` calls the object's `_pre_delete()`, so a
+  local object can stop its timers and release resources
+  ([#236](https://github.com/JoelBender/BACpypes3/pull/236)).
 
 ### Fixes
 
@@ -12,11 +49,9 @@ page.
   `<PriorityValue(real) 72.5>` when the console reads a priority array,
   rather than `<bacpypes3.basetypes.PriorityValue object at 0x...>`
   ([#115](https://github.com/JoelBender/BACpypes3/issues/115)).
-
-## 0.2.1 (2026-12-18)
-
-### Fixes
-
+- `read_range()` no longer fails when `range_params` is `None`, and
+  casts the elements of an array of lists with the list type
+  ([#215](https://github.com/JoelBender/BACpypes3/pull/215)).
 - A network layer message of a type BACpypes3 doesn't know, such as a
   proprietary message from another vendor, is dropped with a debug message
   instead of raising `RuntimeError`
