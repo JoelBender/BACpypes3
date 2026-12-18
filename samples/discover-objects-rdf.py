@@ -1,277 +1,311 @@
 #!/usr/bin/env python
 
 """
-BACnet CSV & Brick Scanner (FIXED + CONSOLE TABLE)
-==================================================
-1. Simple Discovery (Who-Is only):
-   python discover-objects-rdf.py --low 1 --high 3456799
-
-2. Deep Scan (CSV + RDF + Live Table):
-   python discover-objects-rdf.py --low 1 --high 3456799 --out-dir bacnet_to_223P --console-table
+Discover Devices and Objects
 """
+
+from __future__ import annotations
 
 import sys
 import asyncio
-import csv
-import logging
-from pathlib import Path
-from typing import List
+import argparse
+
+from typing import Any
 
 # --- RDF Imports ---
-from rdflib import Graph  # type: ignore
+from rdflib import Graph, Namespace, URIRef  # type: ignore
 from bacpypes3.rdf import BACnetGraph
+from bacpypes3.rdf.core import set_identifier_functions
 
 # --- BACpypes3 Imports ---
 from bacpypes3.argparse import SimpleArgumentParser
 from bacpypes3.app import Application
 from bacpypes3.pdu import Address
 from bacpypes3.primitivedata import ObjectIdentifier
-from bacpypes3.basetypes import PropertyIdentifier, PriorityArray
-from bacpypes3.apdu import AbortPDU, ErrorRejectAbortNack
+from bacpypes3.basetypes import (
+    ErrorType,
+    ObjectType,
+    PropertyIdentifier,
+    ServicesSupported,
+)
+from bacpypes3.apdu import ErrorRejectAbortNack, IAmRequest
 from bacpypes3.vendor import get_vendor_info
-from bacpypes3.constructeddata import AnyAtomic
 
-# Setup basic logging
-log = logging.getLogger(__name__)
+# globals
+args: argparse.Namespace
 
-def ensure_directory(path_str: str) -> Path:
-    """Creates the directory if it doesn't exist."""
-    p = Path(path_str)
-    p.mkdir(parents=True, exist_ok=True)
-    return p
 
-def format_priority_array(pa: PriorityArray) -> str:
-    """Formats the priority array into a compact string."""
-    if not pa:
-        return ""
-    
-    out_dict = {}
-    for i, p_val in enumerate(pa):
-        priority = i + 1
-        if p_val is not None:
-            choice_name = p_val._choice
-            if choice_name:
-                choice_val = getattr(p_val, choice_name)
-                if isinstance(choice_val, AnyAtomic):
-                    choice_val = choice_val.get_value()
-                out_dict[priority] = str(choice_val)
-        
-    items = [f"{k}: {v}" for k, v in out_dict.items()]
-    return "{" + ", ".join(items) + "}"
+def device_node(
+    device_identifier: ObjectIdentifier,
+) -> URIRef:
+    """Given a device identifer return a URI reference for the device, the
+    default function returns a value from Annex Q.8."""
+    return Namespace(args.namespace)[str(device_identifier[1])]
 
-async def get_device_object_list_robust(
-    app: Application, 
-    device_address: Address, 
-    device_identifier: ObjectIdentifier
-) -> List[ObjectIdentifier]:
+
+# use this function for device node identifiers
+set_identifier_functions(device_node_fn=device_node)
+
+
+# properties written by DeviceGraph.create_object, no need to read them
+CREATED_PROPERTIES = ("object-identifier", "object-type")
+
+# optional properties that are interesting enough to read when supported
+OPTIONAL_PROPERTIES = ("description", "reliability")
+
+
+def required_properties(obj_class: type) -> list[str]:
     """
-    Robustly reads object list with visual feedback (dots).
+    Return the names of the required properties of an object class.  Each
+    class only lists its own required properties in `_required`, so collect
+    them from the class and all of its base classes, base classes first.
     """
-    # 1. Try reading entire array
-    try:
-        val = await app.read_property(device_address, device_identifier, "object-list")
-        if isinstance(val, list): 
-            # print(f" [Success: {len(val)} objects]", file=sys.stderr)
-            return val
-    except (AbortPDU, ErrorRejectAbortNack):
-        pass 
-    except Exception as e:
-        print(f" [Array Read Error: {e}]", file=sys.stderr)
+    property_names: list[str] = []
+    for cls in reversed(obj_class.__mro__):
+        for attr in cls.__dict__.get("_required", ()):
+            property_name = str(PropertyIdentifier(attr))
+            if property_name not in property_names:
+                property_names.append(property_name)
+    return property_names
 
-    # 2. Fallback: Read index by index
-    print(f"\n    (Fallback: Reading index-by-index...)", end="", flush=True, file=sys.stderr)
-    obj_list = []
+
+async def supports_rpm(app: Application, i_am: IAmRequest) -> bool:
+    """
+    Return True if the device supports Read Property Multiple, based on its
+    protocol-services-supported property, which is cached in the device
+    information (same logic as bacpypes3.lib.batchread).
+    """
+    device_address = i_am.pduSource
+
+    # the I-Am processing caches the device information in a separate task,
+    # so it might not be there yet
+    device_info = await app.device_info_cache.get_device_info(device_address)
+    if not device_info:
+        device_info = await app.device_info_cache.set_device_info(i_am)
+
+    # see if protocol-services-supported is cached
+    if device_info.protocol_services_supported is None:
+        try:
+            device_info.protocol_services_supported = await app.read_property(
+                device_address,
+                ObjectIdentifier((ObjectType.device, device_info.device_instance)),
+                "protocol-services-supported",
+            )
+        except ErrorRejectAbortNack:
+            device_info.protocol_services_supported = ServicesSupported([])
+
+    return bool(device_info.protocol_services_supported["read-property-multiple"])
+
+
+async def read_properties_rpm(
+    app: Application,
+    device_address: Address,
+    object_identifier: ObjectIdentifier,
+    obj_proxy: Any,
+) -> bool:
+    """
+    Read the required properties and the interesting optional ones of an
+    object with a single Read Property Multiple request.  Return False if the
+    request failed so the caller can fall back to reading the properties one
+    at a time.
+
+    The property-list property is not returned when reading 'required' (or
+    'all') so it is requested explicitly.
+    """
     try:
-        # Read the Length (Index 0)
-        list_len = await app.read_property(device_address, device_identifier, "object-list", array_index=0)
-        
-        # Loop through indices
-        for i in range(list_len):
-            obj_id = await app.read_property(device_address, device_identifier, "object-list", array_index=i+1)
-            obj_list.append(obj_id)
-            if i % 10 == 0:
-                print(".", end="", flush=True, file=sys.stderr)
-        
-        print(" Done)", file=sys.stderr)
-        return obj_list
-        
+        results = await app.read_property_multiple(
+            device_address,
+            [
+                object_identifier,
+                [PropertyIdentifier.required, "property-list", *OPTIONAL_PROPERTIES],
+            ],
+        )
+    except ErrorRejectAbortNack:
+        return False
     except Exception as e:
-        print(f" Failed: {e})", file=sys.stderr)
-        return []
+        sys.stderr.write(
+            f"error reading {object_identifier} at {device_address} with RPM: {e!r}\n"
+        )
+        return False
+
+    # errors and invalid responses are returned rather than raised
+    if (results is None) or isinstance(results, ErrorRejectAbortNack):
+        return False
+
+    for _, property_identifier, property_array_index, value in results:
+        property_name = str(property_identifier)
+        if property_name in CREATED_PROPERTIES:
+            continue
+
+        # property access errors, unknown datatypes, array elements
+        if (
+            (value is None)
+            or isinstance(value, ErrorType)
+            or (property_array_index is not None)
+        ):
+            continue
+
+        try:
+            setattr(obj_proxy, property_name, value)
+        except AttributeError:
+            continue
+
+    return True
+
+
+async def read_properties_individually(
+    app: Application,
+    device_address: Address,
+    device_identifier: ObjectIdentifier,
+    object_identifier: ObjectIdentifier,
+    obj_class: type,
+    obj_proxy: Any,
+) -> None:
+    """
+    Read the required properties and the interesting optional ones of an
+    object one at a time.
+    """
+    # all of the required properties and some optional ones
+    props = [
+        property_name
+        for property_name in required_properties(obj_class)
+        if property_name not in CREATED_PROPERTIES
+    ]
+    props.extend(
+        property_name
+        for property_name in OPTIONAL_PROPERTIES
+        if property_name not in props
+    )
+
+    for property_name in props:
+        property_identifier = PropertyIdentifier(property_name)
+
+        # given a property identifier, see if the property is
+        # supported by checking the class
+        if not obj_class.get_property_type(property_identifier):
+            continue
+
+        try:
+            val = await app.read_property(
+                device_address, object_identifier, property_identifier
+            )
+
+            # Add to RDF
+            setattr(obj_proxy, property_name, val)
+
+        except (ErrorRejectAbortNack, AttributeError):
+            continue
+        except Exception as e:
+            sys.stderr.write(
+                f"error reading {property_name} from {object_identifier} of {device_identifier}: {e}\n"
+            )
+            continue
+
 
 async def main() -> None:
+    global args
+
     # 1. Parse Arguments
     parser = SimpleArgumentParser()
-    parser.add_argument("--low", type=int, required=True, help="Low Device Instance Limit")
-    parser.add_argument("--high", type=int, required=True, help="High Device Instance Limit")
-    parser.add_argument("--verbose", action="store_true", help="Print detailed property reads errors")
-    
-    # NEW ARG: Console Table
-    parser.add_argument("--console-table", action="store_true", help="Print a nice table of points to console while scanning")
-
-    parser.add_argument(
-        "--out-dir", 
-        nargs='?', 
-        const="BACpypes3/samples/bacnet_to_223P", 
-        help="If set, performs Deep Scan and saves to dir."
-    )
-    
-    parser.add_argument("--filename", default="site_scan", help="Base filename for outputs")
-
+    parser.add_argument("low", type=int, help="Device Instance Low Limit")
+    parser.add_argument("high", type=int, help="Device Instance High Limit")
+    parser.add_argument("--namespace", default="http://example.com/", help="Namespace")
     args = parser.parse_args()
-
-    # Detect Mode
-    simple_mode = args.out_dir is None
-    verbose = args.verbose
-    show_table = args.console_table
 
     # 2. Setup App
     app = Application.from_args(args)
 
     try:
-        print(f"--- Broadcasting Who-Is {args.low} - {args.high} ---", file=sys.stderr)
         i_ams = await app.who_is(args.low, args.high)
-        
         if not i_ams:
-            print("No devices found.", file=sys.stderr)
             return
-
-        # --- SIMPLE MODE ---
-        if simple_mode:
-            print(f"\nFound {len(i_ams)} Device(s) (Run with --out-dir to Deep Scan):")
-            print("-" * 60)
-            for i_am in i_ams:
-                dev_id = i_am.iAmDeviceIdentifier
-                vendor = get_vendor_info(i_am.vendorID)
-                vendor_name = getattr(vendor, "vendor_name", f"Vendor {i_am.vendorID}")
-                print(f"  Device {dev_id[1]:<10} | {str(i_am.pduSource):<20} | {vendor_name}")
-            print("-" * 60)
-            return
-
-        # --- DEEP SCAN MODE ---
-        out_dir = ensure_directory(args.out_dir)
-        csv_path = out_dir / f"{args.filename}.csv"
-        ttl_path = out_dir / f"{args.filename}.ttl"
-
-        print(f"Found {len(i_ams)} devices. Starting Deep Scan -> {out_dir} ...", file=sys.stderr)
-
-        # Init CSV
-        csv_file = open(csv_path, 'w', newline='', encoding='utf-8')
-        fieldnames = [
-            "DeviceID", "IP", "ObjType", "ObjInst", "Name", "Description", 
-            "PresentValue", "Units", "Reliability", "OutOfService", "PriorityArray"
-        ]
-        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
-        writer.writeheader()
 
         # Init RDF
         g = Graph()
         bacnet_graph = BACnetGraph(g)
+        bacnet_graph.bind_namespace("ns", args.namespace)
 
         for i_am in i_ams:
-            dev_addr = i_am.pduSource
-            dev_id = i_am.iAmDeviceIdentifier
-            dev_inst = dev_id[1]
+            device_address = i_am.pduSource
+            device_identifier = i_am.iAmDeviceIdentifier
             vendor_info = get_vendor_info(i_am.vendorID)
-            
-            print(f"\n-> Processing Device {dev_inst} @ {dev_addr}", file=sys.stderr)
 
             # RDF Device Node
-            dev_graph = bacnet_graph.create_device(dev_addr, dev_id)
+            dev_graph = bacnet_graph.create_device(device_address, device_identifier)
+            dev_obj = dev_graph.create_object(device_identifier)
 
-            # --- Process Device Object (Row 1) ---
-            dev_name = ""
-            dev_desc = ""
+            # check for Read Property Multiple support
+            use_rpm = await supports_rpm(app, i_am)
+            sys.stderr.write(
+                f"{device_identifier} at {device_address}: "
+                f"{'using' if use_rpm else 'not using'} ReadPropertyMultiple\n"
+            )
+
+            # get at least the basic information from the device in case it
+            # doesn't support the object-list property
+            for property_name in ("object-name", "description", "vendor-identifier"):
+                try:
+                    property_value = await app.read_property(
+                        device_address, device_identifier, property_name
+                    )
+                    setattr(dev_obj, property_name, property_value)
+                except (ErrorRejectAbortNack, AttributeError):
+                    continue
+                except Exception as e:
+                    sys.stderr.write(
+                        f"error reading {property_name} from {device_identifier} at {device_address}: {e}\n"
+                    )
+                    continue
+
+            # get the object list, all at once if possible, otherwise one
+            # element at a time
             try:
-                dev_name = await app.read_property(dev_addr, dev_id, "object-name")
-                dev_desc = await app.read_property(dev_addr, dev_id, "description")
-                setattr(dev_graph, "object-name", dev_name)
-                setattr(dev_graph, "description", dev_desc)
-            except: pass
+                obj_list = await app.read_object_list(
+                    device_address, device_identifier
+                )
+            except (ErrorRejectAbortNack, Exception) as e:
+                sys.stderr.write(
+                    f"error reading object-list from {device_identifier} at {device_address}: {e}\n"
+                )
+                obj_list = []
 
-            writer.writerow({
-                "DeviceID": dev_inst, "IP": str(dev_addr), "ObjType": "device", "ObjInst": dev_inst,
-                "Name": dev_name, "Description": dev_desc,
-                "PresentValue": "", "Units": "", "Reliability": "", "OutOfService": "", "PriorityArray": ""
-            })
+            # the device object is always there, even when the object list
+            # is empty or could not be read, so read its required properties
+            obj_list = list(obj_list)
+            if device_identifier not in obj_list:
+                obj_list.insert(0, device_identifier)
 
-            # --- Process Sub-Objects ---
-            obj_list = await get_device_object_list_robust(app, dev_addr, dev_id)
+            for object_identifier in obj_list:
+                obj_proxy = dev_graph.create_object(object_identifier)
 
-            if not obj_list:
-                print(f"    ! No objects found or read failed.", file=sys.stderr)
-                continue
-            
-            # Print Table Header if requested
-            if show_table:
-                print(f"    {'Type':<20} {'Inst':<8} {'Name':<30} {'Value':<15} {'Priorities'}")
-                print(f"    {'-'*20} {'-'*8} {'-'*30} {'-'*15} {'-'*20}")
+                # given the object type from its object id, see if the
+                # corresponding class is supported
+                obj_class = vendor_info.get_object_class(object_identifier[0])
+                if not obj_class:
+                    continue
 
-            for obj_id in obj_list:
-                obj_proxy = dev_graph.create_object(obj_id)
-                obj_class = vendor_info.get_object_class(obj_id[0])
-                if not obj_class: continue
+                # all at once if possible, otherwise one at a time
+                if not (
+                    use_rpm
+                    and await read_properties_rpm(
+                        app, device_address, object_identifier, obj_proxy
+                    )
+                ):
+                    await read_properties_individually(
+                        app,
+                        device_address,
+                        device_identifier,
+                        object_identifier,
+                        obj_class,
+                        obj_proxy,
+                    )
 
-                row_data = {
-                    "DeviceID": dev_inst, "IP": str(dev_addr), "ObjType": str(obj_id[0]), "ObjInst": obj_id[1],
-                    "Name": "", "Description": "", "PresentValue": "",
-                    "Units": "", "Reliability": "", "OutOfService": "", "PriorityArray": ""
-                }
-
-                props = ["object-name", "description", "present-value", "units", "reliability", "out-of-service", "priority-array"]
-
-                for prop_name in props:
-                    prop_id = PropertyIdentifier(prop_name)
-                    if not obj_class.get_property_type(prop_id): continue
-
-                    try:
-                        val = await app.read_property(dev_addr, obj_id, prop_id)
-                        
-                        # Add to RDF
-                        setattr(obj_proxy, prop_name, val) 
-
-                        # Add to CSV
-                        if prop_name == "object-name": row_data["Name"] = val
-                        elif prop_name == "description": row_data["Description"] = val
-                        elif prop_name == "present-value":
-                            if isinstance(val, AnyAtomic): val = val.get_value()
-                            row_data["PresentValue"] = str(val)
-                        elif prop_name == "units": row_data["Units"] = str(val)
-                        elif prop_name == "reliability": row_data["Reliability"] = str(val)
-                        elif prop_name == "out-of-service": row_data["OutOfService"] = 1 if val else 0
-                        elif prop_name == "priority-array": row_data["PriorityArray"] = format_priority_array(val)
-                        
-                    except (ErrorRejectAbortNack, AttributeError): 
-                        continue
-                    except Exception as e:
-                        if verbose: print(f"      Err reading {prop_name}: {e}", file=sys.stderr)
-                
-                # Write to CSV
-                writer.writerow(row_data)
-
-                # Print to Console Table
-                if show_table:
-                    # Truncate for cleaner output
-                    d_name = str(row_data['Name'])
-                    d_val = str(row_data['PresentValue'])
-                    display_name = (d_name[:28] + '..') if len(d_name) > 28 else d_name
-                    display_val = (d_val[:13] + '..') if len(d_val) > 13 else d_val
-                    
-                    print(f"    {str(obj_id[0]):<20} {str(obj_id[1]):<8} {display_name:<30} {display_val:<15} {row_data['PriorityArray']}")
-
-        # Save Files
-        print(f"\nSaving RDF to {ttl_path}...", file=sys.stderr)
-        with open(ttl_path, "wb") as f:
-            g.serialize(f, format="turtle")
-        
-        print(f"Saving CSV to {csv_path}...", file=sys.stderr)
-        print("Done.", file=sys.stderr)
+        print(g.serialize(format="turtle"))
 
     finally:
-        if not simple_mode and 'csv_file' in locals():
-            csv_file.close()
         if app:
             app.close()
+
 
 if __name__ == "__main__":
     asyncio.run(main())

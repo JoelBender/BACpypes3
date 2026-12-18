@@ -82,6 +82,10 @@ be used if they are available:
 
 * `websockets <https://pypi.org/project/websockets/>`_ is required for
   BACnet/SC communications (still being developed)
+* `cryptography <https://pypi.org/project/cryptography/>`_ is used by a
+  BACnet/SC network port to generate a new key pair and certificate signing
+  request (the GENERATE_CSR_FILE command) and to check a new operational
+  certificate before it is activated, it is the ``cryptography`` extra
 * `ifaddr <https://pypi.org/project/ifaddr/>`_ is used to resolve interface
   names with IPv4 and IPv6 addresses.  The `netifaces <https://pypi.org/project/netifaces/>`_
   package can also be used but it is no longer being maintained.

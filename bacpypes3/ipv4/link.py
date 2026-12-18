@@ -44,11 +44,23 @@ class NormalLinkLayer(BIPNormal):
     multiplexer: UDPMultiplexer
     server: IPv4DatagramServer
 
-    def __init__(self, local_address: IPv4Address, bind_socket: Optional[socket]=None, **kwargs) -> None:
+    def __init__(
+        self,
+        local_address: IPv4Address,
+        bind_socket: Optional[socket] = None,
+        no_broadcast: bool = False,
+        bind_broadcast_socket: Optional[socket] = None,
+        **kwargs,
+    ) -> None:
+        """
+        A `bind_socket` is used for unicast only, provide a
+        `bind_broadcast_socket` as well to send and receive broadcasts.
+        """
         if _debug:
             NormalLinkLayer._debug(
-                "__init__ %r %r",
+                "__init__ %r no_broadcast=%r %r",
                 local_address,
+                no_broadcast,
                 kwargs,
             )
         BIPNormal.__init__(self, **kwargs)
@@ -57,7 +69,12 @@ class NormalLinkLayer(BIPNormal):
         # on the UDP multiplexer
         self.codec = BVLLCodec()
         self.multiplexer = UDPMultiplexer()
-        self.server = IPv4DatagramServer(local_address, bind_socket=bind_socket)
+        self.server = IPv4DatagramServer(
+            local_address,
+            no_broadcast=no_broadcast,
+            bind_socket=bind_socket,
+            bind_broadcast_socket=bind_broadcast_socket,
+        )
 
         bind(self, self.codec, self.multiplexer.annexJ)  # type: ignore[arg-type]
         bind(self.multiplexer, self.server)  # type: ignore[arg-type]
@@ -85,11 +102,24 @@ class ForeignLinkLayer(BIPForeign):
     multiplexer: UDPMultiplexer
     server: IPv4DatagramServer
 
-    def __init__(self, local_address: IPv4Address, **kwargs) -> None:
+    def __init__(
+        self,
+        local_address: IPv4Address,
+        bind_socket: Optional[socket] = None,
+        no_broadcast: bool = True,
+        **kwargs,
+    ) -> None:
+        """
+        A foreign device sends its broadcasts to the BBMD and drops the
+        broadcasts it receives, so by default it does not open a broadcast
+        socket (like ForeignApplication).  A `bind_socket` is used for
+        unicast only, which is all a foreign device needs.
+        """
         if _debug:
             ForeignLinkLayer._debug(
-                "__init__ %r %r",
+                "__init__ %r no_broadcast=%r %r",
                 local_address,
+                no_broadcast,
                 kwargs,
             )
         BIPForeign.__init__(self, **kwargs)
@@ -98,7 +128,9 @@ class ForeignLinkLayer(BIPForeign):
         # on the UDP multiplexer
         self.codec = BVLLCodec()
         self.multiplexer = UDPMultiplexer()
-        self.server = IPv4DatagramServer(local_address)
+        self.server = IPv4DatagramServer(
+            local_address, no_broadcast=no_broadcast, bind_socket=bind_socket
+        )
 
         bind(self, self.codec, self.multiplexer.annexJ)  # type: ignore[arg-type]
         bind(self.multiplexer, self.server)  # type: ignore[arg-type]
@@ -126,11 +158,23 @@ class BBMDLinkLayer(BIPBBMD):
     multiplexer: UDPMultiplexer
     server: IPv4DatagramServer
 
-    def __init__(self, local_address: IPv4Address, **kwargs) -> None:
+    def __init__(
+        self,
+        local_address: IPv4Address,
+        bind_socket: Optional[socket] = None,
+        no_broadcast: bool = False,
+        bind_broadcast_socket: Optional[socket] = None,
+        **kwargs,
+    ) -> None:
+        """
+        A `bind_socket` is used for unicast only, provide a
+        `bind_broadcast_socket` as well to send and receive broadcasts.
+        """
         if _debug:
             BBMDLinkLayer._debug(
-                "__init__ %r %r",
+                "__init__ %r no_broadcast=%r %r",
                 local_address,
+                no_broadcast,
                 kwargs,
             )
         BIPBBMD.__init__(self, local_address, **kwargs)
@@ -139,7 +183,12 @@ class BBMDLinkLayer(BIPBBMD):
         # on the UDP multiplexer
         self.codec = BVLLCodec()
         self.multiplexer = UDPMultiplexer()
-        self.server = IPv4DatagramServer(local_address)
+        self.server = IPv4DatagramServer(
+            local_address,
+            no_broadcast=no_broadcast,
+            bind_socket=bind_socket,
+            bind_broadcast_socket=bind_broadcast_socket,
+        )
 
         bind(self, self.codec, self.multiplexer.annexJ)  # type: ignore[arg-type]
         bind(self.multiplexer, self.server)  # type: ignore[arg-type]

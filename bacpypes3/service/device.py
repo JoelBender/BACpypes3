@@ -7,10 +7,13 @@ from __future__ import annotations
 import asyncio
 
 from typing import (
+    Any,
     Callable,
     Dict,
     List,
     Optional,
+    Set,
+    Union,
 )
 
 from ..debugging import bacpypes_debugging, ModuleLogger
@@ -27,13 +30,15 @@ from ..primitivedata import (
     CharacterString,
     ObjectIdentifier,
 )
-from ..basetypes import WhoHasLimits, WhoHasObject
+from ..basetypes import NetworkPortCommand, WhoHasLimits, WhoHasObject
 from ..apdu import (
     WhoIsRequest,
     IAmRequest,
     WhoHasRequest,
     IHaveRequest,
     DeviceCommunicationControlRequest,
+    ReinitializeDeviceRequest,
+    ReinitializeDeviceRequestReinitializedStateOfDevice,
     SimpleAckPDU,
 )
 
@@ -127,8 +132,19 @@ class WhoIsFuture:
         if (self.high_limit is not None) and (device_instance > self.high_limit):
             return
 
-        # if we're only looking for one we found it
+        # if we're only looking for one we found it - but the future may
+        # already be resolved: who_is_timeout() can fire (or a previous
+        # matching I-Am can arrive) before who_is_done() has had a chance
+        # to run and remove this future from app._who_is_futures, because
+        # add_done_callback() schedules that removal rather than running
+        # it synchronously with set_result(). A duplicate/retransmitted
+        # I-Am, or simply more than one device replying to the same
+        # Who-Is, hits this every time without the guard.
         if self.only_one:
+            if self.future.done():
+                if _debug:
+                    WhoIsFuture._debug("    - already resolved, ignoring")
+                return
             if _debug:
                 WhoIsFuture._debug("    - found it")
             self.future.set_result([apdu])
@@ -157,6 +173,14 @@ class WhoIsFuture:
         future."""
         if _debug:
             WhoIsFuture._debug("who_is_timeout")
+
+        # match() may have already resolved this future (see the comment
+        # there) if an I-Am arrived in the same event loop iteration that
+        # the timeout was scheduled to fire in
+        if self.future.done():
+            if _debug:
+                WhoIsFuture._debug("    - already resolved, ignoring")
+            return
 
         self.future.set_result(list(self.i_ams.values()))
 
@@ -704,3 +728,109 @@ class DeviceCommunicationControlServices:
         if self._dcc_enable_handle:
             self._dcc_enable_handle.cancel()
             self._dcc_enable_handle = None
+
+
+#
+#   Reinitialize Device
+#
+
+
+@bacpypes_debugging
+class ReinitializeDeviceServices:
+    """
+    ReinitializeDevice (Clause 16.4), ACTIVATE_CHANGES activates the pending
+    changes of the Network Port objects (Clause 12.56), see
+    Application.prepare_changes().  The other states are not supported, a
+    Python process doesn't reboot itself.  If the device object has a
+    `_reinitialize_password` the request needs it.
+    """
+
+    _debug: Callable[..., None]
+    _exception: Callable[..., None]
+
+    # the changes being activated after the Result(+)
+    _reinitialize_tasks: Set[asyncio.Future]
+
+    async def do_ReinitializeDeviceRequest(
+        self, apdu: ReinitializeDeviceRequest
+    ) -> None:
+        if _debug:
+            ReinitializeDeviceServices._debug("do_ReinitializeDeviceRequest %r", apdu)
+
+        password = getattr(self.device_object, "_reinitialize_password", None)
+        if password and (
+            (apdu.password is None) or (str(apdu.password) != str(password))
+        ):
+            raise ExecutionError(errorClass="security", errorCode="passwordFailure")
+
+        state = apdu.reinitializedStateOfDevice
+        if state != ReinitializeDeviceRequestReinitializedStateOfDevice.activateChanges:
+            raise ExecutionError(
+                errorClass="services", errorCode="optionalFunctionalityNotSupported"
+            )
+
+        # a Network Port command like GENERATE_CSR_FILE is configuring the
+        # device
+        for obj in list(self.objectIdentifier.values()):
+            command = getattr(obj, "command", None)
+            if (
+                isinstance(command, NetworkPortCommand)
+                and command != NetworkPortCommand.idle
+            ):
+                raise ExecutionError(
+                    errorClass="device", errorCode="configurationInProgress"
+                )
+
+        # the property values are validated before the Result(+)
+        try:
+            changes = self.prepare_changes()
+        except ExecutionError as err:
+            if _debug:
+                ReinitializeDeviceServices._debug("    - validation: %r", err)
+            raise ExecutionError(
+                errorClass="property", errorCode="invalidConfigurationData"
+            ) from err
+
+        await self.response(SimpleAckPDU(context=apdu))
+
+        # then the changes, which can restart the port the request came in
+        # on, so after the response is on its way
+        if changes:
+            if not hasattr(self, "_reinitialize_tasks"):
+                self._reinitialize_tasks = set()
+            task = asyncio.ensure_future(self._activate(changes))
+            self._reinitialize_tasks.add(task)
+            task.add_done_callback(self._reinitialize_tasks.discard)
+
+    async def _activate(self, changes: List[Callable[[], Any]]) -> None:
+        for apply in changes:
+            try:
+                await apply()
+            except Exception as err:
+                ReinitializeDeviceServices._exception(
+                    "activating changes failed: %r", err
+                )
+
+    async def reinitialize_device(
+        self,
+        address: Union[Address, str],
+        state: Union[ReinitializeDeviceRequestReinitializedStateOfDevice, str, int],
+        password: Optional[str] = None,
+    ) -> None:
+        """
+        Send a ReinitializeDevice request, e.g. with 'activate-changes', an
+        error raises an ErrorRejectAbortNack.
+        """
+        if _debug:
+            ReinitializeDeviceServices._debug(
+                "reinitialize_device %r %r", address, state
+            )
+        if isinstance(address, str):
+            address = Address(address)
+        request = ReinitializeDeviceRequest(
+            reinitializedStateOfDevice=state,
+            destination=address,
+        )
+        if password is not None:
+            request.password = password
+        await self.request(request)

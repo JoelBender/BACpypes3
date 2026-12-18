@@ -6,11 +6,12 @@ Test Date
 ---------
 """
 
+import datetime
 import unittest
 import pytest
 
 from bacpypes3.debugging import bacpypes_debugging, ModuleLogger, xtob
-from bacpypes3.primitivedata import Tag, TagClass, TagNumber, TagList, Date
+from bacpypes3.primitivedata import Tag, TagClass, TagNumber, TagList, Date, DatePattern
 from bacpypes3.rdf.util import (
     date_encode as rdf_date_encode,
     date_decode as rdf_date_decode,
@@ -104,6 +105,43 @@ class TestDate(unittest.TestCase):
         assert obj == (101, 3, 4, 5)
         assert str(obj) == "2001-3-4 fri"
 
+        # the first year that fits in the octet
+        obj = Date((1900, 1, 1, 1))
+        assert obj == (0, 1, 1, 1)
+        assert str(obj) == "1900-1-1 mon"
+
+        # the last year, 2155 would be the unspecified year
+        obj = Date((2154, 12, 31, 2))
+        assert obj == (254, 12, 31, 2)
+        for year in (2155, 2200):
+            with self.assertRaises(ValueError):
+                Date((year, 1, 1, 255))
+
+        # neither a full year nor the year octet, these failed later in
+        # encode() rather than here
+        obj = Date((255, 1, 1, 255))
+        assert obj == (255, 1, 1, 255)
+        for year in (-1, 256, 1000, 1899):
+            with self.assertRaises(ValueError):
+                Date((year, 1, 1, 255))
+
+    def test_date_year_out_of_range(self):
+        if _debug:
+            TestDate._debug("test_date_year_out_of_range")
+
+        assert Date("2154-12-31") == (254, 12, 31, 2)
+        assert Date(datetime.date(2154, 12, 31)) == (254, 12, 31, 2)
+
+        # 2155 was read as the unspecified year
+        for value in (
+            "2155-01-01",
+            "2200-01-01",
+            datetime.date(2155, 1, 1),
+            datetime.date(1899, 12, 31),
+        ):
+            with self.assertRaises(ValueError):
+                Date(value)
+
     def test_date_string(self):
         if _debug:
             TestDate._debug("test_date_string")
@@ -131,6 +169,22 @@ class TestDate(unittest.TestCase):
         obj = Date("1901-*-* mon")
         assert obj == (1, 255, 255, 1)
         assert str(obj) == "1901-*-* mon"
+
+        # every December 25, the year-month-day form wins over the
+        # month-day-year and day-month-year forms
+        obj = Date("*-12-25")
+        assert obj == (255, 12, 25, 255)
+        assert str(obj) == "*-12-25 *"
+        assert Date(str(obj)) == obj
+
+        obj = DatePattern("*-06-01 *")
+        assert obj == (255, 6, 1, 255)
+
+        # without a four digit year or a wildcard first field the order is
+        # still ambiguous
+        for value in ("06-01-2026", "01-06-*"):
+            with self.assertRaises(ValueError):
+                Date(value)
 
     def test_date_copy(self):
         if _debug:

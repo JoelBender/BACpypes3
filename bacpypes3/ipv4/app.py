@@ -62,6 +62,7 @@ class NormalApplication(
         local_address: Address,
         device_info_cache: Optional[DeviceInfoCache] = None,
         bind_socket: Optional[socket] = None,
+        bind_broadcast_socket: Optional[socket] = None,
     ) -> None:
         if _debug:
             NormalApplication._debug(
@@ -78,7 +79,7 @@ class NormalApplication(
 
         # a application service access point will be needed
         self.asap = ApplicationServiceAccessPoint(
-            self.device_object, self.device_info_cache
+            device_object, self.device_info_cache
         )
         if _debug:
             NormalApplication._debug("    - asap: %r", self.asap)
@@ -98,7 +99,11 @@ class NormalApplication(
         bind(self, self.asap, self.nsap)
 
         # create a "normal" virtual link layer
-        self.normal = NormalLinkLayer(local_address)
+        self.normal = NormalLinkLayer(
+            local_address,
+            bind_socket=bind_socket,
+            bind_broadcast_socket=bind_broadcast_socket,
+        )
         if _debug:
             NormalApplication._debug("    - asap: %r", self.asap)
 
@@ -107,6 +112,10 @@ class NormalApplication(
 
         # add the device object
         self.add_object(device_object)
+
+    async def ready(self) -> None:
+        """Wait for the link layer socket(s) to be bound."""
+        await self.normal.server.ready()
 
     def close(self):
         if _debug:
@@ -149,7 +158,7 @@ class ForeignApplication(
 
         # a application service access point will be needed
         self.asap = ApplicationServiceAccessPoint(
-            self.device_object, self.device_info_cache
+            device_object, self.device_info_cache
         )
 
         # a network service access point will be needed
@@ -209,6 +218,7 @@ class BBMDApplication(
         local_address: Address,
         device_info_cache: Optional[DeviceInfoCache] = None,
         bind_socket: Optional[socket] = None,
+        bind_broadcast_socket: Optional[socket] = None,
     ) -> None:
         if _debug:
             BBMDApplication._debug(
@@ -225,7 +235,7 @@ class BBMDApplication(
 
         # a application service access point will be needed
         self.asap = ApplicationServiceAccessPoint(
-            self.device_object, self.device_info_cache
+            device_object, self.device_info_cache
         )
 
         # a network service access point will be needed
@@ -242,7 +252,11 @@ class BBMDApplication(
         self.bbmd = BIPBBMD(local_address)
         self.codec = BVLLCodec()
         self.multiplexer = UDPMultiplexer()
-        self.server = IPv4DatagramServer(local_address, bind_socket=bind_socket)
+        self.server = IPv4DatagramServer(
+            local_address,
+            bind_socket=bind_socket,
+            bind_broadcast_socket=bind_broadcast_socket,
+        )
 
         bind(self.bbmd, self.codec, self.multiplexer.annexJ)  # type: ignore[arg-type]
         bind(self.multiplexer, self.server)  # type: ignore[arg-type]
