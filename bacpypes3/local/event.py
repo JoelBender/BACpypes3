@@ -726,7 +726,8 @@ class EventAlgorithm(Algorithm, DebugContents):
                 network_number = recipient.address.networkNumber
                 mac_address = recipient.address.macAddress
 
-                if network_number == 0:
+                # no network number is the local network too (#25)
+                if not network_number:
                     if not mac_address:
                         pdu_destination = LocalBroadcast()
                     else:
