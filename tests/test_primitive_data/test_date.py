@@ -117,6 +117,14 @@ class TestDate(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Date((year, 1, 1, 255))
 
+        # neither a full year nor the year octet, these failed later in
+        # encode() rather than here
+        obj = Date((255, 1, 1, 255))
+        assert obj == (255, 1, 1, 255)
+        for year in (-1, 256, 1000, 1899):
+            with self.assertRaises(ValueError):
+                Date((year, 1, 1, 255))
+
     def test_date_year_out_of_range(self):
         if _debug:
             TestDate._debug("test_date_year_out_of_range")

@@ -2151,6 +2151,10 @@ class DatePattern(Atomic, tuple):
                     raise ValueError("invalid year")
                 arg = (year - 1900,) + arg[1:]
 
+            # otherwise it is the year octet, 255 for the unspecified year
+            elif not (0 <= year <= 255):
+                raise ValueError("invalid year")
+
         elif isinstance(arg, datetime.date):
             # 1900 + 255 would be the unspecified year
             if not (1900 <= arg.year <= 2154):
