@@ -5,7 +5,6 @@ BACnet IPv4 Virtual Link Layer Service
 from __future__ import annotations
 
 import asyncio
-from asyncio.exceptions import TimeoutError
 from typing import Callable, Dict, List, Optional, cast
 
 from ..debugging import ModuleLogger, DebugContents, bacpypes_debugging
@@ -490,7 +489,7 @@ class BIPForeign(BVLLServiceAccessPoint, DebugContents):
                         self._registration_event.wait(),
                         timeout=REGISTRATION_TIMEOUT,
                     )
-                except TimeoutError:
+                except asyncio.TimeoutError:
                     if _debug:
                         BIPForeign._debug("    - packet dropped, unregistered")
                     return
