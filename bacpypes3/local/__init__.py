@@ -23,3 +23,5 @@ from . import fault
 from . import file
 from . import networkport
 from . import schedule
+from . import logbuffer
+from . import trendlog

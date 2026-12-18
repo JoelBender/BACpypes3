@@ -935,6 +935,11 @@ class Application(
         del self.objectName[object_name]
         del self.objectIdentifier[object_identifier]
 
+        # give the object a chance to stop timers and release resources
+        pre_delete = getattr(obj, "_pre_delete", None)
+        if pre_delete:
+            pre_delete()
+
         # let the object knows it's no longer associated with an application
         obj._app = None
 

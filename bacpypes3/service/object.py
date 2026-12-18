@@ -1485,36 +1485,43 @@ class ReadRangeServices:
         else:
             raise ExecutionError(errorClass="services", errorCode="propertyIsNotAList")
 
-        # get the value
-        try:
-            value = await obj.read_property(
-                apdu.propertyIdentifier, apdu.propertyArrayIndex
-            )
-        except AttributeError:
-            raise PropertyError(errorCode="unknownProperty")
-        if value is None:
-            raise PropertyError(errorCode="unknownProperty")
-        items = list(value)
+        is_log_buffer = (apdu.propertyArrayIndex is None) and (
+            getattr(apdu.propertyIdentifier, "attr", None) == "logBuffer"
+        )
+
+        # a local log object with a log buffer store (see local/logbuffer.py)
+        # is used directly so only the records in the response are fetched
+        items: _Any = getattr(obj, "_log_buffer", None) if is_log_buffer else None
+        if (items is None) or (not hasattr(items, "select_by_time")):
+            # get the value
+            try:
+                value = await obj.read_property(
+                    apdu.propertyIdentifier, apdu.propertyArrayIndex
+                )
+            except AttributeError:
+                raise PropertyError(errorCode="unknownProperty")
+            if value is None:
+                raise PropertyError(errorCode="unknownProperty")
+            items = list(value)
         length = len(items)
         if _debug:
             ReadRangeServices._debug("    - length: %r", length)
 
         # log buffers number their records, the newest one is numbered by the
         # total record count
-        sequence_numbers: Optional[list] = None
-        if (apdu.propertyArrayIndex is None) and (
-            getattr(apdu.propertyIdentifier, "attr", None) == "logBuffer"
-        ):
+        first_sequence_number: Optional[int] = None
+        if is_log_buffer:
             try:
                 total_record_count = await obj.read_property("totalRecordCount")
             except AttributeError:
                 total_record_count = None
             if total_record_count is not None:
-                sequence_numbers = _sequence_numbers(int(total_record_count), length)
+                first_sequence_number = _first_sequence_number(
+                    int(total_record_count), length
+                )
         if _debug:
             ReadRangeServices._debug(
-                "    - sequence numbers: %r",
-                sequence_numbers and (sequence_numbers[0], sequence_numbers[-1]),
+                "    - first sequence number: %r", first_sequence_number
             )
 
         # pick the run of items, the direction tells which end of the run to
@@ -1533,7 +1540,7 @@ class ReadRangeServices:
             start, stop = _select_by_position(length, spec.referenceIndex, spec.count)
 
         elif range_.bySequenceNumber is not None:
-            if sequence_numbers is None:
+            if first_sequence_number is None:
                 raise ExecutionError(
                     errorClass="services", errorCode="datatypeNotSupported"
                 )
@@ -1543,11 +1550,11 @@ class ReadRangeServices:
             backwards = spec.count < 0
             with_sequence_number = True
             start, stop = _select_by_sequence_number(
-                sequence_numbers, spec.referenceSequenceNumber, spec.count
+                first_sequence_number, length, spec.referenceSequenceNumber, spec.count
             )
 
         elif range_.byTime is not None:
-            if sequence_numbers is None:
+            if first_sequence_number is None:
                 raise ExecutionError(
                     errorClass="services", errorCode="datatypeNotSupported"
                 )
@@ -1559,11 +1566,17 @@ class ReadRangeServices:
                 raise ParameterOutOfRange("referenceTime")
             backwards = spec.count < 0
             with_sequence_number = True
-            start, stop = _select_by_time(
-                [_timestamp_value(getattr(item, "timestamp", None)) for item in items],
-                reference_time,
-                spec.count,
-            )
+            if hasattr(items, "select_by_time"):
+                start, stop = items.select_by_time(reference_time, spec.count)
+            else:
+                start, stop = _select_by_time(
+                    [
+                        _timestamp_value(getattr(item, "timestamp", None))
+                        for item in items
+                    ],
+                    reference_time,
+                    spec.count,
+                )
 
         else:
             raise MissingRequiredParameter("range")
@@ -1584,13 +1597,16 @@ class ReadRangeServices:
         if with_sequence_number and (stop > start):
             resp.firstSequenceNumber = _MAX_SEQUENCE_NUMBER
 
+        # the items in the run, fetched once
+        run = list(items[start:stop])
+
         # trim the run to the size the client will accept
         budget = self._read_range_budget(apdu)
         more_items = False
         if budget is not None:
             budget -= len(Sequence.encode(resp).encode().pduData)
             fit = 0
-            for item in items[start:stop][::-1] if backwards else items[start:stop]:
+            for item in run[::-1] if backwards else run:
                 budget -= len(list_type([item]).encode().encode().pduData)
                 if budget < 0:
                     break
@@ -1598,8 +1614,10 @@ class ReadRangeServices:
             if fit < stop - start:
                 more_items = True
                 if backwards:
+                    run = run[len(run) - fit :]
                     start = stop - fit
                 else:
+                    run = run[:fit]
                     stop = start + fit
         if _debug:
             ReadRangeServices._debug(
@@ -1615,9 +1633,9 @@ class ReadRangeServices:
             ]
         )
         resp.itemCount = stop - start
-        resp.itemData = list_type(items[start:stop])
+        resp.itemData = list_type(run)
         if with_sequence_number and (stop > start):
-            resp.firstSequenceNumber = sequence_numbers[start]
+            resp.firstSequenceNumber = _sequence_number(first_sequence_number, start)
         else:
             resp.firstSequenceNumber = None
         if _debug:
@@ -1669,15 +1687,26 @@ class ReadRangeServices:
 _MAX_SEQUENCE_NUMBER = 4294967295
 
 
+def _first_sequence_number(total_record_count: int, length: int) -> int:
+    """
+    Return the sequence number of the oldest record in a log buffer, the
+    newest record is numbered by the total record count.
+    """
+    return (total_record_count - length) % _MAX_SEQUENCE_NUMBER + 1
+
+
+def _sequence_number(first_sequence_number: int, index: int) -> int:
+    """Return the sequence number of the record at a position (from zero)."""
+    return (first_sequence_number - 1 + index) % _MAX_SEQUENCE_NUMBER + 1
+
+
 def _sequence_numbers(total_record_count: int, length: int) -> list:
     """
     Return the sequence numbers of the records in a log buffer, oldest first,
     where the newest record is numbered by the total record count.
     """
-    return [
-        (total_record_count - length + i) % _MAX_SEQUENCE_NUMBER + 1
-        for i in range(length)
-    ]
+    first_sequence_number = _first_sequence_number(total_record_count, length)
+    return [_sequence_number(first_sequence_number, i) for i in range(length)]
 
 
 def _select_by_position(
@@ -1701,18 +1730,19 @@ def _select_by_position(
 
 
 def _select_by_sequence_number(
-    sequence_numbers: list, reference: int, count: int
+    first_sequence_number: int, length: int, reference: int, count: int
 ) -> Tuple[int, int]:
     """
     Return the (start, stop) slice like by position, finding the reference
     item by its sequence number.
     """
-    try:
-        ref = sequence_numbers.index(reference)
-    except ValueError:
+    if (reference < 1) or (reference > _MAX_SEQUENCE_NUMBER):
+        return (0, 0)
+    ref = (reference - first_sequence_number) % _MAX_SEQUENCE_NUMBER
+    if ref >= length:
         return (0, 0)
 
-    return _select_by_position(len(sequence_numbers), ref + 1, count)
+    return _select_by_position(length, ref + 1, count)
 
 
 def _select_by_time(

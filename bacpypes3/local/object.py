@@ -430,6 +430,15 @@ class Object(_Object):
                     self._notification_class_object.objectIdentifier,
                 )
 
+    def _pre_delete(self) -> None:
+        """
+        This function is called by the application when the object is being
+        deleted, before the reference to the application is removed.  Objects
+        that have timers, tasks, or other resources should release them.
+        """
+        if _debug:
+            Object._debug("_pre_delete")
+
     def __getattribute__(self, attr: str) -> _Any:
         if attr.startswith("_") or (attr not in self._elements):
             return object.__getattribute__(self, attr)

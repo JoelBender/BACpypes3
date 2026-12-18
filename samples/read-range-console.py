@@ -4,7 +4,7 @@ Simple example that sends ReadRange requests.
 
 import asyncio
 import re
-from typing import Callable, List, Optional
+from typing import Callable
 
 from bacpypes3.apdu import ErrorRejectAbortNack
 from bacpypes3.app import Application
@@ -70,7 +70,9 @@ class SampleCmd(Cmd):
             read_range 192.168.0.10 trend-log,1 log-buffer s 1200 - - -5
             read_range 192.168.0.10 trend-log,1 log-buffer t - 2023-10-18 10:00:00 -2
 
-        See read-range-server.py for a device to try this with.
+        See read-range-server.py for a device to try this with, or
+        trend-log-server.py and trend-log-sqlite.py for devices with logs
+        that record new values.
         """
         if _debug:
             SampleCmd._debug(
