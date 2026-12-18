@@ -30,14 +30,19 @@ Known limitation: OpenSSL also checks the extended key usage, which is an
 additional check that Python's ssl module cannot turn off.  A hub's
 certificate must allow serverAuth and a node's certificate clientAuth, so
 operational certificates should carry both, or no extended key usage at all.
+
+This device's own operational certificate is checked against the configured
+issuers when a context is built, see check_own_certificate().
 """
 
 from __future__ import annotations
 
+import datetime
 import os
+import re
 import ssl
 import tempfile
-from typing import Any, Sequence
+from typing import Any, Optional, Sequence
 from urllib.parse import urlparse
 
 from ..debugging import ModuleLogger, bacpypes_debugging
@@ -52,6 +57,11 @@ WSS_SCHEME = "wss"
 # OpenSSL's X509_V_FLAG_PARTIAL_CHAIN, the ssl module has a name for it as of
 # Python 3.10
 VERIFY_X509_PARTIAL_CHAIN = getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0x80000)
+
+# one certificate in PEM data that may hold several
+PEM_CERTIFICATE_RE = re.compile(
+    rb"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----", re.DOTALL
+)
 
 
 @bacpypes_debugging
@@ -150,6 +160,78 @@ def check_directly_signed(ssl_object: Any, context: ssl.SSLContext) -> None:
 
 
 @bacpypes_debugging
+def check_own_certificate(
+    operational_certificate: bytes,
+    issuer_certificates: bytes,
+    *,
+    now: Optional[datetime.datetime] = None,
+) -> None:
+    """Check this device's operational certificate (PEM) against the issuer
+    certificates (PEM, one or more) before it is used.
+
+    The peer checks the certificate during the TLS handshake (Clause AB.7.4).
+    With TLS 1.3 a node only learns about a rejection from a TLS alert after
+    it has sent its HTTP upgrade request, so a configuration mistake shows up
+    as a hub that won't accept the connection.  Checking first gives a clear
+    error at start-up:
+
+    - not directly signed by one of the issuer certificates raises a
+      ValueError, the issuers are the ones the peers are expected to trust
+      (Clauses 12.56, AB.7.4.1.1),
+    - outside its validity period is a warning, this device's clock may be
+      wrong (e.g. no real-time clock), and the peer checks it with its own.
+
+    The checks need the cryptography package, without it they are skipped
+    with a warning.
+    """
+    if _debug:
+        check_own_certificate._debug("check_own_certificate")
+
+    try:
+        from . import certificate as sc_certificate
+    except ImportError:
+        check_own_certificate._warning(
+            "the cryptography package is not installed, the operational"
+            " certificate is not checked against the issuer certificates"
+        )
+        return
+
+    certificate = sc_certificate.load_certificate(operational_certificate)
+    if certificate is None:
+        # the ssl module has already accepted it
+        if _debug:
+            check_own_certificate._debug("    - not decoded")
+        return
+
+    issuers = PEM_CERTIFICATE_RE.findall(bytes(issuer_certificates))
+    if not sc_certificate.directly_issued(certificate, issuers):
+        issuer_names = []
+        for data in issuers:
+            issuer = sc_certificate.load_certificate(data)
+            if issuer is not None:
+                issuer_names.append(issuer.subject.rfc4514_string())
+        raise ValueError(
+            f"the operational certificate {certificate.subject.rfc4514_string()!r}"
+            f" is issued by {certificate.issuer.rfc4514_string()!r}, it is not"
+            " directly signed by one of the issuer certificates"
+            f" ({', '.join(repr(name) for name in issuer_names) or 'none'})"
+        )
+
+    if now is None:
+        now = datetime.datetime.now(datetime.timezone.utc)
+    if now < certificate.not_valid_before_utc:
+        check_own_certificate._warning(
+            "the operational certificate is not valid until %s, check the clock",
+            certificate.not_valid_before_utc.isoformat(),
+        )
+    elif now > certificate.not_valid_after_utc:
+        check_own_certificate._warning(
+            "the operational certificate expired on %s",
+            certificate.not_valid_after_utc.isoformat(),
+        )
+
+
+@bacpypes_debugging
 def create_ssl_context(
     operational_certificate: str,
     private_key: str,
@@ -180,6 +262,13 @@ def create_ssl_context(
 
     # this node's operational certificate and matching private key
     context.load_cert_chain(certfile=operational_certificate, keyfile=private_key)
+
+    # signed by one of the issuers, so the peers accept it
+    with open(operational_certificate, "rb") as certificate_file:
+        certificate_data = certificate_file.read()
+    with open(issuer_certificates, "rb") as issuers_file:
+        issuers_data = issuers_file.read()
+    check_own_certificate(certificate_data, issuers_data)
 
     return context
 
@@ -229,5 +318,8 @@ def create_ssl_context_from_pem(
         context.load_cert_chain(certfile=path, keyfile=private_key)
     finally:
         os.unlink(path)
+
+    # signed by one of the issuers, so the peers accept it
+    check_own_certificate(bytes(operational_certificate), issuers.encode("ascii"))
 
     return context

@@ -685,6 +685,44 @@ class TestHubConnectorRun(unittest.IsolatedAsyncioTestCase):
         assert connector.attempts == ["wss://primary/", "wss://primary/"]
         assert failover_conn.sent == []
 
+    async def test_lost_primary_fails_over(self):
+        """The primary hub goes away while connected and doesn't come back,
+        after one attempt to reconnect to it the failover hub is used right
+        away (#148)."""
+        primary_conn = ScriptedConn()
+        failover_conn = ScriptedConn()
+        self.connector = connector = ScriptedConnector(
+            {
+                "wss://primary/": [primary_conn, OSError("primary down")],
+                "wss://failover/": [failover_conn],
+            },
+            minimum_reconnect_time=0.2,
+            maximum_reconnect_time=0.4,
+        )
+        connector.start()
+        await wait_for(connector.connected.is_set)
+
+        # longer than the reconnect time since the last attempt
+        await asyncio.sleep(0.25)
+        primary_conn.lost()
+        start = time.monotonic()
+        await wait_for(
+            lambda: connector._conn is failover_conn and connector.connected.is_set()
+        )
+
+        # no back-off between the primary and the failover attempts
+        assert time.monotonic() - start < 0.15
+        assert connector.attempts == [
+            "wss://primary/",
+            "wss://primary/",
+            "wss://failover/",
+        ]
+        assert connector.states == [
+            HUB_CONNECTOR_CONNECTED_PRIMARY,
+            HUB_CONNECTOR_NO_CONNECTION,
+            HUB_CONNECTOR_CONNECTED_FAILOVER,
+        ]
+
     async def test_reconnect_interval_runs_from_last_primary_attempt(self):
         first, second, third = ScriptedConn(), ScriptedConn(), ScriptedConn()
         self.connector = connector = ScriptedConnector(
