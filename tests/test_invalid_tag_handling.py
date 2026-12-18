@@ -27,6 +27,8 @@ from bacpypes3.apdu import (
     ComplexAckPDU,
     Error,
     ReadPropertyRequest,
+    RejectPDU,
+    RejectReason,
     UnconfirmedRequestPDU,
 )
 from bacpypes3.app import Application
@@ -181,32 +183,40 @@ def _make_server_ssm():
     ssm.pdu_address = MagicMock()
     ssm.ssmSAP = MagicMock()
     ssm.ssmSAP.sap_request = AsyncMock()
+    ssm.invokeID = 1
+    ssm.set_state = MagicMock()
+    ssm.response = AsyncMock()
     return ssm
 
 
 class TestServerSSMRequestDecodeHandling:
-    """ServerSSM.request() should catch decode errors and send an AbortPDU."""
+    """ServerSSM.request() should catch decode errors and reject the request
+    to the client (135-2024 18.9)."""
 
     @pytest.mark.asyncio
-    async def test_invalid_tag_sends_abort(self):
-        """InvalidTag during request decode should send an AbortPDU."""
+    async def test_invalid_tag_sends_reject(self):
+        """InvalidTag during request decode should send a RejectPDU."""
         ssm = _make_server_ssm()
-        apdu = MagicMock(spec=[])  # not an AbortPDU instance
+        apdu = MagicMock(spec=["apduService"])  # not an AbortPDU instance
+        apdu.apduService = 12
 
         with patch.object(
             APCISequence, "decode", side_effect=InvalidTag("bad tag")
         ):
             await ssm.request(apdu)
 
-        ssm.ssmSAP.sap_request.assert_called_once()
-        abort_call = ssm.ssmSAP.sap_request.call_args[0][0]
-        assert isinstance(abort_call, AbortPDU)
+        ssm.ssmSAP.sap_request.assert_not_called()
+        ssm.response.assert_called_once()
+        reject = ssm.response.call_args[0][0]
+        assert isinstance(reject, RejectPDU)
+        assert reject.apduAbortRejectReason == RejectReason.invalidTag
 
     @pytest.mark.asyncio
-    async def test_decoding_error_sends_abort(self):
-        """DecodingError during request decode should send an AbortPDU."""
+    async def test_decoding_error_sends_reject(self):
+        """DecodingError during request decode should send a RejectPDU."""
         ssm = _make_server_ssm()
-        apdu = MagicMock(spec=[])
+        apdu = MagicMock(spec=["apduService"])
+        apdu.apduService = 12
 
         with patch.object(
             APCISequence, "decode",
@@ -214,9 +224,11 @@ class TestServerSSMRequestDecodeHandling:
         ):
             await ssm.request(apdu)
 
-        ssm.ssmSAP.sap_request.assert_called_once()
-        abort_call = ssm.ssmSAP.sap_request.call_args[0][0]
-        assert isinstance(abort_call, AbortPDU)
+        ssm.ssmSAP.sap_request.assert_not_called()
+        ssm.response.assert_called_once()
+        reject = ssm.response.call_args[0][0]
+        assert isinstance(reject, RejectPDU)
+        assert reject.apduAbortRejectReason == RejectReason.invalidTag
 
     @pytest.mark.asyncio
     async def test_abort_pdu_passes_through(self):

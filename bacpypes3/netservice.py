@@ -1485,16 +1485,30 @@ class NetworkServiceElement(ApplicationServiceElement, DebugContents):
         self.initialize_routing_table_futures = []
         self.what_is_network_number_resolution = {}
 
-        # if starting up is enabled defer our startup function
-        # if not self._startup_disabled:
-        #     deferred(self.startup)
+    async def startup(self) -> None:
+        """
+        Announce the router on each of its ports with a broadcast
+        I-Am-Router-To-Network listing the networks reachable through the
+        other ports (Clause 6.6.2).
 
-    def startup(self):
+        The `Application` calls this once its link layers are ready (see
+        `Application.ready()`), so the announcements are not lost while the
+        sockets are being bound or a BACnet/SC hub connection is being made.
+        Set `_startup_disabled` to skip it.
+        """
         if _debug:
             NetworkServiceElement._debug("startup")
+        if self._startup_disabled:
+            if _debug:
+                NetworkServiceElement._debug("    - disabled")
+            return
 
-        # reference the service access point
+        # reference the service access point, might not be bound
         sap = self.elementService
+        if sap is None:
+            if _debug:
+                NetworkServiceElement._debug("    - not bound")
+            return
         if _debug:
             NetworkServiceElement._debug("    - sap: %r", sap)
 
@@ -1529,7 +1543,7 @@ class NetworkServiceElement(ApplicationServiceElement, DebugContents):
                 continue
 
             # send an announcement
-            self.i_am_router_to_network(adapter=adapter, network=netlist)
+            await self.i_am_router_to_network(adapter=adapter, network=netlist)
 
     async def indication(self, adapter: NetworkAdapter, npdu: NPDU) -> None:  # type: ignore[override]
         if _debug:
@@ -1995,9 +2009,9 @@ class NetworkServiceElement(ApplicationServiceElement, DebugContents):
                 if _debug:
                     NetworkServiceElement._debug("    - found these: %r", netlist)
 
-                # build a response
+                # build a response, always broadcast (Clause 6.4.2)
                 iamrtn = IAmRouterToNetwork(netlist, user_data=npdu.pduUserData)
-                iamrtn.pduDestination = npdu.pduSource
+                iamrtn.pduDestination = LocalBroadcast()
 
                 # send it back
                 await self.response(adapter, iamrtn)
@@ -2020,9 +2034,9 @@ class NetworkServiceElement(ApplicationServiceElement, DebugContents):
                         NetworkServiceElement._debug("    - same network")
                     return
 
-                # build a response
+                # build a response, always broadcast (Clause 6.4.2)
                 iamrtn = IAmRouterToNetwork(
-                    [dnet], user_data=npdu.pduUserData, destination=npdu.pduSource
+                    [dnet], user_data=npdu.pduUserData, destination=LocalBroadcast()
                 )
 
                 # send it back
@@ -2047,9 +2061,9 @@ class NetworkServiceElement(ApplicationServiceElement, DebugContents):
                         NetworkServiceElement._debug("    - same network")
                     return
 
-                # build a response
+                # build a response, always broadcast (Clause 6.4.2)
                 iamrtn = IAmRouterToNetwork([dnet], user_data=npdu.pduUserData)
-                iamrtn.pduDestination = npdu.pduSource
+                iamrtn.pduDestination = LocalBroadcast()
 
                 # send it back
                 await self.response(adapter, iamrtn)

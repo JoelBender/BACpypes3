@@ -15,7 +15,7 @@ from typing import (
 
 from .debugging import ModuleLogger, DebugContents, bacpypes_debugging
 from .comm import Client, ServiceAccessPoint
-from .errors import CommuncationError
+from .errors import CommuncationError, RejectException
 
 from .pdu import Address, PDU
 from .basetypes import Segmentation
@@ -33,9 +33,11 @@ from .apdu import (
     Error,
     ErrorPDU,
     RejectPDU,
+    RejectReason,
     SegmentAckPDU,
     SimpleAckPDU,
     UnconfirmedRequestPDU,
+    confirmed_request_types,
 )
 
 # some debugging
@@ -82,12 +84,17 @@ class SSM(DebugContents):
         "segmentSize",
         "segmentCount",
         "maxSegmentsAccepted",
+        "localMaxSegmentsAccepted",
+        "localMaxApduLengthAccepted",
+        "segmentsReceived",
         "retryCount",
         "segmentRetryCount",
         "sentAllSegments",
         "lastSequenceNumber",
         "initialSequenceNumber",
+        "initialSegment",
         "actualWindowSize",
+        "duplicateCount",
     )
 
     invokeID: Optional[int]
@@ -130,7 +137,9 @@ class SSM(DebugContents):
         self.sentAllSegments = None
         self.lastSequenceNumber = None
         self.initialSequenceNumber = None
+        self.initialSegment = 0  # index of the segment at InitialSequenceNumber
         self.actualWindowSize = None
+        self.duplicateCount = 0  # duplicate segments in this window
 
         # local device object provides these or SAP provides defaults, make
         # copies here so they are consistent throughout the transaction but
@@ -146,12 +155,28 @@ class SSM(DebugContents):
         self.segmentTimeout = getattr(
             sap.device_object, "apduSegmentTimeout", sap.segmentTimeout
         )
+
+        # how long a receiver waits for the next segment, Twait_for_seg is
+        # four times APDU_Segment_Timeout (135-2024 5.4.1)
+        self.segmentWaitTimeout = 4 * self.segmentTimeout
         self.maxSegmentsAccepted = getattr(
             sap.device_object, "maxSegmentsAccepted", sap.maxSegmentsAccepted
         )
+
+        # the number of segments this device accepts when it receives a
+        # segmented message, kept separately because a server replaces
+        # maxSegmentsAccepted with the value from the request.  A value
+        # above 64 goes out in a request as "greater than 64" (Clause
+        # 20.1.2.4), a server that sends more than this value is aborted.
+        self.localMaxSegmentsAccepted = self.maxSegmentsAccepted
+        self.segmentsReceived = 0
         self.maxApduLengthAccepted = getattr(
             sap.device_object, "maxApduLengthAccepted", sap.maxApduLengthAccepted
         )
+
+        # the largest APDU this device accepts, kept separately for the same
+        # reason, it bounds the size of a reassembled message
+        self.localMaxApduLengthAccepted = self.maxApduLengthAccepted
 
     def start_timer(self, msecs: int) -> None:
         if _debug:
@@ -309,19 +334,13 @@ class SSM(DebugContents):
             segAPDU.apduMor = indx < (self.segmentCount - 1)  # more follows
             segAPDU.apduSeq = indx % 256  # sequence number
 
-            # first segment sends proposed window size, rest get actual
-            if indx == 0:
-                if _debug:
-                    SSM._debug(
-                        "    - proposedWindowSize: %r", self.ssmSAP.proposedWindowSize
-                    )
-                segAPDU.apduWin = self.ssmSAP.proposedWindowSize
-            else:
-                if _debug:
-                    SSM._debug("    - actualWindowSize: %r", self.actualWindowSize)
-                assert self.actualWindowSize is not None
-
-                segAPDU.apduWin = self.actualWindowSize
+            # every segment carries the proposed window size, 135-2024
+            # 5.4.2.3 FillWindow
+            if _debug:
+                SSM._debug(
+                    "    - proposedWindowSize: %r", self.ssmSAP.proposedWindowSize
+                )
+            segAPDU.apduWin = self.ssmSAP.proposedWindowSize
         else:
             segAPDU.apduSeg = False
             segAPDU.apduMor = False
@@ -337,6 +356,29 @@ class SSM(DebugContents):
 
         # success
         return segAPDU
+
+    def segment_limit_reached(self, apdu: APDU) -> bool:
+        """
+        True when this segment would not fit in the message being
+        reassembled: the segments received so far already reach the number
+        of segments this device accepts, or the data would grow past that
+        many APDUs of the largest size this device accepts.  The size of
+        each segment is not checked on its own because a client that does
+        not know the size this device accepts may send larger segments.
+        """
+        max_segments = self.localMaxSegmentsAccepted
+        if not max_segments:
+            return False
+        if self.segmentsReceived >= max_segments:
+            return True
+
+        max_apdu_length = self.localMaxApduLengthAccepted
+        if not max_apdu_length:
+            return False
+
+        # segment zero starts the message, segmentAPDU is not the context yet
+        received = len(self.segmentAPDU.pduData) if self.segmentsReceived else 0
+        return received + len(apdu.pduData) > max_segments * max_apdu_length
 
     def append_segment(self, apdu: APDU) -> None:
         """
@@ -364,17 +406,65 @@ class SSM(DebugContents):
 
         return rslt
 
-    async def fill_window(self, seqNum: int) -> None:
-        """This function sends all of the packets necessary to fill
-        out the segmentation window."""
+    def duplicate_in_window(self, seqA: int) -> bool:
+        """
+        135-2024 5.4.2.2 DuplicateInWindow, the segment is one already
+        received in the current incomplete window.
+        """
+        received_count = (self.lastSequenceNumber - self.initialSequenceNumber) % 256
+        if received_count == 0:
+            rslt = False
+        else:
+            rslt = ((seqA - self.initialSequenceNumber) % 256) <= received_count
         if _debug:
-            SSM._debug("fill_window %r", seqNum)
+            SSM._debug("duplicate_in_window %r -> %r", seqA, rslt)
+
+        return rslt
+
+    def segment_not_in_order(self, seqA: int) -> Optional[SegmentAckPDU]:
+        """
+        A segment that is not the next one, 135-2024 5.4.4.4 and 5.4.5.2
+        DuplicateSegmentReceived, TooManyDuplicateSegmentsReceived and
+        SegmentReceivedOutOfOrder.  Returns the negative SegmentAck to send,
+        or None when the duplicate is dropped silently.  The window starts
+        again after LastSequenceNumber when a negative SegmentAck is sent.
+        """
+        if self.duplicate_in_window(seqA):
+            # Ndup is ActualWindowSize (5.4.1)
+            if self.duplicateCount < self.actualWindowSize:
+                if _debug:
+                    SSM._debug("    - duplicate segment %r", seqA)
+                self.duplicateCount += 1
+                return None
+            if _debug:
+                SSM._debug("    - too many duplicate segments")
+        elif _debug:
+            SSM._debug("    - segment %r received out of order", seqA)
+
+        self.initialSequenceNumber = self.lastSequenceNumber
+        self.duplicateCount = 0
+        return SegmentAckPDU(
+            True,
+            isinstance(self, ServerSSM),
+            self.invokeID,
+            self.lastSequenceNumber,
+            self.actualWindowSize,
+        )
+
+    async def fill_window(self, first_segment: int) -> None:
+        """
+        This function sends all of the packets necessary to fill out the
+        segmentation window, 135-2024 5.4.2.3 FillWindow.  The window starts
+        at the segment index, not the sequence number, which wraps at 256.
+        """
+        if _debug:
+            SSM._debug("fill_window %r", first_segment)
         if _debug:
             SSM._debug("    - actualWindowSize: %r", self.actualWindowSize)
         assert self.actualWindowSize
 
         for ix in range(self.actualWindowSize):
-            apdu = self.get_segment(seqNum + ix)
+            apdu = self.get_segment(first_segment + ix)
 
             # now continue downstream
             await self.ssmSAP.request(apdu)
@@ -575,7 +665,8 @@ class ClientSSM(SSM):
             self.retryCount = 0
             self.segmentRetryCount = 0
             self.initialSequenceNumber = 0
-            self.actualWindowSize = None  # segment ack will set value
+            self.initialSegment = 0
+            self.actualWindowSize = 1  # 135-2024 5.4.4.1 SendConfirmedSegmented
             self.set_state(SEGMENTED_REQUEST, self.segmentTimeout)
 
         # deliver to the device
@@ -682,10 +773,8 @@ class ClientSSM(SSM):
             if _debug:
                 ClientSSM._debug("    - segment ack")
 
-            # actual window size is provided by server
-            self.actualWindowSize = apdu.apduWin
-
-            # duplicate ack received?
+            # duplicate ack received?  135-2024 5.4.4.2 DuplicateACK_Received,
+            # the window size changes only with a new ack
             if not self.in_window(apdu.apduSeq, self.initialSequenceNumber):
                 if _debug:
                     ClientSSM._debug("    - not in window")
@@ -702,9 +791,15 @@ class ClientSSM(SSM):
                 if _debug:
                     ClientSSM._debug("    - more segments to send")
 
+                # 135-2024 5.4.4.2 NewACK_Received, the window moves past
+                # the acked segment
+                self.initialSegment += (
+                    apdu.apduSeq + 1 - self.initialSequenceNumber
+                ) % 256
                 self.initialSequenceNumber = (apdu.apduSeq + 1) % 256
+                self.actualWindowSize = apdu.apduWin
                 self.segmentRetryCount = 0
-                await self.fill_window(self.initialSequenceNumber)
+                await self.fill_window(self.initialSegment)
                 self.restart_timer(self.segmentTimeout)
 
         # simple ack
@@ -734,17 +829,53 @@ class ClientSSM(SSM):
                 self.set_state(COMPLETED)
                 await self.response(apdu)
 
+            elif self.segmentationSupported not in (
+                Segmentation.segmentedReceive,
+                Segmentation.segmentedBoth,
+            ):
+                if _debug:
+                    ClientSSM._debug(
+                        "    - local device can't receive segmented messages"
+                    )
+                abort = self.abort(AbortReason.segmentationNotSupported)
+                await self.request(abort)  # send it to the device
+                await self.response(abort)  # send it to the application
+
+            elif apdu.apduSeq != 0:
+                if _debug:
+                    ClientSSM._debug("    - first segment is not segment zero")
+                abort = self.abort(AbortReason.invalidApduInThisState)
+                await self.request(abort)  # send it to the device
+                await self.response(abort)  # send it to the application
+
+            elif apdu.apduWin == 0:
+                if _debug:
+                    ClientSSM._debug("    - proposed window size is zero")
+                abort = self.abort(AbortReason.windowSizeOutOfRange)
+                await self.request(abort)  # send it to the device
+                await self.response(abort)  # send it to the application
+
+            elif self.segment_limit_reached(apdu):
+                if _debug:
+                    ClientSSM._debug("    - first segment too large")
+                abort = self.abort(AbortReason.bufferOverflow)
+                await self.request(abort)  # send it to the device
+                await self.response(abort)  # send it to the application
+
             else:
                 # set the segmented response context
                 self.set_segmentation_context(apdu)
+                self.segmentsReceived = 1
 
-                # minimum of what the server is proposing and this client proposes
+                # minimum of what the server is proposing and this client
+                # proposes, 135-2024 5.4.4.2 SegmentedComplexACK_Received
                 self.actualWindowSize = min(
                     apdu.apduWin, self.ssmSAP.proposedWindowSize
                 )
                 self.lastSequenceNumber = 0
                 self.initialSequenceNumber = 0
-                self.set_state(SEGMENTED_CONFIRMATION, self.segmentTimeout)
+                self.duplicateCount = 0
+                self.set_state(SEGMENTED_CONFIRMATION, self.segmentWaitTimeout)
 
                 # send back a segment ack to let the server know we got segment 0
                 segack = SegmentAckPDU(
@@ -756,16 +887,34 @@ class ClientSSM(SSM):
                 )
                 await self.request(segack)
 
-        # some kind of problem
-        elif (
-            (apdu.apduType == ErrorPDU.pduType)
-            or (apdu.apduType == RejectPDU.pduType)
-            or (apdu.apduType == AbortPDU.pduType)
-        ):
+        # 135-2024 5.4.4.2 ErrorPDU_Received when all of the segments have
+        # been sent, otherwise UnexpectedPDU_Received
+        elif apdu.apduType == ErrorPDU.pduType:
             if _debug:
-                ClientSSM._debug("    - error/reject/abort")
+                ClientSSM._debug("    - error")
+
+            if not self.sentAllSegments:
+                abort = self.abort(AbortReason.invalidApduInThisState)
+                await self.request(abort)  # send it to the device
+                await self.response(abort)  # send it to the application
+            else:
+                self.set_state(COMPLETED)
+                await self.response(apdu)
+
+        # 135-2024 5.4.4.2 RejectPDU_Received
+        elif apdu.apduType == RejectPDU.pduType:
+            if _debug:
+                ClientSSM._debug("    - reject")
 
             self.set_state(COMPLETED)
+            await self.response(apdu)
+
+        # 135-2024 5.4.4.2 AbortPDU_Received
+        elif apdu.apduType == AbortPDU.pduType:
+            if _debug:
+                ClientSSM._debug("    - server aborted")
+
+            self.set_state(ABORTED)
             await self.response(apdu)
 
         else:
@@ -783,15 +932,13 @@ class ClientSSM(SSM):
             self.segmentRetryCount += 1
             self.start_timer(self.segmentTimeout)
 
-            if self.initialSequenceNumber == 0:
-                await self.request(self.get_segment(0))
-            else:
-                await self.fill_window(self.initialSequenceNumber)
+            # 135-2024 5.4.4.2 Timeout
+            await self.fill_window(self.initialSegment)
         else:
             if _debug:
                 ClientSSM._debug("    - abort, no response from the device")
 
-            abort = self.abort(AbortReason.noResponse)
+            abort = self.abort(AbortReason.tsmTimeout)
             await self.response(abort)
 
     async def await_confirmation(self, apdu):
@@ -837,7 +984,22 @@ class ClientSSM(SSM):
                         "    - local device can't receive segmented messages"
                     )
                 abort = self.abort(AbortReason.segmentationNotSupported)
-                await self.response(abort)
+                await self.request(abort)  # send it to the device
+                await self.response(abort)  # send it to the application
+
+            elif (apdu.apduSeq == 0) and (apdu.apduWin == 0):
+                if _debug:
+                    ClientSSM._debug("    - proposed window size is zero")
+                abort = self.abort(AbortReason.windowSizeOutOfRange)
+                await self.request(abort)  # send it to the device
+                await self.response(abort)  # send it to the application
+
+            elif (apdu.apduSeq == 0) and self.segment_limit_reached(apdu):
+                if _debug:
+                    ClientSSM._debug("    - first segment too large")
+                abort = self.abort(AbortReason.bufferOverflow)
+                await self.request(abort)  # send it to the device
+                await self.response(abort)  # send it to the application
 
             elif apdu.apduSeq == 0:
                 if _debug:
@@ -845,11 +1007,17 @@ class ClientSSM(SSM):
 
                 # set the segmented response context
                 self.set_segmentation_context(apdu)
+                self.segmentsReceived = 1
 
-                self.actualWindowSize = apdu.apduWin
+                # minimum of what the server is proposing and this client
+                # proposes, 135-2024 5.4.4.3 SegmentedComplexACK_Received
+                self.actualWindowSize = min(
+                    apdu.apduWin, self.ssmSAP.proposedWindowSize
+                )
                 self.lastSequenceNumber = 0
                 self.initialSequenceNumber = 0
-                self.set_state(SEGMENTED_CONFIRMATION, self.segmentTimeout)
+                self.duplicateCount = 0
+                self.set_state(SEGMENTED_CONFIRMATION, self.segmentWaitTimeout)
 
                 # send back a segment ack
                 segack = SegmentAckPDU(
@@ -869,11 +1037,11 @@ class ClientSSM(SSM):
                 await self.request(abort)  # send it to the device
                 await self.response(abort)  # send it to the application
 
+        # 135-2024 5.4.4.3 SegmentACK_Received, discard it as a duplicate,
+        # the RequestTimer keeps running
         elif apdu.apduType == SegmentAckPDU.pduType:
             if _debug:
-                ClientSSM._debug("    - segment ack(!?)")
-
-            self.restart_timer(self.segmentTimeout)
+                ClientSSM._debug("    - duplicate segment ack")
 
         else:
             raise RuntimeError("invalid APDU (3)")
@@ -899,7 +1067,7 @@ class ClientSSM(SSM):
         else:
             if _debug:
                 ClientSSM._debug("    - retry count exceeded")
-            abort = self.abort(AbortReason.noResponse)
+            abort = self.abort(AbortReason.tsmTimeout)
             await self.response(abort)
 
     async def segmented_confirmation(self, apdu):
@@ -911,6 +1079,15 @@ class ClientSSM(SSM):
             if _debug:
                 ClientSSM._debug("    - segment ack(!?)")
             # ignore
+            return
+
+        # 135-2024 5.4.4.4 AbortPDU_Received, tell the application
+        if apdu.apduType == AbortPDU.pduType:
+            if _debug:
+                ClientSSM._debug("    - server aborted")
+
+            self.set_state(ABORTED)
+            await self.response(apdu)
             return
 
         # the only messages we should be getting are complex acks
@@ -933,25 +1110,26 @@ class ClientSSM(SSM):
             await self.response(abort)  # send it to the application
             return
 
-        # proper segment number
+        # not the next segment, maybe a negative segment ack
         if apdu.apduSeq != (self.lastSequenceNumber + 1) % 256:
-            if _debug:
-                ClientSSM._debug(
-                    "    - segment %s received out of order, should be %s",
-                    apdu.apduSeq,
-                    (self.lastSequenceNumber + 1) % 256,
-                )
+            self.restart_timer(self.segmentWaitTimeout)
+            segack = self.segment_not_in_order(apdu.apduSeq)
+            if segack:
+                await self.request(segack)
+            return
 
-            # segment received out of order
-            self.restart_timer(self.segmentTimeout)
-            segack = SegmentAckPDU(
-                1, 0, self.invokeID, self.lastSequenceNumber, self.actualWindowSize
-            )
-            await self.request(segack)
+        # more segments or data than this device accepts
+        if self.segment_limit_reached(apdu):
+            if _debug:
+                ClientSSM._debug("    - too many segments or too much data")
+            abort = self.abort(AbortReason.bufferOverflow)
+            await self.request(abort)  # send it to the device
+            await self.response(abort)  # send it to the application
             return
 
         # add the data
         self.append_segment(apdu)
+        self.segmentsReceived += 1
 
         # update the sequence number
         self.lastSequenceNumber = (self.lastSequenceNumber + 1) % 256
@@ -977,7 +1155,8 @@ class ClientSSM(SSM):
                 ClientSSM._debug("    - last segment in the group")
 
             self.initialSequenceNumber = self.lastSequenceNumber
-            self.restart_timer(self.segmentTimeout)
+            self.duplicateCount = 0
+            self.restart_timer(self.segmentWaitTimeout)
             segack = SegmentAckPDU(
                 0, 0, self.invokeID, self.lastSequenceNumber, self.actualWindowSize
             )
@@ -988,13 +1167,13 @@ class ClientSSM(SSM):
             if _debug:
                 ClientSSM._debug("    - wait for more segments")
 
-            self.restart_timer(self.segmentTimeout)
+            self.restart_timer(self.segmentWaitTimeout)
 
     async def segmented_confirmation_timeout(self):
         if _debug:
             ClientSSM._debug("segmented_confirmation_timeout")
 
-        abort = self.abort(AbortReason.noResponse)
+        abort = self.abort(AbortReason.tsmTimeout)
         await self.response(abort)
 
 
@@ -1047,11 +1226,18 @@ class ServerSSM(SSM):
             except Exception as err:
                 if _debug:
                     ServerSSM._debug("    - decoding error: %r", err)
-                # send an abort back to the client
-                abort = AbortPDU(reason=AbortReason.other)
-                abort.pduSource = self.pdu_address
-                abort.pduDestination = None
-                await self.ssmSAP.sap_request(abort)
+
+                # 135-2024 18.9, a request that cannot be decoded is rejected
+                # to the client and the application never sees it
+                if isinstance(err, RejectException):
+                    reason = err.rejectReason
+                elif apdu.apduService not in confirmed_request_types:
+                    reason = RejectReason.unrecognizedService
+                else:
+                    reason = RejectReason.invalidTag
+
+                self.set_state(COMPLETED)
+                await self.response(RejectPDU(self.invokeID, reason))
                 return
             if _debug:
                 ServerSSM._debug("    - apdu: %r", apdu)
@@ -1202,20 +1388,22 @@ class ServerSSM(SSM):
                     return
 
                 # make sure we dont exceed the number of segments in our response
-                # that the client said it was willing to accept in the request
+                # that the client said it was willing to accept in the request,
+                # 135-2024 5.4.5.3 CannotSendSegmentedComplexACK case (c)
                 if (self.maxSegmentsAccepted is not None) and (
                     self.segmentCount > self.maxSegmentsAccepted
                 ):
                     if _debug:
                         ServerSSM._debug("    - client can't receive enough segments")
-                    abort = self.abort(AbortReason.apduTooLong)
+                    abort = self.abort(AbortReason.bufferOverflow)
                     await self.response(abort)
                     return
 
-            # initialize the state
+            # initialize the state, 135-2024 5.4.5.3 SendSegmentedComplexACK
             self.segmentRetryCount = 0
             self.initialSequenceNumber = 0
-            self.actualWindowSize = None
+            self.initialSegment = 0
+            self.actualWindowSize = 1
 
             # send out the first segment (or the whole thing)
             if self.segmentCount == 1:
@@ -1259,6 +1447,16 @@ class ServerSSM(SSM):
 
         if fn:
             self._timer_expired_request = asyncio.ensure_future(fn())
+
+    def reply_timeout(self) -> int:
+        """
+        How long the application has to answer a request, the device's
+        APDU_Timeout (Tout in 135-2024 5.4.5.3) unless the access point's
+        applicationTimeout overrides it.
+        """
+        if self.ssmSAP.applicationTimeout is not None:
+            return self.ssmSAP.applicationTimeout
+        return self.apduTimeout
 
     def abort(self, reason):
         """This function is called when the application would like to abort the
@@ -1353,7 +1551,7 @@ class ServerSSM(SSM):
 
         # unsegmented request
         if not apdu.apduSeg:
-            self.set_state(AWAIT_RESPONSE, self.ssmSAP.applicationTimeout)
+            self.set_state(AWAIT_RESPONSE, self.reply_timeout())
             await self.request(apdu)
             return
 
@@ -1366,8 +1564,34 @@ class ServerSSM(SSM):
             await self.response(abort)
             return
 
+        # a segmented request starts with segment zero, anything else is a
+        # segment of a request that is not (or no longer) being reassembled
+        if apdu.apduSeq != 0:
+            if _debug:
+                ServerSSM._debug("    - first segment is not segment zero")
+            abort = self.abort(AbortReason.invalidApduInThisState)
+            await self.response(abort)  # send it to the device
+            return
+
+        # the proposed window size must be in the range 1 to 127
+        if not (1 <= apdu.apduWin <= 127):
+            if _debug:
+                ServerSSM._debug("    - window size out of range")
+            abort = self.abort(AbortReason.windowSizeOutOfRange)
+            await self.response(abort)  # send it to the device
+            return
+
+        # more data than this device accepts
+        if self.segment_limit_reached(apdu):
+            if _debug:
+                ServerSSM._debug("    - first segment too large")
+            abort = self.abort(AbortReason.bufferOverflow)
+            await self.response(abort)  # send it to the device
+            return
+
         # save the request and set the segmentation context
         self.set_segmentation_context(apdu)
+        self.segmentsReceived = 1
 
         # the window size is the minimum of what I would propose and what the
         # device has proposed
@@ -1383,7 +1607,8 @@ class ServerSSM(SSM):
         # initialize the state
         self.lastSequenceNumber = 0
         self.initialSequenceNumber = 0
-        self.set_state(SEGMENTED_REQUEST, self.segmentTimeout)
+        self.duplicateCount = 0
+        self.set_state(SEGMENTED_REQUEST, self.segmentWaitTimeout)
 
         # send back a segment ack
         segack = SegmentAckPDU(
@@ -1398,48 +1623,42 @@ class ServerSSM(SSM):
         if _debug:
             ServerSSM._debug("segmented_request %r", apdu)
 
-        # some kind of problem
+        # 135-2024 5.4.5.2 AbortPDU_Received, the client is giving up
         if apdu.apduType == AbortPDU.pduType:
-            self.set_state(COMPLETED)
-            await self.response(apdu)
+            if _debug:
+                ServerSSM._debug("    - client aborting this request")
+            self.set_state(ABORTED)
             return
 
-        # the only messages we should be getting are confirmed requests
-        elif apdu.apduType != ConfirmedRequestPDU.pduType:
+        # 135-2024 5.4.5.2 UnexpectedPDU_Received, the only messages we
+        # should be getting are segments of the request, abort to the client
+        # only, the application has not seen the request
+        elif (apdu.apduType != ConfirmedRequestPDU.pduType) or (not apdu.apduSeg):
+            if _debug:
+                ServerSSM._debug("    - unexpected PDU")
             abort = self.abort(AbortReason.invalidApduInThisState)
-            await self.request(abort)  # send it to the device
-            await self.response(abort)  # send it to the application
-            return
-
-        # it must be segmented
-        elif not apdu.apduSeg:
-            abort = self.abort(AbortReason.invalidApduInThisState)
-            await self.request(abort)  # send it to the application
             await self.response(abort)  # send it to the device
             return
 
-        # proper segment number
+        # not the next segment, maybe a negative segment ack
         if apdu.apduSeq != (self.lastSequenceNumber + 1) % 256:
+            self.restart_timer(self.segmentWaitTimeout)
+            segack = self.segment_not_in_order(apdu.apduSeq)
+            if segack:
+                await self.response(segack)
+            return
+
+        # more segments or data than this device accepts
+        if self.segment_limit_reached(apdu):
             if _debug:
-                ServerSSM._debug(
-                    "    - segment %d received out of order, should be %d",
-                    apdu.apduSeq,
-                    (self.lastSequenceNumber + 1) % 256,
-                )
-
-            # segment received out of order
-            self.restart_timer(self.segmentTimeout)
-
-            # send back a segment ack
-            segack = SegmentAckPDU(
-                1, 1, self.invokeID, self.initialSequenceNumber, self.actualWindowSize
-            )
-
-            await self.response(segack)
+                ServerSSM._debug("    - too many segments or too much data")
+            abort = self.abort(AbortReason.bufferOverflow)
+            await self.response(abort)  # send it to the device
             return
 
         # add the data
         self.append_segment(apdu)
+        self.segmentsReceived += 1
 
         # update the sequence number
         self.lastSequenceNumber = (self.lastSequenceNumber + 1) % 256
@@ -1456,7 +1675,7 @@ class ServerSSM(SSM):
             await self.response(segack)
 
             # forward the whole thing to the application
-            self.set_state(AWAIT_RESPONSE, self.ssmSAP.applicationTimeout)
+            self.set_state(AWAIT_RESPONSE, self.reply_timeout())
             await self.request(self.segmentAPDU)
 
         elif apdu.apduSeq == (
@@ -1466,11 +1685,12 @@ class ServerSSM(SSM):
                 ServerSSM._debug("    - last segment in the group")
 
             self.initialSequenceNumber = self.lastSequenceNumber
-            self.restart_timer(self.segmentTimeout)
+            self.duplicateCount = 0
+            self.restart_timer(self.segmentWaitTimeout)
 
             # send back a segment ack
             segack = SegmentAckPDU(
-                0, 1, self.invokeID, self.initialSequenceNumber, self.actualWindowSize
+                0, 1, self.invokeID, self.lastSequenceNumber, self.actualWindowSize
             )
             await self.response(segack)
 
@@ -1479,7 +1699,7 @@ class ServerSSM(SSM):
             if _debug:
                 ServerSSM._debug("    - wait for more segments")
 
-            self.restart_timer(self.segmentTimeout)
+            self.restart_timer(self.segmentWaitTimeout)
 
     async def segmented_request_timeout(self):
         if _debug:
@@ -1493,7 +1713,19 @@ class ServerSSM(SSM):
             ServerSSM._debug("await_response %r", apdu)
 
         if isinstance(apdu, ConfirmedRequestPDU):
-            if _debug:
+            # 135-2024 5.4.5.3 DuplicateSegmentReceived, ack it again, the
+            # client may have lost the final segment ack
+            if apdu.apduSeg and (self.lastSequenceNumber is not None):
+                if _debug:
+                    ServerSSM._debug("    - duplicate segment")
+                segack = SegmentAckPDU(
+                    0, 1, self.invokeID, self.lastSequenceNumber, self.actualWindowSize
+                )
+                await self.response(segack)
+
+            # 135-2024 5.4.5.3 DuplicateRequestReceived, discard it, a segment
+            # of a request that was not segmented is discarded too
+            elif _debug:
                 ServerSSM._debug("    - client is trying this request again")
 
         elif isinstance(apdu, AbortPDU):
@@ -1504,17 +1736,28 @@ class ServerSSM(SSM):
             self.set_state(ABORTED)
             await self.request(apdu)
 
+        elif isinstance(apdu, SegmentAckPDU):
+            if _debug:
+                ServerSSM._debug("    - unexpected segment ack")
+
+            # 135-2024 5.4.5.3 UnexpectedPDU_Received, abort to the client
+            # and tell the application
+            abort = self.abort(AbortReason.invalidApduInThisState)
+            await self.response(abort)
+            await self.request(abort)
+
         else:
             raise RuntimeError("invalid APDU (6)")
 
     async def await_response_timeout(self):
         """This function is called when the application has taken too long
-        to respond to a clients request.  The client has probably long since
-        given up."""
+        to respond to a clients request, 135-2024 5.4.5.3 Timeout, abort the
+        request to the client and tell the application."""
         if _debug:
             ServerSSM._debug("await_response_timeout")
 
-        abort = self.abort(AbortReason.serverTimeout)
+        abort = self.abort(AbortReason.applicationExceededReplyTime)
+        await self.response(abort)
         await self.request(abort)
 
     async def segmented_response(self, apdu):
@@ -1526,10 +1769,8 @@ class ServerSSM(SSM):
             if _debug:
                 ServerSSM._debug("    - segment ack")
 
-            # actual window size is provided by client
-            self.actualWindowSize = apdu.apduWin
-
-            # duplicate ack received?
+            # duplicate ack received?  135-2024 5.4.5.4 DuplicateACK_Received,
+            # the window size changes only with a new ack
             if not self.in_window(apdu.apduSeq, self.initialSequenceNumber):
                 if _debug:
                     ServerSSM._debug("    - not in window")
@@ -1545,16 +1786,31 @@ class ServerSSM(SSM):
                 if _debug:
                     ServerSSM._debug("    - more segments to send")
 
+                # 135-2024 5.4.5.4 NewACK_Received, the window moves past
+                # the acked segment
+                self.initialSegment += (
+                    apdu.apduSeq + 1 - self.initialSequenceNumber
+                ) % 256
                 self.initialSequenceNumber = (apdu.apduSeq + 1) % 256
                 self.actualWindowSize = apdu.apduWin
                 self.segmentRetryCount = 0
-                await self.fill_window(self.initialSequenceNumber)
+                await self.fill_window(self.initialSegment)
                 self.restart_timer(self.segmentTimeout)
 
-        # some kind of problem
+        # 135-2024 5.4.5.4 AbortPDU_Received, tell the application
         elif apdu.apduType == AbortPDU.pduType:
-            self.set_state(COMPLETED)
-            await self.response(apdu)
+            if _debug:
+                ServerSSM._debug("    - client aborting this response")
+            self.set_state(ABORTED)
+            await self.request(apdu)
+
+        # 135-2024 5.4.5.4 UnexpectedPDU_Received, abort to the client only
+        elif apdu.apduType == ConfirmedRequestPDU.pduType:
+            if _debug:
+                ServerSSM._debug("    - unexpected confirmed request")
+
+            abort = self.abort(AbortReason.invalidApduInThisState)
+            await self.response(abort)
 
         else:
             raise RuntimeError("invalid APDU (7)")
@@ -1568,14 +1824,8 @@ class ServerSSM(SSM):
             self.segmentRetryCount += 1
             self.start_timer(self.segmentTimeout)
 
-            # if the client has not acknowledged the first segment yet the
-            # window size has not been negotiated, so fill_window() would
-            # assert.  Mirror the client-side segmented_request_timeout() and
-            # resend the first segment until a SegmentAck sets the window size.
-            if self.actualWindowSize is None:
-                await self.response(self.get_segment(0))
-            else:
-                await self.fill_window(self.initialSequenceNumber)
+            # 135-2024 5.4.5.4 Timeout
+            await self.fill_window(self.initialSegment)
         else:
             # give up
             self.set_state(ABORTED)
@@ -1635,8 +1885,18 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
         self.dccEnableDisable = "enable"
 
         # how long the state machine is willing to wait for the application
-        # layer to form a response and send it
-        self.applicationTimeout = 3000
+        # layer to form a response and send it, None for the device's
+        # APDU_Timeout (135-2024 5.4.5.3)
+        self.applicationTimeout = None
+
+        # the number of segmented requests that can be received at the same
+        # time, overall and from one client, each holds up to
+        # Max_Segments_Accepted APDUs.  The first segment of a new one beyond
+        # either limit is aborted with out-of-resources, None or 0 for no
+        # limit.  Unsegmented requests are not limited, they are one APDU
+        # and most are answered as soon as they arrive.
+        self.maxSegmentedRequests = 256
+        self.maxSegmentedRequestsPerPeer = 64
 
     @property
     def device_object(self):
@@ -1673,6 +1933,21 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
 
         # now it can go
         await Client.request(self, pdu)
+
+    async def abort_no_transaction(self, apdu: APDU, server: bool) -> None:
+        """
+        Abort a PDU that shows the peer has an active transaction that does
+        not match one here, so the peer stops retrying (135-2024 5.4.4.1
+        UnexpectedSegmentInfoReceived and 5.4.5.1 UnexpectedPDU_Received).
+        """
+        if _debug:
+            ApplicationServiceAccessPoint._debug(
+                "abort_no_transaction %r %r", apdu, server
+            )
+
+        abort = AbortPDU(server, apdu.apduInvokeID, AbortReason.invalidApduInThisState)
+        abort.pduDestination = apdu.pduSource
+        await self.request(abort)
 
     async def confirmation(self, pdu: PDU) -> None:
         """
@@ -1723,13 +1998,56 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
 
         # confirmed requests need a ServerSSM
         if isinstance(apdu, ConfirmedRequestPDU):
-            # find duplicates of this request
+            # 135-2024 5.4.5.1 ConfirmedBroadcastReceived, ignore it
+            if apdu.pduDestination and apdu.pduDestination.addrType in (
+                Address.localBroadcastAddr,
+                Address.remoteBroadcastAddr,
+                Address.globalBroadcastAddr,
+            ):
+                if _debug:
+                    ApplicationServiceAccessPoint._debug(
+                        "    - confirmed request sent to a broadcast address"
+                    )
+                return
+
+            # find duplicates of this request and count the transactions
+            # that are still receiving their request, overall and with this
+            # client, IDLE ones have not decided yet
+            receiving = peer_receiving = 0
             for tr in self.serverTransactions:
                 if (apdu.apduInvokeID == tr.invokeID) and (
                     apdu.pduSource == tr.pdu_address
                 ):
                     break
+                if tr.state in (IDLE, SEGMENTED_REQUEST):
+                    receiving += 1
+                    if apdu.pduSource == tr.pdu_address:
+                        peer_receiving += 1
             else:
+                # too many segmented requests, overall or from this client
+                if apdu.apduSeg and (
+                    (
+                        self.maxSegmentedRequests
+                        and receiving >= self.maxSegmentedRequests
+                    )
+                    or (
+                        self.maxSegmentedRequestsPerPeer
+                        and peer_receiving >= self.maxSegmentedRequestsPerPeer
+                    )
+                ):
+                    if _debug:
+                        ApplicationServiceAccessPoint._debug(
+                            "    - too many segmented requests: %r, %r",
+                            receiving,
+                            peer_receiving,
+                        )
+                    abort = AbortPDU(
+                        True, apdu.apduInvokeID, AbortReason.outOfResources
+                    )
+                    abort.pduDestination = apdu.pduSource
+                    await self.request(abort)
+                    return
+
                 # build a server transaction
                 tr = ServerSSM(self, apdu.pduSource)
 
@@ -1768,6 +2086,9 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
                 ):
                     break
             else:
+                # a segment of a response means the server is still sending
+                if isinstance(apdu, ComplexAckPDU) and apdu.apduSeg:
+                    await self.abort_no_transaction(apdu, False)
                 return
 
             # send the packet on to the transaction
@@ -1799,7 +2120,7 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
                 await tr.indication(apdu)
 
         elif isinstance(apdu, SegmentAckPDU):
-            # find the transaction being aborted
+            # find the transaction being acked
             if apdu.apduSrv:
                 for tr in self.clientTransactions:
                     if (apdu.apduInvokeID == tr.invokeID) and (
@@ -1807,6 +2128,7 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
                     ):
                         break
                 else:
+                    await self.abort_no_transaction(apdu, False)
                     return
 
                 # send the packet on to the transaction
@@ -1818,6 +2140,7 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
                     ):
                         break
                 else:
+                    await self.abort_no_transaction(apdu, True)
                     return
 
                 # send the packet on to the transaction

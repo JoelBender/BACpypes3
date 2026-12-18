@@ -4,8 +4,10 @@ Test Segmented Response Timeout
 
 When a server sends the first segment of a segmented response and the client
 never acknowledges it, the window size has not been negotiated yet.  The retry
-must resend the first segment rather than calling fill_window(), which asserts
-when actualWindowSize is None (see PR #149).
+must resend only the first segment (see PR #149).  ActualWindowSize starts at
+1 (135-2024 5.4.5.3 SendSegmentedComplexACK), so the retry is fill_window()
+from the first segment, and after a SegmentAck it refills the window from
+the segment index of InitialSequenceNumber.
 """
 
 from __future__ import annotations
@@ -49,7 +51,8 @@ def make_server_ssm(segment_count: int = 3) -> ServerSSM:
     ssm.segmentRetryCount = 0
     ssm.sentAllSegments = False
     ssm.initialSequenceNumber = 0
-    ssm.actualWindowSize = None
+    ssm.initialSegment = 0
+    ssm.actualWindowSize = 1
 
     return ssm
 
@@ -74,6 +77,7 @@ async def test_resend_first_segment_before_window_negotiated():
 async def test_refill_window_after_negotiation():
     ssm = make_server_ssm()
     ssm.initialSequenceNumber = 1
+    ssm.initialSegment = 1
     ssm.actualWindowSize = 2
     try:
         await ssm.segmented_response_timeout()
