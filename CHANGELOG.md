@@ -58,6 +58,20 @@ page.
   ([#102](https://github.com/JoelBender/BACpypes3/issues/102)).
 - `NetworkCodec` decodes Who-Is-Router-To-Network, message type zero.
   Previously it passed it up as a plain `NPDU`.
+- `Application.from_json()` and `from_args()` with a custom vendor
+  identifier build a working device and network ports. When the vendor
+  hasn't registered a class for a type, they use the `bacpypes3.local`
+  one before the standard class. Before, a network port got the standard
+  class, which has no link layer, so the application silently had no
+  network, and `from_args()` raised `AttributeError`. `add_object()` now
+  warns about a network port that can't have a link layer
+  ([#98](https://github.com/JoelBender/BACpypes3/issues/98)).
+- `from_json()` accepts the object type of a proprietary object by name or
+  number, in the object identifier (`"custom_object,12"`, `"128,12"`) and
+  in `object-type` (`"custom_object"`, `"128"`, `128`), as long as the two
+  agree. Proprietary object identifiers use the vendor's object type names.
+  The JSON decoder accepts a number for any enumerated value
+  ([#98](https://github.com/JoelBender/BACpypes3/issues/98)).
 
 ## 0.2.1 (2026-12-18)
 

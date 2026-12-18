@@ -228,7 +228,8 @@ def enumerated_encode(value):
 
 
 def enumerated_decode(value, class_):
-    assert isinstance(value, str)
+    # a name, or a value as a string or a number (#98)
+    assert isinstance(value, (str, int)) and not isinstance(value, bool)
     try:
         return class_(value)
     except ValueError as err:
