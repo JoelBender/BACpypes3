@@ -113,3 +113,19 @@ class TestInteger(unittest.TestCase):
         integer_endec(1, "01")
         integer_endec(127, "7F")
         integer_endec(-1, "FF")
+        integer_endec(128, "0080")
+        integer_endec(-128, "80")
+        integer_endec(-129, "FF7F")
+        integer_endec(2147483647, "7FFFFFFF")
+        integer_endec(-2147483648, "80000000")
+
+    def test_integer_endec_beyond_32_bits(self):
+        if _debug:
+            TestInteger._debug("test_integer_endec_beyond_32_bits")
+
+        # values outside 32 bits were cut to their low 32 bits
+        integer_endec(2147483648, "0080000000")
+        integer_endec(-2147483649, "FF7FFFFFFF")
+        integer_endec(4294967296, "0100000000")
+        integer_endec(9223372036854775807, "7FFFFFFFFFFFFFFF")
+        integer_endec(-9223372036854775808, "8000000000000000")

@@ -6,12 +6,14 @@ Secure Connect
 
 import asyncio
 import enum
+import ssl
 import sys
 import uuid
 from asyncio.tasks import Task
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
 import websockets
+from websockets.asyncio.client import ClientConnection
 
 from ..basetypes import ErrorClass, ErrorCode
 from ..comm import Client, Server, ServiceAccessPoint
@@ -49,6 +51,29 @@ from .tls import check_directly_signed, require_wss
 # some debugging
 _debug = 0
 _log = ModuleLogger(globals())
+
+
+class SCClientConnection(ClientConnection):
+    """
+    The client side of a BACnet/SC WebSocket connection, which reports a
+    TLS alert that ends the opening handshake.
+
+    With TLS 1.3 the client's side of the TLS handshake is complete before
+    the server has checked the client certificate, so the HTTP upgrade
+    request is sent and a rejected certificate is a TLS alert received while
+    waiting for the HTTP response.  websockets raises InvalidMessage for the
+    connection that closed without a response, this raises the ssl.SSLError
+    of the alert instead (e.g. TLSV1_ALERT_UNKNOWN_CA).
+    """
+
+    async def handshake(self, *args: Any, **kwargs: Any) -> None:
+        try:
+            await super().handshake(*args, **kwargs)
+        except websockets.exceptions.InvalidMessage as err:
+            recv_exc = getattr(self, "recv_exc", None)
+            if isinstance(recv_exc, ssl.SSLError):
+                raise recv_exc from err
+            raise
 
 
 @bacpypes_debugging
@@ -1441,9 +1466,10 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
     #   WebSocket transport
     #
 
-    async def _connect(self, uri: str) -> Any:
+    async def _connect(self, uri: str) -> ClientConnection:
         """Open a secure WebSocket connection to the hub.  Overridable for
-        testing."""
+        testing.  A TLS alert from the hub, e.g. when it rejects the
+        operational certificate, is raised as the ssl.SSLError."""
         if _debug:
             SCHubConnector._debug("_connect %r", uri)
 
@@ -1464,6 +1490,8 @@ class SCHubConnector(BVLCPeer, Server[PDU]):
             # BVLC messages are sent as they are (Clause AB.7.3)
             compression=None,
             max_size=max(self.maximum_bvlc_length, WEBSOCKET_MAX_MESSAGE_SIZE),
+            # a TLS alert is raised rather than InvalidMessage
+            create_connection=SCClientConnection,
         )
 
         # websockets rejects a different subprotocol but not a missing one,

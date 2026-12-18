@@ -343,8 +343,8 @@ async def _paced(coro, timeout: float, pace: float, label: str):
         raise TimeoutError(f"{label} timed out after {timeout}s") from exc
     except AbortPDU as exc:
         # The stack gives up after its own APDU timeout and retries with a
-        # local noResponse abort; that is a silent device, same as a timeout.
-        if exc.apduAbortRejectReason == AbortReason.noResponse:
+        # local tsm-timeout abort; that is a silent device, same as a timeout.
+        if exc.apduAbortRejectReason == AbortReason.tsmTimeout:
             raise TimeoutError(f"{label}: no response") from exc
         raise
     finally:
@@ -439,7 +439,7 @@ async def read_props(app: Application, addr: Address, oid: ObjectIdentifier, pro
             )
         except TimeoutError:
             # Do not fall back to N individual reads on a timeout (or a
-            # no-response abort, see _paced): that would multiply wait time
+            # tsm-timeout abort, see _paced): that would multiply wait time
             # on a silent device.
             for p in part:
                 errors[p] = "timeout"

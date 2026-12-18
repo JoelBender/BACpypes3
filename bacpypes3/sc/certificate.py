@@ -241,6 +241,24 @@ def certificate_signing_request(key: Any, subject: x509.Name) -> bytes:
 #
 
 
+def directly_issued(
+    certificate: x509.Certificate, issuer_certificates: Sequence[bytes]
+) -> bool:
+    """True if the certificate is directly signed by one of the PEM issuer
+    certificates (Clause AB.7.4.1.1), ones that can't be decoded are
+    skipped."""
+    for data in issuer_certificates:
+        issuer = load_certificate(data)
+        if issuer is None:
+            continue
+        try:
+            certificate.verify_directly_issued_by(issuer)
+            return True
+        except (ValueError, TypeError, InvalidSignature):
+            pass
+    return False
+
+
 @bacpypes_debugging
 def check_operational_certificate(
     operational_certificate: bytes,
@@ -285,16 +303,7 @@ def check_operational_certificate(
     else:
         raise CertificateError("unknownCertificateKey", "is not for this key")
 
-    for data in issuer_certificates:
-        issuer = load_certificate(data)
-        if issuer is None:
-            continue
-        try:
-            certificate.verify_directly_issued_by(issuer)
-            break
-        except (ValueError, TypeError, InvalidSignature):
-            pass
-    else:
+    if not directly_issued(certificate, issuer_certificates):
         raise CertificateError("certificateInvalid", "is not signed by an issuer")
 
     if now is None:

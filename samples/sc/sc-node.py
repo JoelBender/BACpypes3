@@ -32,6 +32,7 @@ make-certs.py to generate new ones.
 import asyncio
 import os
 
+from bacpypes3.apdu import ErrorRejectAbortNack
 from bacpypes3.app import Application
 from bacpypes3.argparse import JSONArgumentParser
 from bacpypes3.debugging import ModuleLogger
@@ -112,11 +113,16 @@ async def main() -> None:
             if device_identifier == app.device_object.objectIdentifier:
                 continue
             found += 1
-            object_name = await app.read_property(
-                i_am.pduSource, device_identifier, "object-name"
-            )
+            try:
+                object_name = await app.read_property(
+                    i_am.pduSource, device_identifier, "object-name"
+                )
+                description = repr(object_name)
+            except ErrorRejectAbortNack as err:
+                # e.g. no-response while the node is switching hubs
+                description = f"({err})"
             print(
-                f"    {device_identifier} {object_name!r} at {i_am.pduSource}",
+                f"    {device_identifier} {description} at {i_am.pduSource}",
                 flush=True,
             )
         if not found:
