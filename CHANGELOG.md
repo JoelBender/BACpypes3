@@ -52,6 +52,12 @@ page.
 - `read_range()` no longer fails when `range_params` is `None`, and
   casts the elements of an array of lists with the list type
   ([#215](https://github.com/JoelBender/BACpypes3/pull/215)).
+- Building a `Sequence` is faster: which elements are properties is found
+  once for each class instead of with `inspect.getattr_static()` for each
+  unset element of each instance. Decoding a 50-object
+  ReadPropertyMultiple-ACK takes about 27% less time and building a local
+  Analog Value object about 80% less. Patch by jellevictoor
+  ([#179](https://github.com/JoelBender/BACpypes3/issues/179)).
 - A network layer message of a type BACpypes3 doesn't know, such as a
   proprietary message from another vendor, is dropped with a debug message
   instead of raising `RuntimeError`
