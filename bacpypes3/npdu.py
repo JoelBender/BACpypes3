@@ -400,8 +400,8 @@ class NetworkCodec(Client[PDU], Server[NPDU]):
         npdu = NPDU.decode(pdu)
 
         # if this is a network layer message, find the subclass and let it
-        # decode the message
-        if npdu.npduNetMessage:
+        # decode the message, Who-Is-Router-To-Network is message type zero
+        if npdu.npduNetMessage is not None:
             try:
                 npdu_class = npdu_types[npdu.npduNetMessage]
             except KeyError:
