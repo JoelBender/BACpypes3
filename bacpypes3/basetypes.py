@@ -17,6 +17,7 @@ from typing import (
     cast,
     Any as _Any,
     Optional,
+    Tuple,
     Union,
 )
 
@@ -2065,7 +2066,7 @@ class DeviceAddress(Sequence):
 
     def __init__(
         self,
-        arg: Optional[str] = None,
+        arg: Union[None, str, bytes, bytearray, Tuple[int, bytes], _Address] = None,
         **kwargs,
     ) -> None:
         if _debug:
@@ -2078,7 +2079,18 @@ class DeviceAddress(Sequence):
                 kwargs["networkNumber"] = arg.networkNumber
             kwargs["macAddress"] = arg.macAddress
         elif isinstance(arg, (bytes, bytearray)):
+            # a MAC address on the local network (#25)
+            kwargs.setdefault("networkNumber", 0)
             kwargs["macAddress"] = arg
+        elif isinstance(arg, tuple):
+            # a (network number, MAC address) pair (#25)
+            if (
+                len(arg) != 2
+                or not isinstance(arg[0], int)
+                or not isinstance(arg[1], (bytes, bytearray))
+            ):
+                raise TypeError("(network number, MAC address) expected")
+            kwargs["networkNumber"], kwargs["macAddress"] = arg
         else:
             if isinstance(arg, str):
                 arg = _Address(arg)
@@ -2101,10 +2113,11 @@ class DeviceAddress(Sequence):
     @classmethod
     def cast(cls, arg):
         if _debug:
-            HostAddress._debug("DeviceAddress.cast %r", arg)
+            DeviceAddress._debug("DeviceAddress.cast %r", arg)
 
+        # any kind of station or broadcast address, __init__ checks it (#25)
         if isinstance(
-            arg, (bytes, bytearray, str, dict, IPv4Address, IPv6Address, DeviceAddress)
+            arg, (bytes, bytearray, str, dict, tuple, _Address, DeviceAddress)
         ):
             return arg
         else:
