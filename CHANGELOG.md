@@ -185,3 +185,7 @@ page.
     Previously they raised `RuntimeError`.
   - A segment or SegmentAck that matches no transaction gets an Abort, so
     the peer stops retrying.
+- A `Choice` shows which choice is made and its value, for example
+  `<PriorityValue(real) 72.5>` when the console reads a priority array,
+  rather than `<bacpypes3.basetypes.PriorityValue object at 0x...>`
+  ([#115](https://github.com/JoelBender/BACpypes3/issues/115)).
