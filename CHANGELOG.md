@@ -49,6 +49,13 @@ page.
   `<PriorityValue(real) 72.5>` when the console reads a priority array,
   rather than `<bacpypes3.basetypes.PriorityValue object at 0x...>`
   ([#115](https://github.com/JoelBender/BACpypes3/issues/115)).
+- A `Recipient` address (any `DeviceAddress`) can be a remote station like
+  `Address("5:6.7.8.9")`, a local or remote broadcast, or a
+  `(network number, MAC address)` pair; before, only IPv4 and IPv6
+  addresses, strings and bytes were accepted. A MAC address given as bytes
+  is on the local network, so event notifications to it go to a local
+  station rather than `RemoteStation(None, …)`
+  ([#25](https://github.com/JoelBender/BACpypes3/issues/25)).
 - `read_range()` no longer fails when `range_params` is `None`, and
   casts the elements of an array of lists with the list type
   ([#215](https://github.com/JoelBender/BACpypes3/pull/215)).
