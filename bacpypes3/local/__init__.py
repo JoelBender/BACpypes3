@@ -25,3 +25,4 @@ from . import networkport
 from . import schedule
 from . import logbuffer
 from . import trendlog
+from . import program

@@ -8,6 +8,18 @@ page.
 
 ### New features
 
+- **Local Program object.** `bacpypes3.local.program.ProgramObject`
+  follows the state transitions of Figure 12-3 (Clause 12.22). Writing
+  Program_Change loads, runs, halts, restarts or unloads the program, and
+  Program_State, Reason_For_Halt, Description_Of_Halt and Out_Of_Service
+  show where it is. A subclass is the application program: it fills in
+  the `load()`, `setup()`, `run()` and `unload()` hooks, awaits with
+  `waiting()` while it is waiting for something, and can `halt()` itself.
+  A write while the previous request is pending, or to the read-only
+  state properties, is rejected with `writeAccessDenied`.
+  `samples/program-object.py` has a program that counts up in an Analog
+  Value object.
+
 - **ReadRange server.** ReadRange requests are served for BACnetLIST
   properties, and for lists that are elements of an array, by position,
   by sequence number and by time. Log buffers (Trend Log, Trend Log
