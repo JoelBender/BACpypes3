@@ -5,6 +5,7 @@ Application Module
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 
 from typing import (
     Any,
@@ -18,7 +19,12 @@ from typing import (
 
 from ..debugging import bacpypes_debugging, ModuleLogger
 
-from ..pdu import Address, GlobalBroadcast
+from ..pdu import Address, GlobalBroadcast, IPv4Address
+
+try:
+    import ifaddr  # type: ignore[import]
+except ImportError:
+    ifaddr = None
 
 from ..errors import (
     ExecutionError,
@@ -185,6 +191,25 @@ class WhoIsFuture:
         self.future.set_result(list(self.i_ams.values()))
 
 
+def _host_ipv4_broadcast_addresses() -> Set[ipaddress.IPv4Address]:
+    """The directed broadcast address of every IPv4 subnet on this host, or
+    an empty set when the ifaddr extra isn't installed."""
+    broadcasts: Set[ipaddress.IPv4Address] = set()
+    if ifaddr is None:
+        return broadcasts
+
+    for adapter in ifaddr.get_adapters():
+        for ip in adapter.ips:
+            # IPv6 addresses are tuples
+            if not isinstance(ip.ip, str):
+                continue
+            network = ipaddress.IPv4Interface(f"{ip.ip}/{ip.network_prefix}").network
+            if network.prefixlen < 31:
+                broadcasts.add(network.broadcast_address)
+
+    return broadcasts
+
+
 #
 #   Who-Is I-Am Services
 #
@@ -233,12 +258,20 @@ class WhoIsIAmServices:
         if _debug:
             WhoIsIAmServices._debug("    - who_is: %r", who_is)
 
+        # only a Who-Is sent to one station filters the I-Am's by their
+        # source, an IPv4 directed broadcast looks like a station but
+        # every device on the subnet answers from its own address (#48)
+        station_address: Optional[Address] = None
+        if address and (address.is_localstation or address.is_remotestation):
+            if not self._is_ipv4_broadcast(address):
+                station_address = address
+        if _debug:
+            WhoIsIAmServices._debug("    - station_address: %r", station_address)
+
         # create a future, store a reference to it to be resolved
         who_is_future = WhoIsFuture(
             self,
-            address
-            if address and (address.is_localstation or address.is_remotestation)
-            else None,
+            station_address,
             low_limit,
             high_limit,
             timeout,
@@ -249,6 +282,43 @@ class WhoIsIAmServices:
         self.request(who_is)
 
         return who_is_future.future
+
+    def _is_ipv4_broadcast(self, address: Address) -> bool:
+        """Return True if the station address is really an IPv4 broadcast:
+        255.255.255.255, the broadcast address of a subnet given with the
+        address (like 10.0.1.255/24), or the broadcast address of a subnet
+        of a local link layer or, with the ifaddr extra, of this host."""
+        if not isinstance(address, IPv4Address):
+            return False
+        ip = address.ip
+
+        if ip == ipaddress.IPv4Address("255.255.255.255"):
+            return True
+        if (address.network.prefixlen < 31) and (
+            ip == address.network.broadcast_address
+        ):
+            return True
+
+        # a remote station is on a subnet this device knows nothing about
+        if address.is_remotestation:
+            return False
+
+        # the IPv4 link layers built by from_args() or from_json(), or the
+        # server of an application from bacpypes3.ipv4.app
+        servers = [
+            getattr(link_layer, "server", None)
+            for link_layer in getattr(self, "link_layers", {}).values()
+        ]
+        servers.append(getattr(self, "server", None))
+        for server in servers:
+            broadcast_address = getattr(server, "broadcast_address", None)
+            if isinstance(broadcast_address, tuple) and (
+                broadcast_address[0] == ip.compressed
+            ):
+                return True
+
+        # a wildcard address like 0.0.0.0 has no subnet, so check the host
+        return ip in _host_ipv4_broadcast_addresses()
 
     async def do_WhoIsRequest(self, apdu) -> None:
         """Respond to a Who-Is request."""

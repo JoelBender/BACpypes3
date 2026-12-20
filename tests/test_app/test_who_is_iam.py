@@ -29,10 +29,12 @@ chance to run the WhoIsFuture's "done" callback:
 """
 
 import asyncio
+import ipaddress
 from typing import Callable, Any
 
 import pytest
 
+from bacpypes3.service import device as device_service
 from bacpypes3.debugging import bacpypes_debugging, ModuleLogger
 from bacpypes3.pdu import Address
 from bacpypes3.primitivedata import ObjectIdentifier
@@ -178,3 +180,128 @@ class TestWhoIsIAmRace:
         await app.indication(_i_am(address))
 
         app.close()
+
+
+class _FakeServer:
+    """Stands in for an IPv4DatagramServer, only the broadcast address."""
+
+    def __init__(self, broadcast_address):
+        self.broadcast_address = broadcast_address
+
+
+class _FakeLinkLayer:
+    def __init__(self, broadcast_address):
+        self.server = _FakeServer(broadcast_address)
+
+    def close(self):
+        pass
+
+
+@bacpypes_debugging
+class TestWhoIsDirectedBroadcast:
+    """
+    A Who-Is sent to an IPv4 directed broadcast address (#48) is answered by
+    every device on the subnet from its own address, so it must collect the
+    I-Am's like a broadcast rather than wait for one from the broadcast
+    address itself.
+    """
+
+    _debug: Callable[..., None]
+
+    @pytest.fixture(autouse=True)
+    def no_host_interfaces(self, monkeypatch):
+        """Make the tests independent of the subnets of the test machine."""
+        monkeypatch.setattr(device_service, "_host_ipv4_broadcast_addresses", set)
+
+    async def _collect(self, app: Application, address: Address) -> list:
+        """Send a Who-Is to `address`, answer it from two devices on the
+        10.0.1.0/24 subnet and return what it collected."""
+        who_is_future = app.who_is(address=address, timeout=3.0)
+        await app.do_IAmRequest(_i_am(Address("10.0.1.5"), instance=105))
+        await app.do_IAmRequest(_i_am(Address("10.0.1.6"), instance=106))
+
+        if not who_is_future.done():
+            app._who_is_futures[0].who_is_timeout()
+        return await who_is_future
+
+    async def test_broadcast_with_prefix(self) -> None:
+        app = Application()
+        result = await self._collect(app, Address("10.0.1.255/24"))
+        assert sorted(i_am.iAmDeviceIdentifier[1] for i_am in result) == [105, 106]
+        app.close()
+
+    async def test_limited_broadcast(self) -> None:
+        app = Application()
+        result = await self._collect(app, Address("255.255.255.255"))
+        assert len(result) == 2
+        app.close()
+
+    async def test_broadcast_of_link_layer_subnet(self) -> None:
+        app = Application()
+        app.link_layers["network-port"] = _FakeLinkLayer(("10.0.1.255", 47808))
+        result = await self._collect(app, Address("10.0.1.255"))
+        assert len(result) == 2
+        app.close()
+
+    async def test_broadcast_of_ipv4_app_server(self) -> None:
+        app = Application()
+        app.server = _FakeServer(("10.0.1.255", 47808))
+        result = await self._collect(app, Address("10.0.1.255"))
+        assert len(result) == 2
+        app.close()
+
+    async def test_broadcast_of_host_subnet(self, monkeypatch) -> None:
+        """A wildcard address (--address 0.0.0.0) has no subnet, so the
+        subnets of the host are checked."""
+        monkeypatch.setattr(
+            device_service,
+            "_host_ipv4_broadcast_addresses",
+            lambda: {ipaddress.IPv4Address("10.0.1.255")},
+        )
+        app = Application()
+        result = await self._collect(app, Address("10.0.1.255"))
+        assert len(result) == 2
+        app.close()
+
+    async def test_station_still_filters(self) -> None:
+        """A Who-Is to one device still only accepts its I-Am."""
+        app = Application()
+        app.link_layers["network-port"] = _FakeLinkLayer(("10.0.1.255", 47808))
+        result = await self._collect(app, Address("10.0.1.6"))
+        assert [i_am.pduSource for i_am in result] == [Address("10.0.1.6")]
+        app.close()
+
+    async def test_unknown_subnet_is_a_station(self) -> None:
+        """Without a prefix, a link layer or host subnet to go by, an
+        address ending in .255 can be a station on a larger subnet."""
+        app = Application()
+        result = await self._collect(app, Address("10.0.1.255"))
+        assert result == []
+        app.close()
+
+    def test_host_broadcast_addresses(self, monkeypatch) -> None:
+        class IP:
+            def __init__(self, ip, network_prefix):
+                self.ip = ip
+                self.network_prefix = network_prefix
+
+        class Adapter:
+            ips = [
+                IP("10.0.1.33", 24),
+                IP("192.168.7.2", 31),  # point-to-point, no broadcast
+                IP(("fe80::1", 0, 0), 64),  # IPv6 is a tuple
+            ]
+
+        class FakeIfaddr:
+            @staticmethod
+            def get_adapters():
+                return [Adapter()]
+
+        monkeypatch.undo()
+        monkeypatch.setattr(device_service, "ifaddr", FakeIfaddr)
+        assert device_service._host_ipv4_broadcast_addresses() == {
+            ipaddress.IPv4Address("10.0.1.255")
+        }
+
+        monkeypatch.setattr(device_service, "ifaddr", None)
+        assert device_service._host_ipv4_broadcast_addresses() == set()

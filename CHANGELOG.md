@@ -58,6 +58,13 @@ page.
   ([#102](https://github.com/JoelBender/BACpypes3/issues/102)).
 - `NetworkCodec` decodes Who-Is-Router-To-Network, message type zero.
   Previously it passed it up as a plain `NPDU`.
+- `who_is()` to an IPv4 directed broadcast, like `whois 10.0.1.255` in
+  the console, returns the I-Am's of the devices on the subnet instead of
+  "No response(s)". The address is treated as a broadcast when it is
+  255.255.255.255, is given with its subnet (`10.0.1.255/24`), or is the
+  broadcast address of a local link layer's subnet or, with the `ifaddr`
+  extra, of one of the host's subnets
+  ([#48](https://github.com/JoelBender/BACpypes3/issues/48)).
 
 ## 0.2.1 (2026-12-18)
 
