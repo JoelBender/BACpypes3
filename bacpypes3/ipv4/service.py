@@ -34,6 +34,11 @@ _log = ModuleLogger(globals())
 
 # globals
 REGISTRATION_TIMEOUT = 2.0
+
+# BVLC-Result codes (J.2.1.1) that a foreign device acts on
+REGISTER_FOREIGN_DEVICE_NAK = 0x0030
+DISTRIBUTE_BROADCAST_TO_NETWORK_NAK = 0x0060
+
 READ_BDT_TIMEOUT = 3.0
 READ_FDT_TIMEOUT = 3.0
 WRITE_BDT_TIMEOUT = 3.0
@@ -426,10 +431,22 @@ class BIPForeign(BVLLServiceAccessPoint, DebugContents):
     bbmdTimeToLive: Optional[int]
     bbmdRegistrationStatus: int
 
+    # set when registered (status 0), cleared otherwise
     _registration_event: asyncio.Event
-    _registration_handle: Optional[asyncio.Handle]
+
+    # true while a Register-Foreign-Device request is waiting for its result
+    _registration_pending: bool
+
+    # the task sending the most recent request
     _registration_task: Optional[asyncio.Task]
-    _registration_timeout_task: Optional[asyncio.Task]
+
+    # the next (re)registration: the initial call_soon() or the TTL renewal
+    _registration_handle: Optional[asyncio.Handle]
+
+    # fires TTL + 30 seconds after the last successful registration
+    _registration_timeout_handle: Optional[asyncio.TimerHandle]
+
+    # retries a request that has not been answered
     _reregistration_timeout_handle: Optional[asyncio.TimerHandle]
 
     def __init__(self, **kwargs) -> None:
@@ -446,6 +463,8 @@ class BIPForeign(BVLLServiceAccessPoint, DebugContents):
 
         # used in tracking the active registration
         self._registration_event = asyncio.Event()
+        self._registration_pending = False
+        self._registration_task = None
         self._registration_handle = None
         self._registration_timeout_handle = None
         self._reregistration_timeout_handle = None
@@ -529,26 +548,55 @@ class BIPForeign(BVLLServiceAccessPoint, DebugContents):
             if self.bbmdRegistrationStatus == -2:
                 return
 
-            if _debug:
-                BIPForeign._debug("    - registration: %r", self._registration_handle)
-            if not self._registration_handle:
-                # we received this ack but we haven't requested one
-                return
-            self._registration_handle = None
-
             # make sure the result is from the bbmd
             if lpdu.pduSource != self.bbmdAddress:
                 if _debug:
                     BIPForeign._debug("    - packet dropped, not from the BBMD")
                 return
 
-            # save the result code as the status
-            self.bbmdRegistrationStatus = cast(int, lpdu.bvlciResultCode)
+            result_code = cast(int, lpdu.bvlciResultCode)
+            if _debug:
+                BIPForeign._debug(
+                    "    - result code: %r, pending: %r",
+                    result_code,
+                    self._registration_pending,
+                )
 
-            # if successful, start tracking the registration
-            if self.bbmdRegistrationStatus == 0:
+            # the BBMD has no FDT entry for this device (J.4.5), so register
+            # again now rather than waiting for the renewal
+            if result_code == DISTRIBUTE_BROADCAST_TO_NETWORK_NAK:
+                if (self.bbmdRegistrationStatus == 0) and (
+                    not self._registration_pending
+                ):
+                    if _debug:
+                        BIPForeign._debug("    - not in the FDT, register again")
+                    self._start_registration()
+                return
+
+            # other result codes are not about the registration
+            if result_code not in (0, REGISTER_FOREIGN_DEVICE_NAK):
+                if _debug:
+                    BIPForeign._debug("    - not a registration result")
+                return
+
+            # a duplicate or late result for a request already answered
+            if not self._registration_pending:
+                if _debug:
+                    BIPForeign._debug("    - no registration request pending")
+                return
+            self._registration_pending = False
+
+            # save the result code as the status
+            self.bbmdRegistrationStatus = result_code
+
+            if result_code == 0:
+                # successful, start tracking the registration, which also
+                # stops the retries
                 self._registration_event.set()
                 self._start_tracking_registration()
+            else:
+                # refused, the retries continue
+                self._registration_event.clear()
 
         elif isinstance(lpdu, OriginalUnicastNPDU):
             pdu = PDU(
@@ -666,14 +714,17 @@ class BIPForeign(BVLLServiceAccessPoint, DebugContents):
             raise TypeError("addr must be an IPv4Address")
         if ttl <= 0:
             raise ValueError("time-to-live must be greater than zero")
-        if self._registration_handle:
+        if self.bbmdRegistrationStatus != -2:
             if _debug:
-                BIPForeign._debug("    - registration already scheduled")
+                BIPForeign._debug("    - registration already in progress")
             return
 
         # save the BBMD address and time-to-live
         self.bbmdAddress = addr
         self.bbmdTimeToLive = ttl
+
+        # in process
+        self.bbmdRegistrationStatus = -1
 
         # start the registration process when you get a chance
         loop = asyncio.get_event_loop()
@@ -704,19 +755,33 @@ class BIPForeign(BVLLServiceAccessPoint, DebugContents):
         # change the status to unregistered
         self.bbmdRegistrationStatus = -2
         self._registration_event.clear()
+        self._registration_pending = False
 
         # clear the BBMD address and time-to-live
         self.bbmdAddress = None
         self.bbmdTimeToLive = None
 
     def _start_registration(self) -> None:
-        """Scheduled when the registration request is being initiated or
-        renewed, task saved in self._registration_task."""
+        """Send a registration request and schedule a retry in case it is not
+        answered. This is called by the initial or renewal timer, by the
+        retry timer, after a Distribute-Broadcast-To-Network NAK, and when the
+        registration expires. The request task is saved in
+        self._registration_task.
+        """
         if _debug:
             BIPForeign._debug("_start_registration")
             BIPForeign._debug(
                 "    - registration status: %r", self.bbmdRegistrationStatus
             )
+
+        # there is only one pending registration timer and one retry timer,
+        # canceling one that has already fired does nothing
+        if self._registration_handle:
+            self._registration_handle.cancel()
+            self._registration_handle = None
+        if self._reregistration_timeout_handle:
+            self._reregistration_timeout_handle.cancel()
+            self._reregistration_timeout_handle = None
 
         if self.bbmdRegistrationStatus == -2:
             self.bbmdRegistrationStatus = -1  # in process
@@ -726,10 +791,13 @@ class BIPForeign(BVLLServiceAccessPoint, DebugContents):
         if _debug:
             BIPForeign._debug("    - pdu: %r", pdu)
 
+        # the next registration result is the answer to this request
+        self._registration_pending = True
+
         # send it downstream
-        registration_task = asyncio.create_task(self.request(pdu))
+        self._registration_task = asyncio.create_task(self.request(pdu))
         if _debug:
-            BIPForeign._debug("    - registration request: %r", registration_task)
+            BIPForeign._debug("    - registration request: %r", self._registration_task)
 
         # get the loop to schedule another attempt
         loop = asyncio.get_event_loop()
@@ -827,14 +895,19 @@ class BIPForeign(BVLLServiceAccessPoint, DebugContents):
 
     def _registration_expired(self):
         """Called when detecting that foreign device registration has
-        definitely expired.
+        definitely expired. The device is no longer registered, but keeps
+        trying to register until `unregister()` is called.
         """
         if _debug:
             BIPForeign._debug("_registration_expired")
 
-        self.bbmdRegistrationStatus = -2  # unregistered
+        self.bbmdRegistrationStatus = -1  # in process
         self._registration_event.clear()
-        self._stop_tracking_registration()
+        self._registration_timeout_handle = None
+
+        # the unanswered renewal normally has retries running already
+        if not self._reregistration_timeout_handle:
+            self._start_registration()
 
 
 #

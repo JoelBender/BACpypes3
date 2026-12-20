@@ -58,6 +58,17 @@ page.
   ([#102](https://github.com/JoelBender/BACpypes3/issues/102)).
 - `NetworkCodec` decodes Who-Is-Router-To-Network, message type zero.
   Previously it passed it up as a plain `NPDU`.
+- Foreign device registration (IPv4 and IPv6) only takes the first
+  BVLC-Result from the BBMD after each Register-Foreign-Device request as
+  its reply. Before, a duplicate or late acknowledgement started extra
+  renewal and retry timers, so the device sent registration requests faster
+  and faster. After a NAK, later acknowledgements were ignored and the
+  device retried every 5 seconds without ever registering. A BVLC-Result
+  for some other request, or from another station, could mark the
+  registration as failed. A Distribute-Broadcast-To-Network NAK now starts a
+  new registration right away. When a registration expires (TTL + 30
+  seconds without an acknowledgement) the device keeps trying to register.
+  Before, it stopped until the application called `register()` again.
 
 ## 0.2.1 (2026-12-18)
 
