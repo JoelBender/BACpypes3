@@ -56,9 +56,7 @@ async def test_weekly_schedule_null_falls_back_to_schedule_default():
 
 
 async def test_exception_schedule_null_relinquishes_to_lower_priority():
-    period = SpecialEventPeriod(
-        calendarEntry=CalendarEntry(date=Date("2026-01-05"))
-    )
+    period = SpecialEventPeriod(calendarEntry=CalendarEntry(date=Date("2026-01-05")))
     high_prio = SpecialEvent(
         period=period,
         listOfTimeValues=[
@@ -122,9 +120,7 @@ async def test_missing_effective_period_is_always(edate):
 @pytest.mark.parametrize("bad_priority", [0, 17])
 async def test_exception_schedule_invalid_priority_raises_value_error(bad_priority):
     event = SpecialEvent(
-        period=SpecialEventPeriod(
-            calendarEntry=CalendarEntry(date=Date("2026-01-05"))
-        ),
+        period=SpecialEventPeriod(calendarEntry=CalendarEntry(date=Date("2026-01-05"))),
         listOfTimeValues=[TimeValue(time=Time("09:00:00.00"), value=Real(55.0))],
         eventPriority=bad_priority,
     )
