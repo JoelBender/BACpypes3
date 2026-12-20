@@ -206,6 +206,21 @@ class SequenceMetaclass(ElementMetaclass):
         setattr(metaclass, "_order", _order)
         setattr(metaclass, "_debug_contents", tuple(_debug_contents))
 
+        # elements defined as a property are left alone by Sequence.__init__,
+        # which ones they are depends only on the class, so find them once
+        # here rather than for each instance (#179).  A property is a data
+        # descriptor so an instance can't hide it, the class lookup gives the
+        # same answer as looking it up on an instance.
+        setattr(
+            metaclass,
+            "_property_elements",
+            frozenset(
+                attr
+                for attr in _elements
+                if isinstance(inspect.getattr_static(metaclass, attr, None), property)
+            ),
+        )
+
         # save this class as a known structure
         SequenceMetaclass._structures.add(metaclass)
 
@@ -256,6 +271,7 @@ class Sequence(Element, DebugContents, metaclass=SequenceMetaclass):
     _elements: Dict[str, _Any]
     _inits: Dict[str, _Any]
     _order: Tuple[str, ...]
+    _property_elements: FrozenSet[str]
 
     # standard element names that cannot be derived from the attribute name,
     # like 'signing-key-1', are provided as {attr: name} and used for the
@@ -324,14 +340,11 @@ class Sequence(Element, DebugContents, metaclass=SequenceMetaclass):
 
         # clear out the rest of the elements
         for attr in elements:
-            try:
-                # guard agaist elements defined as a property
-                if isinstance(inspect.getattr_static(self, attr), property):
-                    if _debug:
-                        Sequence._debug(f"    - {attr} is a property")
-                    continue
-            except AttributeError:
-                pass
+            # guard against elements defined as a property
+            if attr in self._property_elements:
+                if _debug:
+                    Sequence._debug(f"    - {attr} is a property")
+                continue
 
             super().__setattr__(attr, None)
             if _debug:
