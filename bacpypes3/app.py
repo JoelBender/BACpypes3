@@ -60,7 +60,7 @@ from .ipv4.link import ForeignLinkLayer as ForeignLinkLayer_ipv4
 from .ipv4.link import NormalLinkLayer as NormalLinkLayer_ipv4
 
 # for serialized parameter initialization
-from .json import json_to_sequence
+from .json import json_to_element_values
 
 # certificate File objects of a secure-connect network port
 from .local.file import FileObject
@@ -71,8 +71,6 @@ from .local.networkport import NetworkPortObject
 # the implementations of local objects
 from .local import local_vendor_info
 
-# objects with specialized interpreters
-from .local.schedule import ScheduleObject
 from .netservice import (
     NetworkServiceAccessPoint,
     NetworkServiceElement,
@@ -81,7 +79,7 @@ from .netservice import (
 from .object import DeviceObject, Object
 from .object import NetworkPortObject as StandardNetworkPortObject
 from .pdu import Address, SecureConnectAddress
-from .primitivedata import ObjectIdentifier, ObjectType
+from .primitivedata import ObjectIdentifier, ObjectType, attr_to_asn1
 from .service.cov import ChangeOfValueServices
 from .settings import settings
 
@@ -126,6 +124,103 @@ def _local_object_class(vendor_info: VendorInfo, object_type: int) -> Optional[t
     return vendor_info.registered_object_classes.get(
         object_type, None
     ) or local_vendor_info.get_object_class(object_type)
+
+
+def _local_variants(base_class: type):
+    """
+    Generate the variants of a local object class in bacpypes3.local, like
+    AnalogValueObjectCmd and AnalogValueObjectIR for AnalogValueObject, and
+    the properties that distinguish each one: what it requires (_required)
+    beyond the base class, less the status properties it gives a value to
+    when they are not provided (_defaulted).
+    """
+    pending = list(base_class.__subclasses__())
+    seen = set()
+    while pending:
+        variant = pending.pop(0)
+        if variant in seen:
+            continue
+        seen.add(variant)
+        pending.extend(variant.__subclasses__())
+
+        # subclasses written by applications are not variants
+        if not variant.__module__.startswith("bacpypes3.local."):
+            continue
+
+        required: Set[str] = set()
+        defaulted: Set[str] = set()
+        for cls in variant.__mro__:
+            if cls in base_class.__mro__:
+                continue
+            required.update(cls.__dict__.get("_required", ()))
+            defaulted.update(cls.__dict__.get("_defaulted", ()))
+        distinguishing = required - defaulted
+        if distinguishing:
+            yield variant, distinguishing
+
+
+def _select_local_object_class(
+    vendor_info: VendorInfo,
+    object_type: int,
+    has_property: Callable[[type, str], bool],
+    object_identifier: str = "",
+) -> Optional[type]:
+    """
+    Return the class for a local object of this type like _local_object_class()
+    and when it is one of the implementations in bacpypes3.local, return the
+    variant that matches the properties of the object, for example a
+    commandable AnalogValueObjectCmd when there is a priority array.  The
+    has_property(cls, attr) function says if the object has a property.
+
+    When the properties match more than one variant and no class implements
+    them all, the variant that matches the most properties is returned and a
+    warning says which behavior is missing.  A class the vendor registered is
+    returned as it is.
+    """
+    base_class = _local_object_class(vendor_info, object_type)
+    if base_class is None:
+        return None
+    if (vendor_info is not local_vendor_info) and (
+        object_type in vendor_info.registered_object_classes
+    ):
+        return base_class
+    if not base_class.__module__.startswith("bacpypes3.local."):
+        return base_class
+
+    matches = [
+        (variant, distinguishing)
+        for variant, distinguishing in _local_variants(base_class)
+        if all(has_property(variant, attr) for attr in distinguishing)
+    ]
+    if not matches:
+        return base_class
+
+    # a variant that extends another one, like AnalogValueObjectIR extends
+    # AnalogValueObjectCmd, has that behavior so the other isn't missing
+    candidates = [
+        (variant, distinguishing)
+        for variant, distinguishing in matches
+        if not any(
+            (other is not variant) and issubclass(other, variant)
+            for other, _ in matches
+        )
+    ]
+    candidates.sort(key=lambda match: (-len(match[1]), match[0].__name__))
+    variant, distinguishing = candidates[0]
+    for other, other_distinguishing in candidates[1:]:
+        _log.warning(
+            "%s matches %s and %s, there is no class with both, using %s"
+            " so the behavior of %s (%s) is missing until there is a class"
+            " that implements both",
+            object_identifier or base_class.__name__,
+            variant.__name__,
+            other.__name__,
+            variant.__name__,
+            other.__name__,
+            ", ".join(sorted(other_distinguishing - distinguishing)),
+        )
+
+    return variant
 
 
 #
@@ -375,6 +470,10 @@ class Application(
         # the task that waits for the link layers before starting up
         self._startup_task = None
 
+        # objects added before the event loop was running, their _post_init()
+        # is started by startup()
+        self._deferred_post_init: List[_Any] = []
+
         # use the provided cache or make a default one
         self.device_info_cache = device_info_cache or DeviceInfoCache()
 
@@ -433,15 +532,24 @@ class Application(
         # add the objects, the device object first and network ports last, so
         # the objects a network port refers to, like File objects with the
         # BACnet/SC credentials, are already there
-        for obj in sorted(
-            objects,
-            key=lambda obj: (
-                0
-                if isinstance(obj, DeviceObject)
-                else (2 if isinstance(obj, NetworkPortObject) else 1)
-            ),
-        ):
-            app.add_object(obj)
+        try:
+            for obj in sorted(
+                objects,
+                key=lambda obj: (
+                    0
+                    if isinstance(obj, DeviceObject)
+                    else (2 if isinstance(obj, NetworkPortObject) else 1)
+                ),
+            ):
+                app.add_object(obj)
+        except Exception:
+            # the caller doesn't get the application, so stop what the objects
+            # that were added started and close the link layers of the network
+            # ports, objects that were not added have not started anything
+            app.close()
+            for obj in objects:
+                obj._app = None
+            raise
 
         # once the link layers are ready, start up
         app._schedule_startup()
@@ -535,21 +643,194 @@ class Application(
             if _debug:
                 Application._debug("    - object_type: %r", object_type)
 
-            # using vendor info get the appropriate class for this type
-            object_class = _local_object_class(vendor_info, object_type)
+            # using vendor info get the appropriate class for this type, the
+            # properties of the object pick the local variant
+            def has_property(cls: type, attr: str, obj=obj) -> bool:
+                name = cls._element_names.get(attr) or attr_to_asn1(attr)
+                return obj.get(name, None) is not None
+
+            object_class = _select_local_object_class(
+                vendor_info, object_type, has_property, object_identifier
+            )
             if _debug:
                 Application._debug("    - object_class: %r", object_class)
             if not object_class:
                 raise RuntimeError(f"unsupported object type: {object_type}")
 
             # the conversion takes the properties it knows, what is left over
-            # can be used by the object, e.g., the data of a File object
+            # can be used by the object, e.g., the data of a File object, and
+            # the values are given to the class because some objects need
+            # values when they are created, like a local Schedule object
             extra = dict(obj)
-            new_object = cast(Object, json_to_sequence(extra, object_class))
+            values = json_to_element_values(extra, object_class)
+            new_object = cast(Object, object_class(**values))
             if _debug:
                 Application._debug("    - new_object: %r", new_object)
             if extra and hasattr(new_object, "from_json_extra"):
                 new_object.from_json_extra(extra)
+
+            object_list.append(new_object)
+
+        # continue the build process
+        return cls.from_object_list(
+            object_list,
+            device_info_cache=device_info_cache,
+            router_info_cache=router_info_cache,
+            aseID=aseID,
+        )
+
+    @classmethod
+    def from_rdflib(
+        cls,
+        graph: _Any,
+        device_iri: _Any,
+        device_info_cache: Optional[DeviceInfoCache] = None,
+        router_info_cache: Optional[RouterInfoCache] = None,
+        aseID=None,
+    ) -> Application:
+        """
+        Create an instance of an Application from the objects in an rdflib
+        graph.  The device IRI is a bacnet:Device node and the objects are
+        the nodes it bacnet:contains (Addendum 135-2024ct YY.4), one of
+        which is the Device Object with the vendor identifier.  The graph
+        may also be a BACnetGraph.  There is no RDF form of the contents of
+        a File Object, so they are created without data.
+        """
+        if _debug:
+            Application._debug(
+                "from_rdflib %r %r device_info_cache=%r aseID=%r",
+                graph,
+                device_iri,
+                device_info_cache,
+                aseID,
+            )
+
+        # imported here so 'rdflib' remains an optional dependency
+        try:
+            from rdflib import Literal, URIRef
+            from .rdf.core import BACnetGraph
+            from .rdf.util import (
+                BACNET,
+                _member_name,
+                element_predicate,
+                graph_to_element_values,
+                unsigned_decode,
+            )
+        except ImportError:
+            raise RuntimeError("rdflib required")
+
+        if isinstance(graph, BACnetGraph):
+            graph = graph.graph
+
+        members = list(graph.objects(device_iri, BACNET.contains))
+        if not members:
+            raise RuntimeError(f"no objects: {device_iri}")
+
+        # first pass, find the object identifier of each object and the
+        # device object with the vendor identifier, there must be only one
+        member_identifiers = []
+        vendor_identifier = None
+        for member in members:
+            object_identifier = graph.value(member, BACNET["object-identifier"])
+            if not isinstance(object_identifier, Literal) or not str(object_identifier):
+                raise RuntimeError(f"missing object identifier: {member}")
+            object_identifier = str(object_identifier)
+            if _debug:
+                Application._debug("    - object_identifier: %r", object_identifier)
+            member_identifiers.append((member, object_identifier))
+
+            # the object types are checked in the second pass when the vendor
+            # is known, a proprietary object type isn't a device object
+            try:
+                object_type = ObjectType(object_identifier.split(",")[0])
+            except ValueError:
+                continue
+            if object_type != ObjectType.device:
+                continue
+            if vendor_identifier is not None:
+                raise RuntimeError("multiple device objects")
+
+            vendor_identifier_node = graph.value(member, BACNET["vendor-identifier"])
+            if vendor_identifier_node is None:
+                raise RuntimeError("missing vendor identifier")
+            try:
+                vendor_identifier = int(unsigned_decode(graph, vendor_identifier_node))
+            except (AssertionError, ValueError):
+                raise RuntimeError(
+                    f"invalid vendor identifier: {vendor_identifier_node!r}"
+                )
+
+        # should be found at this point
+        if vendor_identifier is None:
+            raise RuntimeError("missing device object")
+        if _debug:
+            Application._debug("    - vendor_identifier: %r", vendor_identifier)
+        vendor_info = get_vendor_info(vendor_identifier)
+        if _debug:
+            Application._debug("    - vendor_info: %r", vendor_info)
+
+        # convert the objects in the graph to objects
+        object_list: List[Object] = []
+        for member, object_identifier in member_identifiers:
+            # the object type in the identifier and the object type property,
+            # if there is one, can each be a name or a number (#98)
+            implicit_type = object_identifier.split(",")[0]
+            try:
+                object_type = vendor_info.object_type(implicit_type)
+            except ValueError:
+                raise RuntimeError(f"unknown object type: {implicit_type!r}")
+
+            explicit_type_node = graph.value(member, BACNET["object-type"])
+            if explicit_type_node is not None:
+                # bacnet:ObjectType.analog-input, or a literal name or number
+                explicit_type: _Any
+                if isinstance(explicit_type_node, URIRef):
+                    try:
+                        explicit_type = _member_name(explicit_type_node, ObjectType)
+                    except ValueError:
+                        raise RuntimeError(
+                            f"unknown object type: {str(explicit_type_node)!r}"
+                        )
+                elif isinstance(explicit_type_node.value, int):
+                    explicit_type = explicit_type_node.value
+                else:
+                    explicit_type = str(explicit_type_node)
+                try:
+                    explicit_object_type = vendor_info.object_type(explicit_type)
+                except ValueError:
+                    raise RuntimeError(f"unknown object type: {explicit_type!r}")
+                if int(explicit_object_type) != int(object_type):
+                    raise RuntimeError(
+                        f"mismatched object type: {explicit_type!r}"
+                        f" and {object_identifier!r}"
+                    )
+            if _debug:
+                Application._debug("    - object_type: %r", object_type)
+
+            # using vendor info get the appropriate class for this type
+            # the predicates of the object pick the local variant
+            predicates = set(graph.predicates(member, None))
+
+            def has_property(cls: type, attr: str, predicates=predicates) -> bool:
+                return element_predicate(cls, attr) in predicates
+
+            object_class = _select_local_object_class(
+                vendor_info, object_type, has_property, object_identifier
+            )
+            if _debug:
+                Application._debug("    - object_class: %r", object_class)
+            if not object_class:
+                raise RuntimeError(f"unsupported object type: {object_type}")
+
+            # decode the property values first and give them to the class,
+            # some objects need values when they are created
+            try:
+                values = graph_to_element_values(graph, member, object_class)
+                new_object = cast(Object, object_class(**values))
+            except Exception as err:
+                raise RuntimeError(f"{member}: {err}") from err
+            if _debug:
+                Application._debug("    - new_object: %r", new_object)
 
             object_list.append(new_object)
 
@@ -715,6 +996,10 @@ class Application(
             if self.device_object:
                 raise RuntimeError("existing device object %r", (self.device_object,))
             self.device_object = obj
+
+        # local objects finish their initialization once they are part of the
+        # application, like linking to their notification class object
+        self._start_post_init(obj)
 
         if isinstance(obj, NetworkPortObject):
             if obj.protocolLevel != ProtocolLevel.bacnetApplication:
@@ -951,10 +1236,8 @@ class Application(
                 type(obj).__name__,
             )
 
-        # if this is a schedule object interpret it which will also schedule it
-        # to be interpreted again at the next transition
-        if isinstance(obj, ScheduleObject):
-            obj.interpret_schedule()
+        # a schedule object is interpreted by its _post_init() once the
+        # objects it writes to have been added, see _start_post_init()
 
     # async def capture_bound_address(self, network_port_object, link_layer):
     #     if _debug:
@@ -979,10 +1262,11 @@ class Application(
         del self.objectName[object_name]
         del self.objectIdentifier[object_identifier]
 
+        # the subscriptions to changes of the object end with it
+        self._cancel_object_subscriptions(object_identifier)
+
         # give the object a chance to stop timers and release resources
-        pre_delete = getattr(obj, "_pre_delete", None)
-        if pre_delete:
-            pre_delete()
+        obj._pre_delete()
 
         # let the object knows it's no longer associated with an application
         obj._app = None
@@ -994,6 +1278,22 @@ class Application(
             if link_layer:
                 self._close_link_layer(link_layer)
                 del self.link_layers[obj.objectIdentifier]
+
+    def _cancel_object_subscriptions(self, object_identifier: ObjectIdentifier) -> None:
+        """
+        Cancel the COV subscriptions to a local object and their lifetime
+        timers, the change detection is removed with the last one.
+        """
+        cov_detection = self._cov_detections.get(object_identifier, None)
+        if cov_detection is None:
+            return
+        if _debug:
+            Application._debug(
+                "    - cancel %d subscriptions", len(cov_detection.cov_subscriptions)
+            )
+
+        for cov in list(cov_detection.cov_subscriptions):
+            self.cancel_subscription(cov)
 
     def _sc_ssl_context(
         self,
@@ -1751,6 +2051,27 @@ class Application(
 
     # -----
 
+    def _start_post_init(self, obj: _Any) -> None:
+        """
+        Start the _post_init() of a local object in a task when the object has
+        been added to the application, the task runs after the objects added
+        with it are there to be referenced.  When the event loop isn't running
+        yet it is started by startup().
+        """
+        post_init = getattr(obj, "_post_init", None)
+        if post_init is None:
+            return
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            if _debug:
+                Application._debug("    - no running loop, deferred _post_init")
+            self._deferred_post_init.append(obj)
+            return
+
+        obj._post_init_task = loop.create_task(post_init())
+
     def _schedule_startup(self) -> None:
         """
         Run `startup()` in a task once the link layers are ready.  There
@@ -1790,6 +2111,13 @@ class Application(
         """
         if _debug:
             Application._debug("startup")
+
+        # objects added before the event loop was running, those that are
+        # still part of the application
+        deferred, self._deferred_post_init = self._deferred_post_init, []
+        for obj in deferred:
+            if self.objectIdentifier.get(obj.objectIdentifier, None) is obj:
+                self._start_post_init(obj)
 
         nse = getattr(self, "nse", None)
         if nse is not None:
@@ -1840,6 +2168,17 @@ class Application(
         # nothing to start up
         if self._startup_task is not None:
             self._startup_task.cancel()
+        self._deferred_post_init = []
+
+        # stop what the objects are doing, like trend log polling and schedule,
+        # event and COV subscription timers, they stay in the application but
+        # it is no longer running
+        for obj in list(self.objectIdentifier.values()):
+            self._cancel_object_subscriptions(obj.objectIdentifier)
+            try:
+                obj._pre_delete()
+            except Exception as err:
+                Application._warning("%s _pre_delete: %r", obj.objectIdentifier, err)
 
         for link_layer in self.link_layers.values():
             if _debug:

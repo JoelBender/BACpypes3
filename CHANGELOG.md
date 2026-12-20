@@ -6,6 +6,27 @@ page.
 
 ## Unreleased
 
+### Behavior changes
+
+- **RDF dates and times follow Addendum 135-2024ct.** A complete Date is
+  written as `xsd:date` and a Time without hundredths as `xsd:time`. A
+  value with unspecified fields, or a Time with hundredths, is a typed
+  `bacnet:datePattern` / `bacnet:timePattern` string like `"2022-11-* 1"`
+  or `"15:30:05.25"`. Before, they were untyped strings. The untyped
+  strings still decode.
+
+- **Local objects start when they are added to an application.** Creating
+  a local object no longer starts its `_post_init()`. `add_object()` starts
+  it, or `startup()` does for an object added before the event loop was
+  running, so an object that is never added starts nothing. A local
+  Schedule is interpreted once, by its `_post_init()` after all the objects
+  are added, rather than by `add_object()` and again at construction.
+
+- **`Application.close()` stops the objects.** It calls each object's
+  `_pre_delete()` and cancels the COV subscriptions to it, so trend log
+  polling and schedule, event and COV subscription timers stop before the
+  link layers close. The objects stay in the application.
+
 ### New features
 
 - **ReadRange server.** ReadRange requests are served for BACnetLIST
@@ -42,6 +63,35 @@ page.
 - `Application.delete_object()` calls the object's `_pre_delete()`, so a
   local object can stop its timers and release resources
   ([#236](https://github.com/JoelBender/BACpypes3/pull/236)).
+
+- **`Application.from_rdflib(graph, device_iri)`** builds an application
+  from an rdflib graph. The objects are the nodes the `bacnet:Device`
+  node `bacnet:contains`, one of them the Device object with the vendor
+  identifier. Classes are chosen like `from_json()`. The RDF decoder now
+  also reads AnyAtomic and Any values (enumerations, bit strings, dates,
+  tag lists), lists of them and of DateTime, integers written as
+  `xsd:integer`, `xsd:unsignedInt` or `xsd:int`, and an enumeration of a
+  vendor subclass given by its standard IRI, a number or a name.
+
+- `from_json()` and `from_rdflib()` choose the `bacpypes3.local` variant
+  that matches the properties of an object: `AnalogValueObjectCmd` and
+  `BinaryValueObjectCmd` with a priority array, the `...IR` classes with
+  the intrinsic reporting configuration, and the `...FD` classes with fault
+  limits. When an object matches two variants and no class has both, the
+  one that matches more properties is used and a warning says which
+  behavior is missing. A class the vendor registered is used as it is.
+
+- The local Schedule and Event Enrollment objects are registered for
+  vendor 999, so `from_json()`, `from_rdflib()` and `from_args()` build
+  them rather than the standard classes. A local Schedule that isn't given
+  a present value takes one with the datatype of the schedule: the
+  schedule default, or the first weekly or exception value that isn't
+  Null. A Schedule without an Effective_Period is always in effect.
+
+- The local intrinsic reporting objects (analog, binary and trend log) fill
+  in the status properties that a configuration usually leaves out:
+  Event_Enable, Acked_Transitions, Notify_Type, Event_Time_Stamps and
+  Event_Detection_Enable.
 
 ### Fixes
 
@@ -107,6 +157,18 @@ page.
   new registration right away. When a registration expires (TTL + 30
   seconds without an acknowledgement) the device keeps trying to register.
   Before, it stopped until the application called `register()` again.
+- `from_json()` passes the property values to the class when it creates an
+  object, so a local Schedule, which needs a present value when it is
+  created, can be built. It also reads an application tagged Any or
+  AnyAtomic value, like a schedule default; before, it raised
+  `UnboundLocalError`.
+- An application that `from_object_list()` (and so `from_json()` and
+  `from_args()`) can't build, for example because two objects have the same
+  name, is closed, so the link layers of its network ports don't stay open.
+- Deleting a local object stops its event and fault algorithms, including a
+  transition waiting for its time delay, a schedule's writes in progress,
+  and the COV subscriptions to it.
+- The RDF decoder reads an unnamed bit of a bit string.
 
 ## 0.2.1 (2026-12-18)
 

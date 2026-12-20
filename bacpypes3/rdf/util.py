@@ -6,7 +6,7 @@ import re
 import base64
 from functools import partial
 
-from typing import Any, Optional, Union
+from typing import Any, Dict, Optional, Union
 
 from rdflib import Graph, Literal, BNode, URIRef  # type: ignore[import]
 from rdflib.namespace import Namespace, RDF, XSD  # type: ignore[import]
@@ -32,6 +32,13 @@ from ..primitivedata import (
     ObjectIdentifier,
     Tag,
     TagClass,
+)
+from ..primitivedata import (
+    ClosingTag,
+    ContextTag,
+    OpeningTag,
+    TagList,
+    TagNumber,
 )
 from ..constructeddata import (
     Any as AnyElement,
@@ -98,13 +105,51 @@ _enumerated_as_datatype = 0
 _octetstring_as_base64Binary = 0
 _octetstring_as_hexBinary = 1
 
-# dates, times and object identifiers are strings matching the csml2rdf
-# shapes, "2026-11-10 2", "12:34:56.78" and "analog-input,1", which keep the
-# BACnet details (day of week, hundredths, wildcards) that xsd:date and
-# xsd:time do not have
-_date_as_string = 1
-_time_as_string = 1
+# dates and times follow Addendum 135-2024ct (YY.1.11 - YY.1.14), a date is
+# xsd:date and a time is xsd:time, a date or a time with unspecified fields
+# (or a time with hundredths) is a bacnet:datePattern or bacnet:timePattern
+# string like "2022-11-* 1" or "15:30:*.*" which keeps the BACnet details
+# that xsd:date and xsd:time do not have.  Setting these flags writes every
+# date and time in the pattern string form without a datatype (the csml2rdf
+# shapes form), the decoders accept both.  Object identifiers are plain
+# strings like "analog-input,1" (YY.1.15).
+_date_as_string = 0
+_time_as_string = 0
 _objectidentifier_as_string = 1
+
+# the XSD datatypes accepted when decoding numbers, the encoders write
+# xsd:nonNegativeInteger, xsd:integer, xsd:float and xsd:double but Turtle
+# written by hand has "555" as an xsd:integer and Addendum 135-2024ct uses
+# xsd:unsignedInt and xsd:int
+_unsigned_datatypes = (
+    XSD.nonNegativeInteger,
+    XSD.positiveInteger,
+    XSD.unsignedLong,
+    XSD.unsignedInt,
+    XSD.unsignedShort,
+    XSD.unsignedByte,
+    XSD.integer,
+    XSD.long,
+    XSD.int,
+    XSD.short,
+    XSD.byte,
+)
+_integer_datatypes = (
+    XSD.integer,
+    XSD.long,
+    XSD.int,
+    XSD.short,
+    XSD.byte,
+    XSD.nonNegativeInteger,
+    XSD.positiveInteger,
+    XSD.nonPositiveInteger,
+    XSD.negativeInteger,
+    XSD.unsignedLong,
+    XSD.unsignedInt,
+    XSD.unsignedShort,
+    XSD.unsignedByte,
+)
+_real_datatypes = (XSD.float, XSD.double, XSD.decimal) + _integer_datatypes
 
 # date and time strings, an unspecified (255) field is "*"
 _date_string_re = re.compile(
@@ -213,7 +258,9 @@ def unsigned_encode(graph: Graph, value):
 
 
 def unsigned_decode(graph: Graph, value):
-    assert isinstance(value, Literal) and (value.datatype == XSD.nonNegativeInteger)
+    assert isinstance(value, Literal) and (value.datatype in _unsigned_datatypes)
+    if value.value < 0:
+        raise ValueError(f"unsigned value expected: {value}")
     return Unsigned(value.value)
 
 
@@ -222,7 +269,7 @@ def integer_encode(graph: Graph, value):
 
 
 def integer_decode(graph: Graph, value):
-    assert isinstance(value, Literal) and (value.datatype == XSD.integer)
+    assert isinstance(value, Literal) and (value.datatype in _integer_datatypes)
     return Integer(value.value)
 
 
@@ -231,8 +278,8 @@ def real_encode(graph: Graph, value):
 
 
 def real_decode(graph: Graph, value):
-    assert isinstance(value, Literal) and (value.datatype == XSD.float)
-    return Real(value.value)
+    assert isinstance(value, Literal) and (value.datatype in _real_datatypes)
+    return Real(float(value.value))
 
 
 def double_encode(graph: Graph, value):
@@ -240,8 +287,8 @@ def double_encode(graph: Graph, value):
 
 
 def double_decode(graph: Graph, value):
-    assert isinstance(value, Literal) and (value.datatype == XSD.double)
-    return Double(value.value)
+    assert isinstance(value, Literal) and (value.datatype in _real_datatypes)
+    return Double(float(value.value))
 
 
 def octetstring_encode(graph: Graph, value):
@@ -273,8 +320,9 @@ def characterstring_encode(graph: Graph, value):
 
 
 def characterstring_decode(graph: Graph, value):
-    assert isinstance(value, Literal) and (value.datatype is None)
-    return CharacterString(value.value)
+    # a plain literal, with or without a language tag (YY.1.8)
+    assert isinstance(value, Literal) and (value.datatype in (None, XSD.string))
+    return CharacterString(str(value))
 
 
 def _rdf_class_name(class_: type) -> str:
@@ -360,7 +408,10 @@ def bitstring_decode(graph: Graph, value, class_):
         while list_node != RDF.nil:
             node_value = graph.value(subject=list_node, predicate=RDF.first)
 
-            if isinstance(node_value, int):
+            if isinstance(node_value, Literal) and isinstance(node_value.value, int):
+                # an unnamed bit, Literal is a str so check this first
+                bits_set.add(node_value.value)
+            elif isinstance(node_value, int):
                 bits_set.add(node_value)
             elif isinstance(node_value, URIRef):
                 bits_set.add(class_._bitstring_names[_member_name(node_value, class_)])
@@ -403,11 +454,34 @@ def enumerated_decode(graph: Graph, value, class_):
         return class_(str(value))
 
     if _enumerated_as_uri:
+        if isinstance(value, Literal):
+            # a number or a name, like Turtle written by hand
+            if isinstance(value.value, int) and not isinstance(value.value, bool):
+                return class_(value.value)
+            return class_(str(value))
         assert isinstance(value, URIRef)
 
-        return class_(_member_name(value, class_))
+        # the IRI can name the class or one it extends, like
+        # bacnet:ObjectType.analog-input for a vendor ObjectType subclass
+        member_name = None
+        for enum_class in class_.__mro__:
+            if not issubclass(enum_class, Enumerated):
+                break
+            try:
+                member_name = _member_name(value, enum_class)
+                break
+            except ValueError:
+                continue
+        if member_name is None:
+            # raise the error for the class
+            member_name = _member_name(value, class_)
 
-    raise NotImplementedError("enumeraeted_decode")
+        if member_name.isdigit():
+            # values without a name, like bacnet:Enumerated.1
+            return class_(int(member_name))
+        return class_(member_name)
+
+    raise NotImplementedError("enumerated_decode")
 
 
 def date_encode(graph: Graph, value):
@@ -417,7 +491,7 @@ def date_encode(graph: Graph, value):
     if _date_as_string:
         return Literal(_date_string(value))
     if value.is_special:
-        return Literal(str(value), datatype=BACNET.datePattern)
+        return Literal(_date_string(value), datatype=BACNET.datePattern)
     else:
         return Literal(value.date)
 
@@ -443,10 +517,11 @@ def time_encode(graph: Graph, value):
         return Literal(_time_string(value), datatype=BACNET.timePattern)
     if _time_as_string:
         return Literal(_time_string(value))
-    if value.is_special:
-        return Literal(str(value), datatype=BACNET.timePattern)
+    if value.is_special or value[3]:
+        # xsd:time does not have hundredths (YY.1.12)
+        return Literal(_time_string(value), datatype=BACNET.timePattern)
     else:
-        return Literal(value.time)  # normalize=False?
+        return Literal(value.time)
 
 
 def time_decode(graph: Graph, value, class_: type = Time):
@@ -472,11 +547,13 @@ def objectidentifier_encode(graph: Graph, value):
     return Literal(objectidentifier_string, datatype=BACNET.objectIdentifier)
 
 
-def objectidentifier_decode(graph: Graph, value):
+def objectidentifier_decode(graph: Graph, value, class_: type = ObjectIdentifier):
+    """Decode an object identifier, the class can be the vendor specific
+    version that knows the names of proprietary object types."""
     assert isinstance(value, Literal) and (
         value.datatype in (None, XSD.string, BACNET.objectIdentifier)
     )
-    return ObjectIdentifier(str(value))
+    return class_(str(value))
 
 
 def datetime_encode(graph: Graph, value):
@@ -484,9 +561,9 @@ def datetime_encode(graph: Graph, value):
         # a datetime pattern is always typed
         return Literal(_datetime_string(value), datatype=BACNET.dateTimePattern)
     if value.is_special:
-        return Literal(str(value), datatype=BACNET.dateTimePattern)
+        return Literal(_datetime_string(value), datatype=BACNET.dateTimePattern)
     else:
-        return Literal(value.datetime)  # normalize=False?
+        return Literal(value.datetime)
 
 
 def datetime_decode(graph: Graph, value, class_: type = DateTime):
@@ -596,7 +673,7 @@ def atomic_decode(graph: Graph, literal, class_) -> Atomic:
     elif issubclass(class_, TimePattern):
         value = time_decode(graph, literal, class_)
     elif issubclass(class_, ObjectIdentifier):
-        value = objectidentifier_decode(graph, literal)
+        value = objectidentifier_decode(graph, literal, class_)
     elif issubclass(class_, DateTimePattern):
         value = datetime_decode(graph, literal, class_)
     else:
@@ -738,70 +815,217 @@ def sequence_to_graph(
     return graph
 
 
+def _enumerated_classes(class_: type = Enumerated):
+    """Generate the enumeration classes derived from a class."""
+    for subclass in class_.__subclasses__():
+        yield subclass
+        yield from _enumerated_classes(subclass)
+
+
+def _enumerated_from_uri(value: URIRef) -> Enumerated:
+    """Decode an enumerated value from an IRI without knowing its class, like
+    bacnet:Enumerated.1 or bacnet:BinaryPV.active, the value of an AnyAtomic
+    or Any element."""
+    if not str(value).startswith(str(BACNET)):
+        raise ValueError(f"enumerated value expected: {value}")
+    class_name, _, member_name = str(value)[len(str(BACNET)) :].rpartition(".")
+    if not class_name:
+        raise ValueError(f"enumerated value expected: {value}")
+
+    if member_name.isdigit():
+        return Enumerated(int(member_name))
+    for enum_class in _enumerated_classes():
+        if _rdf_class_name(enum_class) == class_name:
+            return enum_class(member_name)
+
+    raise ValueError(f"unknown enumeration: {value}")
+
+
+def anyatomic_decode(graph: Graph, value) -> Atomic:
+    """Decode the value of an AnyAtomic element, the class of the value is
+    not known so it comes from the node, an IRI is a null or an enumerated
+    value, a blank node is a bit string, and literals are decoded by their
+    datatype.  A plain literal is a character string, an object identifier
+    is also a plain literal (YY.1.15) so it cannot be distinguished.  The
+    atomic value is returned, the element casts it to an AnyAtomic."""
+    if value == BACNET.Null:
+        return Null(())
+    if isinstance(value, BNode) or (value == RDF.nil):
+        return bitstring_decode(graph, value, BitString)
+    if isinstance(value, URIRef):
+        return _enumerated_from_uri(value)
+    if not isinstance(value, Literal):
+        raise ValueError(f"atomic value expected: {value!r}")
+
+    datatype = value.datatype
+    if datatype == XSD.boolean:
+        return boolean_decode(graph, value)
+    if datatype in (
+        XSD.nonNegativeInteger,
+        XSD.positiveInteger,
+        XSD.unsignedLong,
+        XSD.unsignedInt,
+        XSD.unsignedShort,
+        XSD.unsignedByte,
+    ):
+        return unsigned_decode(graph, value)
+    if datatype in _integer_datatypes:
+        return integer_decode(graph, value)
+    if datatype in (XSD.float, XSD.decimal):
+        return real_decode(graph, value)
+    if datatype == XSD.double:
+        return double_decode(graph, value)
+    if datatype in (XSD.base64Binary, XSD.hexBinary):
+        return OctetString(value.value)
+    if datatype in (None, XSD.string):
+        return characterstring_decode(graph, value)
+    if datatype == BACNET.bitString:
+        assert _bitstring_as_bits
+        return bitstring_decode(graph, value, BitString)
+    if datatype in (BACNET.datePattern, XSD.date):
+        return date_decode(graph, value)
+    if datatype in (BACNET.timePattern, XSD.time):
+        return time_decode(graph, value)
+    if datatype == BACNET.weekNDay:
+        return weeknday_decode(graph, value)
+    if datatype == BACNET.objectIdentifier:
+        return objectidentifier_decode(graph, value)
+
+    raise ValueError(f"unknown datatype: {datatype}")
+
+
+def tag_decode(graph: Graph, node) -> Tag:
+    """Decode one tag of an Any, the inverse of tag_encode()."""
+    tag_number = graph.value(node, BACNET["open"])
+    if tag_number is not None:
+        return OpeningTag(int(tag_number))
+    tag_number = graph.value(node, BACNET["close"])
+    if tag_number is not None:
+        return ClosingTag(int(tag_number))
+    tag_number = graph.value(node, BACNET["context"])
+    if tag_number is not None:
+        data = graph.value(node, BACNET["data"])
+        return ContextTag(int(tag_number), b"" if data is None else bytes(data.value))
+
+    for app_tag_number, app_tag_name in enumerate(Tag._app_tag_name):
+        if app_tag_name.startswith("reserved"):
+            continue
+        value = graph.value(node, attr_to_predicate(app_tag_name))
+        if value is None:
+            continue
+
+        tag_class = Tag._app_tag_class[app_tag_number]
+        if app_tag_number == TagNumber.enumerated:
+            atomic_value = (
+                _enumerated_from_uri(value)
+                if isinstance(value, URIRef)
+                else Enumerated(int(value))
+            )
+        else:
+            atomic_value = atomic_decode(graph, value, tag_class)
+        (tag,) = atomic_value.encode()
+        return tag
+
+    raise ValueError(f"tag expected: {node}")
+
+
+def any_decode(
+    graph: Graph, value, class_: type = AnyElement
+) -> Union[Atomic, TagList]:
+    """Decode the value of an Any element, the inverse of any_encode().  A
+    single value is decoded like the value of an AnyAtomic element and the
+    element encodes it, a blank node with a bacnet:any list is decoded tag
+    by tag and returned as a tag list, wrapped in the context tags of the
+    element like Any.cast() does."""
+    if not isinstance(value, BNode):
+        return anyatomic_decode(graph, value)
+
+    tag_list_node = graph.value(value, BACNET["any"])
+    if tag_list_node is None:
+        if graph.value(value, RDF.first) is not None:
+            # a bit string as an RDF list
+            return anyatomic_decode(graph, value)
+        raise TypeError(f"unable to decode {value} as an Any value")
+
+    tags = []
+    list_node = tag_list_node
+    while list_node != RDF.nil:
+        tags.append(tag_decode(graph, graph.value(list_node, RDF.first)))
+        list_node = graph.value(list_node, RDF.rest)
+        if list_node is None:
+            raise ValueError(f"unterminated list: {tag_list_node}")
+
+    context = getattr(class_, "_context", None)
+    if context is not None:
+        tags = [OpeningTag(context)] + tags + [ClosingTag(context)]
+    return TagList(tags)
+
+
+def value_decode(graph: Graph, value, class_: type) -> Any:
+    """Decode the node of a value, the inverse of value_encode().  Extended
+    lists are not decoded here, decoding them needs the subject and the
+    predicate, see graph_to_extendedlist()."""
+    if issubclass(class_, Atomic):
+        return atomic_decode(graph, value, class_)
+    if issubclass(class_, DateTimePattern):
+        # DateTime is a Sequence encoded as a literal, check it first
+        return datetime_decode(graph, value, class_)
+    if issubclass(class_, Sequence):
+        return graph_to_sequence(graph, value, class_)
+    if issubclass(class_, AnyAtomic):
+        # AnyAtomic is an Any, check it first
+        return anyatomic_decode(graph, value)
+    if issubclass(class_, AnyElement):
+        return any_decode(graph, value, class_)
+
+    raise TypeError(f"unable to decode {class_}")
+
+
+@bacpypes_debugging
+def graph_to_element_values(graph: Graph, node, seq_class: type) -> Dict[str, Any]:
+    """Decode the element values of a sequence from a graph and return them
+    as a dictionary of attribute names and values, suitable for passing to
+    the class as keyword arguments.  This is useful for objects that need
+    values when they are created, like a local Schedule Object."""
+    if _debug:
+        graph_to_element_values._debug(
+            "graph_to_element_values %r %r %r", graph, node, seq_class
+        )
+
+    values: Dict[str, Any] = {}
+    for attr, element in seq_class._elements.items():
+        predicate = element_predicate(seq_class, attr)
+        literal = graph.value(subject=node, predicate=predicate)
+        if _debug:
+            graph_to_element_values._debug(
+                "    - attr, element, literal: %r, %r, %r", attr, element, literal
+            )
+        if literal is None:
+            continue
+
+        if issubclass(element, ExtendedList):
+            value = graph_to_extendedlist(graph, node, predicate, element)
+        else:
+            value = value_decode(graph, literal, element)
+
+        values[attr] = value
+
+    return values
+
+
 @bacpypes_debugging
 def graph_to_sequence(graph: Graph, node: URIRef, seq_class: type) -> Sequence:
     """Decode a sequence from a graph."""
     if _debug:
         graph_to_sequence._debug("graph_to_sequence %r %r %r", graph, node, seq_class)
 
+    values = graph_to_element_values(graph, node, seq_class)
+
     # create an instance of the class
     seq = seq_class()
 
-    # look for the elements in order
-    for attr, element in seq._elements.items():
-        if _debug:
-            Sequence._debug("    - attr, element: %r, %r", attr, element)
-
-        literal = graph.value(subject=node, predicate=element_predicate(seq, attr))
-        if _debug:
-            Sequence._debug("    - literal: %r", literal)
-        if literal is None:
-            continue
-
-        if issubclass(element, Atomic):
-            value = atomic_decode(graph, literal, element)
-        elif issubclass(element, DateTimePattern):
-            value = datetime_decode(graph, literal, element)
-        elif issubclass(element, Sequence):
-            value = graph_to_sequence(graph, literal, element)
-        elif issubclass(element, ExtendedList):
-            value = graph_to_extendedlist(
-                graph, node, element_predicate(seq, attr), element
-            )
-        elif issubclass(element, AnyAtomic):
-            if literal == BACNET.Null:
-                value = Null(())
-            elif isinstance(literal, Literal):
-                if literal.datatype == XSD.boolean:
-                    value = boolean_decode(graph, literal)
-                elif literal.datatype == XSD.nonNegativeInteger:
-                    value = unsigned_decode(graph, literal)
-                elif literal.datatype == XSD.integer:
-                    value = integer_decode(graph, literal)
-                elif literal.datatype == XSD.float:
-                    value = real_decode(graph, literal)
-                elif literal.datatype == XSD.double:
-                    value = double_decode(graph, literal)
-                elif literal.datatype == XSD.base64Binary:
-                    value = octetstring_decode(graph, literal)
-                elif literal.datatype == XSD.hexBinary:
-                    value = octetstring_decode(graph, literal)
-                elif literal.datatype is None:
-                    value = characterstring_decode(graph, literal)
-                elif literal.datatype == BACNET.bitString:
-                    value = bitstring_decode(graph, literal, BitString)
-                elif literal.datatype in (BACNET.datePattern, XSD.date):
-                    value = date_decode(graph, literal)
-                elif literal.datatype in (BACNET.timePattern, XSD.time):
-                    value = time_decode(graph, literal)
-                elif literal.datatype == BACNET.objectIdentifier:
-                    value = objectidentifier_decode(graph, literal)
-                else:
-                    raise ValueError(literal.datatype)
-            else:
-                raise ValueError(literal)
-        else:
-            raise TypeError(element)
+    for attr, value in values.items():
+        element = seq._elements[attr]
 
         # ask the element to set the value
         getattr_fn = partial(seq.__getattribute__, attr)
@@ -877,7 +1101,7 @@ def graph_to_extendedlist(
 
     list_node = graph.value(subject=subject, predicate=predicate)
     if _debug:
-        Sequence._debug("    - list_node: %r", list_node)
+        graph_to_extendedlist._debug("    - list_node: %r", list_node)
     if list_node is None:
         return None
 
@@ -886,15 +1110,10 @@ def graph_to_extendedlist(
 
     while list_node != RDF.nil:
         node_value = graph.value(subject=list_node, predicate=RDF.first)
+        xlist.append(value_decode(graph, node_value, xlist_class_subtype))
 
-        if issubclass(xlist_class_subtype, Atomic):
-            value = atomic_decode(graph, node_value, xlist_class_subtype)
-        elif issubclass(xlist_class_subtype, Sequence):
-            value = graph_to_sequence(graph, node_value, xlist_class_subtype)
-        else:
-            raise TypeError(xlist_class_subtype)
-
-        xlist.append(value)
         list_node = graph.value(subject=list_node, predicate=RDF.rest)
+        if list_node is None:
+            raise ValueError(f"unterminated list: {subject} {predicate}")
 
     return xlist_class(xlist)

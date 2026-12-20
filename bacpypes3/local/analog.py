@@ -19,7 +19,11 @@ from ..object import (
 from .object import Object as _Object
 from .cov import COVIncrementCriteria
 from .cmd import Commandable
-from .event import OutOfRangeEventAlgorithm
+from .event import (
+    INTRINSIC_REPORTING_DEFAULTED,
+    OutOfRangeEventAlgorithm,
+    intrinsic_reporting_defaults,
+)
 from .fault import OutOfRangeFaultAlgorithm
 
 # some debugging
@@ -54,6 +58,7 @@ class AnalogInputObjectIR(AnalogInputObject):
 
     _debug: Callable[..., None]
     _event_algorithm: OutOfRangeEventAlgorithm
+    _defaulted = INTRINSIC_REPORTING_DEFAULTED
     _required = (  # footnote 3
         "timeDelay",
         "notificationClass",
@@ -77,10 +82,22 @@ class AnalogInputObjectIR(AnalogInputObject):
     def __init__(self, **kwargs):
         if _debug:
             AnalogInputObjectIR._debug("__init__ ...")
+
+        # status properties the event algorithm needs
+        intrinsic_reporting_defaults(kwargs)
+
         super().__init__(**kwargs)
 
         # intrinsic event algorithm
         self._event_algorithm = OutOfRangeEventAlgorithm(None, self)
+
+    def _pre_delete(self) -> None:
+        if _debug:
+            AnalogInputObjectIR._debug("_pre_delete")
+        super()._pre_delete()
+
+        # stop the intrinsic event reporting
+        self._event_algorithm.stop()
 
 
 @bacpypes_debugging
@@ -103,6 +120,14 @@ class AnalogInputObjectFD(AnalogInputObject):
 
         # intrinsic fault algorithm
         self._fault_algorithm = OutOfRangeFaultAlgorithm(None, self)
+
+    def _pre_delete(self) -> None:
+        if _debug:
+            AnalogInputObjectFD._debug("_pre_delete")
+        super()._pre_delete()
+
+        # stop the fault detection
+        self._fault_algorithm.stop()
 
 
 @bacpypes_debugging
@@ -128,6 +153,7 @@ class AnalogOutputObjectIR(AnalogOutputObject):
 
     _debug: Callable[..., None]
     _event_algorithm: OutOfRangeEventAlgorithm
+    _defaulted = INTRINSIC_REPORTING_DEFAULTED
     _required = (  # footnote 2
         "timeDelay",
         "notificationClass",
@@ -151,10 +177,22 @@ class AnalogOutputObjectIR(AnalogOutputObject):
     def __init__(self, **kwargs):
         if _debug:
             AnalogOutputObjectIR._debug("__init__ ...")
+
+        # status properties the event algorithm needs
+        intrinsic_reporting_defaults(kwargs)
+
         super().__init__(**kwargs)
 
         # intrinsic event algorithm
         self._event_algorithm = OutOfRangeEventAlgorithm(None, self)
+
+    def _pre_delete(self) -> None:
+        if _debug:
+            AnalogOutputObjectIR._debug("_pre_delete")
+        super()._pre_delete()
+
+        # stop the intrinsic event reporting
+        self._event_algorithm.stop()
 
 
 @bacpypes_debugging
@@ -189,6 +227,7 @@ class AnalogValueObjectIR(AnalogValueObjectCmd):
 
     _debug: Callable[..., None]
     _event_algorithm: OutOfRangeEventAlgorithm
+    _defaulted = INTRINSIC_REPORTING_DEFAULTED
     _required = (  # footnote 3
         "timeDelay",
         "notificationClass",
@@ -212,10 +251,22 @@ class AnalogValueObjectIR(AnalogValueObjectCmd):
     def __init__(self, **kwargs):
         if _debug:
             AnalogValueObjectIR._debug("__init__ ...")
+
+        # status properties the event algorithm needs
+        intrinsic_reporting_defaults(kwargs)
+
         super().__init__(**kwargs)
 
         # intrinsic event algorithm
         self._event_algorithm = OutOfRangeEventAlgorithm(None, self)
+
+    def _pre_delete(self) -> None:
+        if _debug:
+            AnalogValueObjectIR._debug("_pre_delete")
+        super()._pre_delete()
+
+        # stop the intrinsic event reporting
+        self._event_algorithm.stop()
 
 
 @bacpypes_debugging
@@ -238,3 +289,11 @@ class AnalogValueObjectFD(AnalogValueObject):
 
         # intrinsic fault algorithm
         self._fault_algorithm = OutOfRangeFaultAlgorithm(None, self)
+
+    def _pre_delete(self) -> None:
+        if _debug:
+            AnalogValueObjectFD._debug("_pre_delete")
+        super()._pre_delete()
+
+        # stop the fault detection
+        self._fault_algorithm.stop()

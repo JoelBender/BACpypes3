@@ -15,7 +15,11 @@ xsd:time values. BACpypes3 #193 (aligned with csml2rdf bacnet.ttl) writes:
   BitstringValueObject, ...)
 * object-identifier as a plain "type,instance" string ("analog-input,0")
 * dates and times as strings that match the csml2rdf patterns
-  ("1970-02-23 1", "18:37:29.85", "*:*:*.*")
+  ("1970-02-23 1", "18:37:29.85", "*:*:*.*"); later builds follow Addendum
+  135-2024ct instead, xsd:date and xsd:time for complete values and typed
+  bacnet:datePattern / bacnet:timePattern strings for values with
+  unspecified fields (or hundredths), and this script writes whichever form
+  the installed encoders use
 * device-instance as an xsd:nonNegativeInteger, the encoding used in
   bacpypes3 0.1.0 (unsigned_encode)
 

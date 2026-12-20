@@ -247,6 +247,21 @@ class Algorithm:
         if _debug:
             Algorithm._debug("init")
 
+    def stop(self):
+        """
+        Stop the algorithm when its object is deleted or the application is
+        closed, it no longer follows the property values and an execution
+        that is scheduled is cancelled.  Derived classes that schedule other
+        things should extend this.
+        """
+        if _debug:
+            Algorithm._debug("stop")
+
+        self.unbind()
+        if self._execute_handle:
+            self._execute_handle.cancel()
+            self._execute_handle = None
+
     def _execute(self):
         if _debug:
             Algorithm._debug("_execute")
@@ -389,6 +404,7 @@ class Object(_Object):
     _event_algorithm: Optional[Algorithm] = None
     _fault_algorithm: Optional[Algorithm] = None
     _notification_class_object: Optional[NotificationClassObject] = None
+    _post_init_task: Optional[asyncio.Task]
 
     def __init__(self, **kwargs) -> None:
         if _debug:
@@ -397,16 +413,21 @@ class Object(_Object):
         self.__objectName = None
         self.__objectIdentifier = None
         self._property_monitors = defaultdict(list)
+        self._post_init_task = None
 
         super().__init__(**kwargs)
 
-        # finish the initialization later
-        asyncio.ensure_future(self._post_init())
+        # the initialization is finished by _post_init() which the application
+        # starts when the object is added to it, so an object that is created
+        # and not added to an application does not start anything
 
     async def _post_init(self):
         """
         This function is called after all of the objects are added to the
-        application so that references between objects can be made.
+        application so that references between objects can be made.  The
+        application starts it in a task when the object is added, or when the
+        application starts up if the object was added before the event loop
+        was running.
         """
         if _debug:
             Object._debug("_post_init")
@@ -438,6 +459,12 @@ class Object(_Object):
         """
         if _debug:
             Object._debug("_pre_delete")
+        super()._pre_delete()
+
+        # the rest of the initialization isn't needed
+        if (self._post_init_task is not None) and not self._post_init_task.done():
+            self._post_init_task.cancel()
+        self._post_init_task = None
 
     def __getattribute__(self, attr: str) -> _Any:
         if attr.startswith("_") or (attr not in self._elements):
