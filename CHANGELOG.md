@@ -69,6 +69,10 @@ page.
   proprietary message from another vendor, is dropped with a debug message
   instead of raising `RuntimeError`
   ([#102](https://github.com/JoelBender/BACpypes3/issues/102)).
+- Event notifications go to a Notification Class destination on the days
+  of the week in its Valid_Days. The check always used Thursday's bit, so a
+  destination that included Thursday got notifications every day and one
+  that didn't got none.
 - `NetworkCodec` decodes Who-Is-Router-To-Network, message type zero.
   Previously it passed it up as a plain `NPDU`.
 - `who_is()` to an IPv4 directed broadcast, like `whois 10.0.1.255` in
