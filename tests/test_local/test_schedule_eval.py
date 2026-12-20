@@ -56,9 +56,7 @@ async def test_weekly_schedule_null_falls_back_to_schedule_default():
 
 
 async def test_exception_schedule_null_relinquishes_to_lower_priority():
-    period = SpecialEventPeriod(
-        calendarEntry=CalendarEntry(date=Date("2026-01-05"))
-    )
+    period = SpecialEventPeriod(calendarEntry=CalendarEntry(date=Date("2026-01-05")))
     high_prio = SpecialEvent(
         period=period,
         listOfTimeValues=[
@@ -95,12 +93,34 @@ async def test_interpret_schedule_outside_effective_period_does_not_raise():
     assert sched.presentValue.get_value() == Real(0.0)
 
 
+@pytest.mark.parametrize("edate", ["1999-06-15", "2026-01-05", "2099-12-31"])
+async def test_missing_effective_period_is_always(edate):
+    monday = DailySchedule(
+        daySchedule=[TimeValue(time=Time("08:00:00.00"), value=Real(22.0))]
+    )
+    sched = _make_schedule(
+        effectivePeriod=None,
+        weeklySchedule=[monday] * 7,
+    )
+    assert sched.effectivePeriod is None
+
+    # every date is in effect, the schedule default before the first value
+    val_early, _ = sched.eval(Date(edate), Time("07:00:00.00"))
+    assert val_early.get_value() == Real(10.0)
+    val_day, _ = sched.eval(Date(edate), Time("12:00:00.00"))
+    assert val_day == Real(22.0)
+
+    # interpreting it doesn't raise and changes the present value
+    sched.interpret_schedule()
+    assert sched.presentValue.get_value() != Real(0.0)
+    if sched._interpret_schedule_handle:
+        sched._interpret_schedule_handle.cancel()
+
+
 @pytest.mark.parametrize("bad_priority", [0, 17])
 async def test_exception_schedule_invalid_priority_raises_value_error(bad_priority):
     event = SpecialEvent(
-        period=SpecialEventPeriod(
-            calendarEntry=CalendarEntry(date=Date("2026-01-05"))
-        ),
+        period=SpecialEventPeriod(calendarEntry=CalendarEntry(date=Date("2026-01-05"))),
         listOfTimeValues=[TimeValue(time=Time("09:00:00.00"), value=Real(55.0))],
         eventPriority=bad_priority,
     )

@@ -406,22 +406,24 @@ def sequence_to_json(seq: Sequence) -> JSONDict:
 
 
 @bacpypes_debugging
-def json_to_sequence(json: JSONDict, seq_class: type) -> Sequence:
-    """Decode a sequence from a graph."""
+def json_to_element_values(json: JSONDict, seq_class: type) -> Dict[str, _Any]:
+    """Decode the element values of a sequence from a JSON object and return
+    them as a dictionary of attribute names and values, suitable for passing
+    to the class as keyword arguments.  This is useful for objects that need
+    values when they are created, like a local Schedule Object.  The values
+    that are decoded are removed from the JSON object, what is left over can
+    be used by the object, e.g., the data of a File Object."""
     if _debug:
-        json_to_sequence._debug("json_to_sequence %r %r", json, seq_class)
+        json_to_element_values._debug("json_to_element_values %r %r", json, seq_class)
 
-    # create an instance of the class
-    seq = seq_class()
-
-    # look for the elements in order
-    for attr, element in seq._elements.items():
+    values: Dict[str, _Any] = {}
+    for attr, element in seq_class._elements.items():
         if _debug:
-            json_to_sequence._debug("    - attr, element: %r, %r", attr, element)
+            json_to_element_values._debug("    - attr, element: %r, %r", attr, element)
 
-        value = json.pop(seq._element_names.get(attr) or attr_to_asn1(attr), None)
+        value = json.pop(seq_class._element_names.get(attr) or attr_to_asn1(attr), None)
         if _debug:
-            json_to_sequence._debug("    - value: %r", value)
+            json_to_element_values._debug("    - value: %r", value)
         if value is None:
             continue
 
@@ -435,6 +437,25 @@ def json_to_sequence(json: JSONDict, seq_class: type) -> Sequence:
             value = json_list_to_taglist(value)
         else:
             raise TypeError(element)
+
+        values[attr] = value
+
+    return values
+
+
+@bacpypes_debugging
+def json_to_sequence(json: JSONDict, seq_class: type) -> Sequence:
+    """Decode a sequence from a JSON object."""
+    if _debug:
+        json_to_sequence._debug("json_to_sequence %r %r", json, seq_class)
+
+    values = json_to_element_values(json, seq_class)
+
+    # create an instance of the class
+    seq = seq_class()
+
+    for attr, value in values.items():
+        element = seq._elements[attr]
 
         # ask the element to set the value
         getattr_fn = partial(seq.__getattribute__, attr)
@@ -564,7 +585,7 @@ def json_list_to_taglist(json_list: _List[Dict[str, _Any]]) -> Any:
 
         else:
             tag_name, tag_data = list(tag_dict.items())[0]
-            tag_number = tag._app_tag_name.index(tag_name)
+            tag_number = Tag._app_tag_name.index(tag_name)
 
             if tag_number == TagNumber.boolean:
                 tag = Tag(

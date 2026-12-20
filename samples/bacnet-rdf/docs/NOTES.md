@@ -232,7 +232,14 @@ It changes only the RDF output:
 
 Queries work without an RDFS reasoner: `?o a bacnet:Object` and
 `?o a bacnet:AnalogInputObject` both match directly. The decoders still read
-the older typed literals. Vendor-aware proprietary class lookup is planned
+the older typed literals.
+
+Later builds follow Addendum 135-2024ct (YY.1.11 - YY.1.14) for dates and
+times: a complete Date is `"1970-02-23"^^xsd:date`, a Time without
+hundredths is `"18:37:29"^^xsd:time`, and a value with unspecified fields
+or hundredths is a typed pattern string, `"*-12-25 *"^^bacnet:datePattern`
+or `"18:37:29.85"^^bacnet:timePattern`. The untyped #193 strings still
+decode. Vendor-aware proprietary class lookup is planned
 as a separate PR.
 
 Install bacpypes3 0.1.0 or later (see above). `--check-fix` prints

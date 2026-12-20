@@ -66,7 +66,6 @@ from ..basetypes import (
     PropertyIdentifier,
     Reliability,
     StatusFlags,
-    TimeStamp,
 )
 from ..constructeddata import Any, Array, ListOf
 from ..errors import ExecutionError, PropertyError
@@ -81,13 +80,16 @@ from ..primitivedata import (
     Null,
     Real,
     TagList,
-    Time,
     Unsigned,
 )
 from ..vendor import get_vendor_info
 
 from .object import Object as _Object
-from .event import BufferReadyEventAlgorithm
+from .event import (
+    INTRINSIC_REPORTING_DEFAULTED,
+    BufferReadyEventAlgorithm,
+    intrinsic_reporting_defaults,
+)
 from .logbuffer import LogBuffer, ListLogBuffer
 
 # some debugging
@@ -1229,6 +1231,10 @@ class TrendLogObjectIR(TrendLogObject):
 
     _debug: Callable[..., None]
     _event_algorithm: BufferReadyEventAlgorithm
+    _defaulted = INTRINSIC_REPORTING_DEFAULTED + (
+        "recordsSinceNotification",
+        "lastNotifyRecord",
+    )
     _required = (
         "notificationThreshold",
         "recordsSinceNotification",
@@ -1251,20 +1257,23 @@ class TrendLogObjectIR(TrendLogObject):
         if _debug:
             TrendLogObjectIR._debug("__init__ ...")
 
-        unspecified = TimeStamp(time=Time((255, 255, 255, 255)))
         for attr, value in (
             ("recordsSinceNotification", 0),
             ("lastNotifyRecord", 0),
-            ("eventEnable", [1, 1, 1]),
-            ("ackedTransitions", [1, 1, 1]),
-            ("notifyType", "event"),
-            ("eventTimeStamps", [unspecified, unspecified, unspecified]),
-            ("eventDetectionEnable", True),
         ):
             if kwargs.get(attr, None) is None:
                 kwargs[attr] = value
+        intrinsic_reporting_defaults(kwargs, notify_type="event")
 
         super().__init__(log_buffer=log_buffer, **kwargs)
 
         # intrinsic event algorithm
         self._event_algorithm = BufferReadyEventAlgorithm(None, self)
+
+    def _pre_delete(self) -> None:
+        if _debug:
+            TrendLogObjectIR._debug("_pre_delete")
+        super()._pre_delete()
+
+        # stop the intrinsic event reporting
+        self._event_algorithm.stop()
