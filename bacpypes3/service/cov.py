@@ -605,6 +605,10 @@ class ChangeOfValueServices:
         # request is to cancel the subscription
         cancel_subscription = (confirmed is None) and (lifetime is None)
 
+        # a subscription without a lifetime is indefinite
+        if lifetime is None:
+            lifetime = 0
+
         # find the object
         obj = self.get_object_id(obj_id)
         if _debug:

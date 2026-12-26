@@ -13,7 +13,7 @@ from ..object import MultiStateInputObject as _MultiStateInputObject
 from ..object import MultiStateOutputObject as _MultiStateOutputObject
 from ..object import MultiStateValueObject as _MultiStateValueObject
 from .cmd import Commandable
-from .cov import COVIncrementCriteria
+from .cov import GenericCriteria
 from .event import OutOfRangeEventAlgorithm
 from .fault import OutOfRangeFaultAlgorithm
 
@@ -36,7 +36,7 @@ class MultiStateInputObject(_Object, _MultiStateInputObject):
     """
 
     _debug: Callable[..., None]
-    _cov_criteria = COVIncrementCriteria
+    _cov_criteria = GenericCriteria
     _required = (
         "presentValue",
         "statusFlags",
@@ -53,7 +53,7 @@ class MultiStateOutputObject(Commandable, _Object, _MultiStateOutputObject):
     """
 
     _debug: Callable[..., None]
-    _cov_criteria = COVIncrementCriteria
+    _cov_criteria = GenericCriteria
     _required = (
         "presentValue",
         "statusFlags",
@@ -73,7 +73,7 @@ class MultiStateValueObject(_Object, _MultiStateValueObject):
     """
 
     _debug: Callable[..., None]
-    _cov_criteria = COVIncrementCriteria
+    _cov_criteria = GenericCriteria
     _required = (
         "presentValue",
         "priorityArray",
