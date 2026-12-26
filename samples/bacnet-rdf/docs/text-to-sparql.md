@@ -6,9 +6,11 @@ are the reverse: they read live values but do not know which point you mean.
 This note shows how to use the two together, and which fields in the graph tell
 a reader exactly what to pass to a read.
 
-Device instances, addresses, and point names below are placeholders. Every
-query and result was run with rdflib against the checked-in `site_scan.ttl`,
-with identifiers replaced afterward.
+The query and table below were run with rdflib against the checked-in
+`site_scan.ttl`. Object names such as `C06-0-10VDC-O` and `ACTUATOR-0` are the
+real `bacnet:object-name` values in that file. Router IP addresses in examples
+may be shown as `<ip>` so this note stays usable if addresses change; device
+instance `1000`, object identifiers, and MS/TP address `200:7` match the sample.
 
 ## What to carry from the graph to a read
 
