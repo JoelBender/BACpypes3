@@ -43,7 +43,7 @@ Ran python sparql_demos.py on 2026-11-10 against that file.
 Optional: python sparql_demos.py --shacl runs the object-basics shapes
 (object_basics.ttl) with pyshifty if installed, otherwise pyshacl.
 python sparql_demos.py --csml bacnet.ttl validates against the csml2rdf
-RDF data model shapes (see the csml2rdf note in NOTES.md for this file's result).
+RDF data model shapes (see docs/NOTES.md for csml2rdf validation notes).
 Older scans in the http://data.ashrae.org/bacnet/ namespace still load: the
 terms are moved to 2024# in memory before the queries run.
 For a per-object completeness CSV (blank vs missing), use completeness_report.py.
