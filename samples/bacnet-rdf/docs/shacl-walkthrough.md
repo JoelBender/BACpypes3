@@ -72,7 +72,7 @@ other checks run. That helps older scans that have properties but no explicit
 | `sh:minCount` | At least N values along `sh:path` | No `bacnet:description` triple at all |
 | `sh:pattern` | String matches a regular expression | `bacnet:description ""` (blank) |
 | `sh:minLength` | String length (in `object_basics_strict.ttl`) | Name shorter than 12 characters |
-| `sh:sparql` | Custom SPARQL `ASK`/`SELECT` over the data graph | Analog object with no `bacnet:units` |
+| `sh:sparql` | Custom SPARQL `SELECT` over the data graph (this sample's units rule) | Analog object with no `bacnet:units` |
 
 Analog units use a **SPARQL constraint** because units apply only to
 `analog-input`, `analog-output`, and `analog-value` objects, not to every
@@ -120,8 +120,8 @@ conform (useful in CI). By default the report exits 0 even on a partial site,
 because that is normal in the field.
 
 Against the checked-in `site_scan.ttl`, `python completeness_report.py --shacl`
-does **not** conform: dozens of objects fail `bacnet:description` (mix of missing
-and blank). That is expected on real hardware.
+does **not** conform: 48 objects fail `bacnet:description` (2 missing, 46
+blank). That is expected on real hardware.
 
 ## Read a validation report
 
@@ -130,11 +130,11 @@ one failed constraint on one **focus node** (the data node being checked):
 
 | Field | What to do with it |
 |---|---|
-| **Focus Node** | The object IRI, e.g. `<bacnet://1000/analog-value,1>`. Open it in the Turtle file or CSV. |
+| **Focus Node** | The object IRI, e.g. `<bacnet://5007/analog-value,10007>`. Open it in the Turtle file or CSV. |
 | **Result Path** | Which property failed, e.g. `bacnet:description`. |
 | **Message** | Human text from `sh:message` in the shapes file. |
 | **Value Node** | The offending literal when present (often `""` for blank strings). |
-| **Source Shape** | Which node shape fired (helps when you maintain several shape files). |
+| **Source Shape** | The shape that produced the result, usually the property shape (for example the blank node holding `sh:path bacnet:description`). |
 
 The completeness CSV maps the same objects to columns `NameStatus`,
 `DescriptionStatus`, `UnitsStatus`, and `Failed` (`property:status` pairs). Use
@@ -163,7 +163,7 @@ python sparql_demos.py --csml path/to/bacnet.ttl
 
 That checks the scan against the published BACnet RDF data model shapes. A full
 site scan will report many `MinCount` results for properties the scanner does not
-read (for example `property-list`). See `docs/NOTES.md` for what to expect. That
+read (for example `property-list`). See `NOTES.md` for what to expect. That
 is separate from the **completeness** shapes in `object_basics.ttl`, which only
 cover naming hygiene.
 
@@ -179,6 +179,6 @@ cover naming hygiene.
 ## Further reading
 
 - W3C SHACL: https://www.w3.org/TR/shacl/
-- SHACL primer (syntax overview): https://www.w3.org/TR/shacl-shacl/
+- SHACL Advanced Features (SHACL-AF rules, used by `bacnet:TypeContainedObjects`): https://www.w3.org/TR/shacl-af/
 - This sample's default shapes: `object_basics.ttl`
 - Stricter example shapes: `object_basics_strict.ttl`

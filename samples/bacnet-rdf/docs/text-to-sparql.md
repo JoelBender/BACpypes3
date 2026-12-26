@@ -7,19 +7,20 @@ This note shows how to use the two together, and which fields in the graph tell
 a reader exactly what to pass to a read.
 
 The query and table below were run with rdflib against the checked-in
-`site_scan.ttl`. Object names such as `C06-0-10VDC-O` and `ACTUATOR-0` are the
-real `bacnet:object-name` values in that file. Router IP addresses in examples
-may be shown as `<ip>` so this note stays usable if addresses change; device
-instance `1000`, object identifiers, and MS/TP address `200:7` match the sample.
+`site_scan.ttl`, and the identifiers are the ones in that file. Object names
+such as `C06-0-10VDC-O` and `ACTUATOR-0` are the real `bacnet:object-name`
+values. Device instance `5007`, object identifiers `analog-output,10032` and
+`analog-output,2466`, MS/TP address `2000:7`, and network `2000` also match the
+sample. The router IP address is shown as `<ip>`.
 
 ## What to carry from the graph to a read
 
 | In the graph | Example | Use |
 |---|---|---|
-| `bacnet:device-instance` | `1000` | Identity of the device. Use it to confirm you reached the right one. |
+| `bacnet:device-instance` | `5007` | Identity of the device. Use it to confirm you reached the right one. |
 | `bacnet:object-identifier` | `"analog-output,10032"` | The object argument of a read. It is already in the `<type>,<instance>` form BACpypes3 takes. |
-| `scan:address` | `"200:7"` | The address argument, as the scanner used it: an IP address on the local network, or `<network>:<mac>` behind a router. |
-| `scan:onNetwork`, `scan:linkLayer` | network 200, `bacnet-mstp` | Where the device sits. For diagnosis when a read fails. |
+| `scan:address` | `"2000:7"` | The address argument, as the scanner used it: an IP address on the local network, or `<network>:<mac>` behind a router. |
+| `scan:onNetwork`, `scan:linkLayer` | network 2000, `bacnet-mstp` | Where the device sits. For diagnosis when a read fails. |
 | `scan:reachedVia` | the router node | The router the scanner went through. Absent for devices on the local network. It is not an argument to a read; BACpypes3 finds the route from the network number. |
 | `scan:readAt` | `2026-11-10T15:09:59+00:00` | When the snapshot was taken. Every value in the rows is as of this time. |
 
@@ -71,10 +72,10 @@ It returns two rows:
 
 | devInst | objId | name | addr | net | via | readAt | pv |
 |---|---|---|---|---|---|---|---|
-| 1000 | analog-output,10032 | C06-0-10VDC-O | 200:7 | network/200 | router/`<ip>` | 2026-11-10T15:09:59+00:00 | 12.0 |
-| 1000 | analog-output,2466 | ACTUATOR-0 | 200:7 | network/200 | router/`<ip>` | 2026-11-10T15:09:59+00:00 | 88.0 |
+| 5007 | analog-output,10032 | C06-0-10VDC-O | 2000:7 | network/2000 | router/`<ip>` | 2026-11-10T15:09:59+00:00 | 12.0 |
+| 5007 | analog-output,2466 | ACTUATOR-0 | 2000:7 | network/2000 | router/`<ip>` | 2026-11-10T15:09:59+00:00 | 88.0 |
 
-Both objects are on one device, on MS/TP network 200 at station 7, behind a
+Both objects are on one device, on MS/TP network 2000 at station 7, behind a
 router. The graph says that, and the agent can show these rows as its evidence.
 
 ## The live half
@@ -83,27 +84,27 @@ First confirm the device instance still answers where the graph says it does.
 With the BACpypes3 MCP tools:
 
 ```python
-who_is(low_limit=1000)                          # one device: instance 1000
-# expect an I-Am whose pdu-source is "200:7"; if it is not, use the new address
-read_property("200:7", "device,1000", "object-name")
+who_is(low_limit=5007)                          # one device: instance 5007
+# expect an I-Am whose pdu-source is "2000:7"; if it is not, use the new address
+read_property("2000:7", "device,5007", "object-name")
 ```
 
 Then read what the question asked for:
 
 ```python
-read_property("200:7", "analog-output,10032", "present-value")
-read_property("200:7", "analog-output,10032", "priority-array[8]")
+read_property("2000:7", "analog-output,10032", "present-value")
+read_property("2000:7", "analog-output,10032", "priority-array[8]")
 ```
 
 The same two reads in the BACpypes3 console:
 
 ```text
-> read 200:7 analog-output,10032 present-value
-> read 200:7 analog-output,10032 priority-array[8]
+> read 2000:7 analog-output,10032 present-value
+> read 2000:7 analog-output,10032 priority-array[8]
 ```
 
 If the first read times out, the scan data can still help diagnose it: ask the
-router for the network with `who_is_router_to_network(network=200)`, and check
+router for the network with `who_is_router_to_network(network=2000)`, and check
 `scan:linkLayer` and `scan:reachable` for that device in the graph.
 
 An answer to the user should give the live value, the slot that is held, and

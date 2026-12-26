@@ -43,7 +43,7 @@ triple.
 SHACL validates an RDF **data graph** (your scan) against a **shapes graph**
 (your rules). A **node shape** picks target nodes (for example every
 `bacnet:Object`) and attaches **property shapes** with **constraints** such as
-`sh:minCount`, `sh:pattern`, or a SPARQL `ASK`. The engine emits a **validation
+`sh:minCount`, `sh:pattern`, or a SPARQL constraint. The engine emits a **validation
 report** listing focus nodes, result paths, and messages.
 
 That fits BACnet scans well: missing descriptions and blank `object-name` strings
@@ -81,24 +81,26 @@ python sparql_demos.py --shacl
 
 Against `site_scan.ttl`, `python completeness_report.py --shacl` reports
 non-conformance: 48 focus nodes failed on `bacnet:description` (2 missing, 46
-blank). Example lines:
+blank). Trimmed lines from that report:
 
 ```
 SHACL engine: pyshacl
 SHACL conforms: False
 SHACL focus nodes with violations: 48
 ...
-Focus Node: <bacnet://2000/device,2000>
+Focus Node: <bacnet://54545/device,54545>
 Result Path: bacnet:description
 Message: description is missing or blank
 ...
-Focus Node: <bacnet://1000/analog-value,1>
+Focus Node: <bacnet://5007/analog-value,10007>
 Value Node: Literal("")
 Result Path: bacnet:description
 ```
 
-- **Missing** — no triple (device did not return the property).
-- **Blank** — triple with an empty string (often `MinCount` vs `Pattern` in SHACL).
+- **Missing**: no triple for the property (the device did not return it). In
+  SHACL this fails `sh:minCount`, reported as `MinCountConstraintComponent`.
+- **Blank**: a triple whose value is an empty string. In SHACL this fails
+  `sh:pattern`, reported as `PatternConstraintComponent`.
 
 Non-conformance is normal on a real site. Use `--strict` with `--shacl` for CI.
 The completeness CSV (`site_scan_completeness.csv`) mirrors the same checks in
