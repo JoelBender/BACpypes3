@@ -120,6 +120,7 @@ class NormalApplication(
     def close(self):
         if _debug:
             NormalApplication._debug("close")
+        super().close()
         self.normal.close()
 
 
@@ -196,6 +197,7 @@ class ForeignApplication(
         self.foreign.unregister()
 
     def close(self):
+        super().close()
         self.server.close()
 
 
@@ -284,4 +286,5 @@ class BBMDApplication(
         self.bbmd.delete_peer(addr)
 
     def close(self):
+        super().close()
         self.server.close()
