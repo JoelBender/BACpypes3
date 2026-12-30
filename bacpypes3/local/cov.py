@@ -383,10 +383,15 @@ class COVIncrementCriteria(COVDetection):
                 COVIncrementCriteria._debug("    - first value: %r", old_value)
             self.previously_reported_value = old_value
 
+        # without an increment every change is reported
+        cov_increment = self.obj.covIncrement
+        if cov_increment is None:
+            cov_increment = 0
+
         # see if it changed enough to trigger reporting
         value_changed = (
-            new_value <= (self.previously_reported_value - self.obj.covIncrement)
-        ) or (new_value >= (self.previously_reported_value + self.obj.covIncrement))
+            new_value <= (self.previously_reported_value - cov_increment)
+        ) or (new_value >= (self.previously_reported_value + cov_increment))
         if _debug:
             COVIncrementCriteria._debug(
                 "    - value significantly changed: %r", value_changed
