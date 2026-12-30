@@ -92,6 +92,8 @@ page.
 
 ### Fixes
 
+- The JSON decoder reads unnamed bit positions 0 and 1 correctly when
+  they are the only bits set in a bit string.
 - `from_json()` passes the property values to the class when it creates an
   object, so a local Schedule, which needs a present value when it is
   created, can be built. It also reads an application tagged Any or
