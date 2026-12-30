@@ -8,6 +8,16 @@ page.
 
 ### Behavior changes
 
+- **Python 3.10 or later is required.** Python 3.8 and 3.9 are past their
+  end of life.
+
+- **MCP tools that return an object have it as their structured output.**
+  `get_config`, `i_am`, `i_have`, `read_property`, `read_object_list`,
+  `write_property` and `write_broadcast_distribution_table` give the object
+  as `structuredContent` with every mcp 2.x release. Before, mcp 2.3 and
+  earlier wrapped it as `{"result": ...}` and mcp 2.4 didn't. Tools that
+  return a list still have it in `structuredContent["result"]`.
+
 - **RDF dates and times follow Addendum 135-2024ct.** A complete Date is
   written as `xsd:date` and a Time without hundredths as `xsd:time`. A
   value with unspecified fields, or a Time with hundredths, is a typed
@@ -134,6 +144,10 @@ page.
 - `json_to_apdu()` decodes confirmed requests, which it rejected with
   "apduType expected" because their type is 0, and a SimpleAck keeps its
   service, so it can be encoded again ([#256](https://github.com/JoelBender/BACpypes3/pull/256)).
+- With websockets 17, a hub that rejects the node's certificate is
+  reported as the TLS alert again, for example `TLSV1_ALERT_UNKNOWN_CA`.
+  websockets 17 renamed the attribute the alert was read from, so the
+  connection failed with `InvalidMessage` instead.
 
 ## 0.2.2 (2026-12-19)
 

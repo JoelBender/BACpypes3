@@ -64,15 +64,27 @@ class SCClientConnection(ClientConnection):
     waiting for the HTTP response.  websockets raises InvalidMessage for the
     connection that closed without a response, this raises the ssl.SSLError
     of the alert instead (e.g. TLSV1_ALERT_UNKNOWN_CA).
+
+    The alert is the exception the transport passes to connection_lost(),
+    part of the asyncio Protocol interface.  websockets keeps it too, but
+    as recv_exc before 17.0 and connection_exc since, so it isn't read from
+    there.
     """
+
+    _connection_lost_exc: Optional[BaseException] = None
+
+    def connection_lost(self, exc: Optional[Exception]) -> None:
+        if self._connection_lost_exc is None:
+            self._connection_lost_exc = exc
+        super().connection_lost(exc)
 
     async def handshake(self, *args: Any, **kwargs: Any) -> None:
         try:
             await super().handshake(*args, **kwargs)
         except websockets.exceptions.InvalidMessage as err:
-            recv_exc = getattr(self, "recv_exc", None)
-            if isinstance(recv_exc, ssl.SSLError):
-                raise recv_exc from err
+            lost_exc = self._connection_lost_exc
+            if isinstance(lost_exc, ssl.SSLError):
+                raise lost_exc from err
             raise
 
 

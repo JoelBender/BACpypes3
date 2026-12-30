@@ -17,15 +17,13 @@ classifiers = [
     "License :: OSI Approved :: BSD License",
     "Natural Language :: English",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.8",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
 ]
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
@@ -36,8 +34,8 @@ yaml = ["PyYAML"]
 rdflib = ["rdflib"]
 pylibpcap = ["python-libpcap"]
 mcp = [
-    "mcp>=2; python_version >= '3.10'",
-    "pydantic; python_version >= '3.10'",
+    "mcp>=2",
+    "pydantic",
 ]
 
 [project.urls]

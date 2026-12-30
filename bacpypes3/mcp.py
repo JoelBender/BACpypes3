@@ -270,7 +270,7 @@ def _i_am_to_json(i_am: Any) -> Dict[str, Any]:
 
 
 @bacpypes_debugging
-async def i_am(address: Optional[str] = None) -> Dict[str, Any]:
+async def i_am(address: Optional[str] = None) -> dict[str, Any]:
     """
     Announce this application's own device identity on the network by
     sending an unconfirmed I-Am service request. Fire-and-forget: no
@@ -371,7 +371,7 @@ async def i_have(
     object_identifier: str,
     object_name: str,
     address: Optional[str] = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
     Advertise that this application hosts a specific object by sending an
     unconfirmed I-Have service request. Fire-and-forget: no response is
@@ -411,7 +411,7 @@ async def read_property(
     address: str,
     object_identifier: str,
     property_identifier: str,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
     Read one property from one object on a remote BACnet device using the
     confirmed ReadProperty service.
@@ -500,7 +500,7 @@ async def read_property(
 async def read_object_list(
     address: str,
     device_identifier: str,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
     Read the complete object-list of a remote BACnet device, i.e. the
     identifiers of every object the device contains.
@@ -563,7 +563,7 @@ async def write_property(
     property_identifier: str,
     value: Any,
     priority: Optional[int] = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
     Write one property on one object on a remote BACnet device using the
     confirmed WriteProperty service.
@@ -930,7 +930,7 @@ async def read_broadcast_distribution_table(address: str) -> List[str]:
 async def write_broadcast_distribution_table(
     address: str,
     entries: List[str],
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
     Replace the Broadcast Distribution Table on a BACnet/IPv4 BBMD via
     the Write-Broadcast-Distribution-Table BVLL request. This overwrites
@@ -1022,7 +1022,7 @@ async def read_foreign_device_table(address: str) -> List[Dict[str, Any]]:
 
 
 @bacpypes_debugging
-async def get_config() -> Dict[str, Any]:
+async def get_config() -> dict[str, Any]:
     """
     Return the configuration of the local BACpypes application itself —
     not a remote device. This describes the identity of the running
@@ -1056,6 +1056,11 @@ async def get_config() -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+# The return annotation decides the shape of a tool's structured output. A
+# tool that returns an object is annotated with the built-in dict[str, Any],
+# so the object is the structured output itself in every mcp 2.x release.
+# typing.Dict[str, Any] was wrapped as {"result": ...} before mcp 2.4 and
+# isn't since. A tool that returns a list is always wrapped in "result".
 TOOLS: Tuple[Callable[..., Any], ...] = (
     who_is,
     i_am,

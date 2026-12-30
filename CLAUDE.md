@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-BACpypes3 is a BACnet application and network layer library for Python 3.8+, rewritten from `bacpypes` (Python 2.5+) around `asyncio` and `async`/`await`. Package name: `bacpypes3`. Version is single-sourced in `bacpypes3/__init__.py` (`__version__`) and picked up by hatch via `pyproject.toml`.
+BACpypes3 is a BACnet application and network layer library for Python 3.10+, rewritten from `bacpypes` (Python 2.5+) around `asyncio` and `async`/`await`. Package name: `bacpypes3`. Version is single-sourced in `bacpypes3/__init__.py` (`__version__`) and picked up by hatch via `pyproject.toml`.
 
 ## Commands
 

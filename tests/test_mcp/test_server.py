@@ -67,7 +67,7 @@ class TestClientSession:
 
             result = await client.call_tool("get_config", {})
             assert not result.is_error
-            config = result.structured_content["result"]
+            config = result.structured_content
             assert config["application"][0]["object-identifier"] == "device,998"
 
             result = await client.call_tool(
@@ -79,7 +79,7 @@ class TestClientSession:
                 },
             )
             assert not result.is_error
-            assert result.structured_content["result"]["value"] == 12.5
+            assert result.structured_content["value"] == 12.5
 
             result = await client.call_tool(
                 "write_property",
@@ -91,7 +91,7 @@ class TestClientSession:
                 },
             )
             assert not result.is_error
-            assert result.structured_content["result"] == {"ok": True}
+            assert result.structured_content == {"ok": True}
 
             result = await client.call_tool(
                 "read_property_multiple",
@@ -108,6 +108,22 @@ class TestClientSession:
             assert not result.is_error
             (i_am,) = result.structured_content["result"]
             assert i_am["i-am-device-identifier"] == f"device,{DEVICE_INSTANCE}"
+
+    async def test_output_schemas(self) -> None:
+        """A tool that returns an object has the object as its structured
+        output, a tool that returns a list has it in "result", whichever
+        mcp 2.x release is installed (typing.Dict was wrapped before 2.4)."""
+        async with Client(bacpypes_mcp.build_server()) as client:
+            listed = await client.list_tools()
+        for tool in listed.tools:
+            schema = tool.output_schema
+            assert schema is not None, tool.name
+            assert schema["type"] == "object", tool.name
+            result = schema.get("properties", {}).get("result")
+            if result is not None and result.get("type") == "array":
+                assert schema["required"] == ["result"], tool.name
+            else:
+                assert "result" not in schema.get("required", []), tool.name
 
     async def test_tool_error_without_application(self, no_application) -> None:
         async with Client(bacpypes_mcp.build_server()) as client:
