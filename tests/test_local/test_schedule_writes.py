@@ -5,11 +5,21 @@ import gc
 from datetime import datetime, timedelta
 from typing import Any
 
-from bacpypes3.basetypes import DailySchedule, DateRange, DeviceObjectPropertyReference
+import pytest
+
+from bacpypes3.basetypes import (
+    CalendarEntry,
+    DailySchedule,
+    DateRange,
+    DeviceObjectPropertyReference,
+    SpecialEvent,
+    SpecialEventPeriod,
+    TimeValue,
+)
 from bacpypes3.debugging import ModuleLogger
 from bacpypes3.local.analog import AnalogValueObjectCmd
 from bacpypes3.local.schedule import ScheduleObject
-from bacpypes3.primitivedata import Date, ObjectIdentifier, Real, Time
+from bacpypes3.primitivedata import Date, Null, ObjectIdentifier, Real, Time
 
 _debug = 0
 _log = ModuleLogger(globals())
@@ -27,6 +37,9 @@ class StubApplication:
 
 def schedule_object(**kwargs: Any) -> ScheduleObject:
     kwargs.setdefault("scheduleDefault", Real(0.0))
+    kwargs.setdefault(
+        "weeklySchedule", [DailySchedule(daySchedule=[]) for _ in range(7)]
+    )
     sched = ScheduleObject(
         objectIdentifier="schedule,1",
         objectName="sched",
@@ -34,7 +47,6 @@ def schedule_object(**kwargs: Any) -> ScheduleObject:
         effectivePeriod=DateRange(
             startDate=Date("2000-01-01"), endDate=Date("2099-12-31")
         ),
-        weeklySchedule=[DailySchedule(daySchedule=[]) for _ in range(7)],
         **kwargs,
     )
     if sched._interpret_schedule_handle:
@@ -101,6 +113,8 @@ async def test_write_error_is_retrieved():
 
 class ClockedDevice:
     """Provides the local date and time following the clock of the test."""
+
+    vendorIdentifier = 999
 
     def __init__(self, clocked_test: Any, start: str) -> None:
         self.clocked_test = clocked_test
@@ -301,5 +315,170 @@ async def test_entering_with_a_new_value_writes_once(clocked_test):
     await clocked_test(0)
     assert sched.presentValue.get_value() == 7.0
     assert written == [(7.0, 8)]
+
+    sched._interpret_schedule_handle.cancel()
+
+
+#
+#   Write_Every_Scheduled_Action, Clause 12.24.25
+#
+
+HOUR = 3600
+
+
+def every_day(*pairs: tuple[str, Any]) -> list[DailySchedule]:
+    return [
+        DailySchedule(daySchedule=[TimeValue(time=Time(t), value=v) for t, v in pairs])
+        for _ in range(7)
+    ]
+
+
+def started_schedule(clocked_test, start: str, **kwargs: Any):
+    """A schedule writing to a target, interpreted at the start time."""
+    target, written = counting_target()
+    sched = referencing_schedule(**kwargs)
+    sched._app = StubApplication(sched, target)
+    sched._app.device_object = ClockedDevice(clocked_test, start)
+    sched.interpret_schedule()
+    return sched, written
+
+
+@pytest.mark.parametrize("write_every", [True, False])
+async def test_pair_with_the_same_value(clocked_test, write_every):
+    """A time-value pair with the value already in effect is written only
+    with Write_Every_Scheduled_Action."""
+    sched, written = started_schedule(
+        clocked_test,
+        "2026-03-02T06:00:00",
+        scheduleDefault=Real(0.0),
+        weeklySchedule=every_day(("08:00:00", Real(5.0)), ("12:00:00", Real(5.0))),
+        writeEveryScheduledAction=write_every,
+    )
+    await clocked_test(0)
+    assert written == [(0.0, 8)]
+
+    # 08:00 changes the value, 12:00 doesn't
+    await clocked_test(3 * HOUR)
+    assert written == [(0.0, 8), (5.0, 8)]
+    await clocked_test(4 * HOUR)
+    if write_every:
+        assert written == [(0.0, 8), (5.0, 8), (5.0, 8)]
+    else:
+        assert written == [(0.0, 8), (5.0, 8)]
+
+    sched._interpret_schedule_handle.cancel()
+
+
+@pytest.mark.parametrize("write_every", [True, False])
+async def test_schedule_default_each_day(clocked_test, write_every):
+    """The Schedule_Default comes into effect at the start of each day."""
+    sched, written = started_schedule(
+        clocked_test,
+        "2026-03-02T12:00:00",
+        scheduleDefault=Real(0.0),
+        writeEveryScheduledAction=write_every,
+    )
+    await clocked_test(0)
+    assert written == [(0.0, 8)]
+
+    await clocked_test(2 * 24 * HOUR)
+    assert written == [(0.0, 8)] * (3 if write_every else 1)
+
+    sched._interpret_schedule_handle.cancel()
+
+
+async def test_relinquished_to_the_same_default(clocked_test):
+    """A Null time-value pair brings back the Schedule_Default, written even
+    though it is the value already in effect."""
+    sched, written = started_schedule(
+        clocked_test,
+        "2026-03-02T09:00:00",
+        scheduleDefault=Real(5.0),
+        weeklySchedule=every_day(("08:00:00", Real(5.0)), ("12:00:00", Null(()))),
+        writeEveryScheduledAction=True,
+    )
+    await clocked_test(0)
+    assert written == [(5.0, 8)]
+
+    await clocked_test(4 * HOUR)
+    assert written == [(5.0, 8), (5.0, 8)]
+
+    sched._interpret_schedule_handle.cancel()
+
+
+async def test_exception_with_the_same_value(clocked_test):
+    """A special event's time-value pair coming into effect is a scheduled
+    action too."""
+    sched, written = started_schedule(
+        clocked_test,
+        "2026-03-02T09:00:00",
+        scheduleDefault=Real(0.0),
+        weeklySchedule=every_day(("08:00:00", Real(5.0))),
+        exceptionSchedule=[
+            SpecialEvent(
+                period=SpecialEventPeriod(
+                    calendarEntry=CalendarEntry(date=Date("2026-03-02"))
+                ),
+                listOfTimeValues=[TimeValue(time=Time("10:00:00"), value=Real(5.0))],
+                eventPriority=8,
+            )
+        ],
+        writeEveryScheduledAction=True,
+    )
+    await clocked_test(0)
+    assert written == [(5.0, 8)]
+
+    await clocked_test(2 * HOUR)
+    assert written == [(5.0, 8), (5.0, 8)]
+
+    sched._interpret_schedule_handle.cancel()
+
+
+async def test_unrelated_change_not_written(clocked_test):
+    """Interpreted again with the same time-value pair in effect, nothing new
+    comes into effect."""
+    sched, written = started_schedule(
+        clocked_test,
+        "2026-03-02T09:00:00",
+        scheduleDefault=Real(0.0),
+        weeklySchedule=every_day(("08:00:00", Real(5.0))),
+        writeEveryScheduledAction=True,
+    )
+    await clocked_test(0)
+    assert written == [(5.0, 8)]
+
+    # a special event on another day
+    sched.exceptionSchedule = [
+        SpecialEvent(
+            period=SpecialEventPeriod(
+                calendarEntry=CalendarEntry(date=Date("2026-03-10"))
+            ),
+            listOfTimeValues=[TimeValue(time=Time("10:00:00"), value=Real(7.0))],
+            eventPriority=8,
+        )
+    ]
+    await clocked_test(0)
+    assert written == [(5.0, 8)]
+
+    sched._interpret_schedule_handle.cancel()
+
+
+async def test_entering_with_an_unchanged_pair(clocked_test):
+    """Entering the effective period while a time-value pair is in effect,
+    with the value Present_Value already has, writes it (Clause 12.24.4).
+    The pair's value is a Real and Present_Value an AnyAtomic, they are
+    compared like setting Present_Value compares them."""
+    target, written = counting_target()
+    sched = referencing_schedule(
+        scheduleDefault=Real(0.0),
+        weeklySchedule=every_day(("08:00:00", Real(5.0))),
+    )
+    sched.presentValue = Real(5.0)
+    sched._app = StubApplication(sched, target)
+    sched._app.device_object = ClockedDevice(clocked_test, "2026-03-02T09:00:00")
+
+    sched.interpret_schedule()
+    await clocked_test(0)
+    assert written == [(5.0, 8)]
 
     sched._interpret_schedule_handle.cancel()

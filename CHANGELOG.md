@@ -206,6 +206,15 @@ page.
   isn't a router still drops them. Before, they were dropped as soon as
   they were received, since 0.2.1
   ([#102](https://github.com/JoelBender/BACpypes3/issues/102)).
+- A local Schedule with Write_Every_Scheduled_Action TRUE writes its
+  Present_Value to the members of List_Of_Object_Property_References each
+  time a time-value pair, of the weekly schedule or a special event, or the
+  Schedule_Default comes into effect, even when the value doesn't change
+  (Clause 12.24.25). Before, the property was ignored.
+- A local Schedule entering its Effective_Period while a time-value pair is
+  in effect writes the pair's value even when Present_Value already has it.
+  Before, only an unchanged Schedule_Default was written that way, the
+  pair's value wasn't recognized as the same.
 
 ## 0.2.2 (2026-12-19)
 
