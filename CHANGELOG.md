@@ -198,6 +198,14 @@ page.
   Before, the coroutine it returned was never awaited, so the value was
   lost and Python warned "coroutine ... was never awaited". An error from
   the setter is raised to the caller, like one from a plain setter.
+- A router relays a network layer message of an unknown type, like a
+  proprietary message from another vendor, to its destination network
+  like any other NPDU (Clause 6.6.3.1), and answers one sent to it with a
+  Reject-Message-To-Network with reason 3, unknown network layer message
+  type (Clause 6.6.3.5). Broadcasts aren't answered, and a device that
+  isn't a router still drops them. Before, they were dropped as soon as
+  they were received, since 0.2.1
+  ([#102](https://github.com/JoelBender/BACpypes3/issues/102)).
 
 ## 0.2.2 (2026-12-19)
 
