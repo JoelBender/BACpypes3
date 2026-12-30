@@ -209,7 +209,8 @@ class SSM(DebugContents):
             # running now: a timeout handler that changes state ends up here
             # and must not cancel itself
             if self._timer_expired_request:
-                if self._timer_expired_request is not asyncio.current_task():
+                loop = self._timer_expired_request.get_loop()
+                if self._timer_expired_request is not asyncio.current_task(loop):
                     self._timer_expired_request.cancel()
                 self._timer_expired_request = None
 
@@ -657,12 +658,10 @@ class ClientSSM(SSM):
         if self.segmentCount == 1:
             # unsegmented
             self.sentAllSegments = True
-            self.retryCount = 0
             self.set_state(AWAIT_CONFIRMATION, self.apduTimeout)
         else:
             # segmented
             self.sentAllSegments = False
-            self.retryCount = 0
             self.segmentRetryCount = 0
             self.initialSequenceNumber = 0
             self.initialSegment = 0
@@ -1059,11 +1058,9 @@ class ClientSSM(SSM):
                 )
             self.retryCount += 1
 
-            # save the retry count, indication acts like the request is coming
-            # from the application so the retryCount gets re-initialized.
-            saveCount = self.retryCount
+            # start over like the request is coming from the application, but
+            # keep the retry count, also when the send fails or has to wait
             await self.indication(self.segmentAPDU)
-            self.retryCount = saveCount
         else:
             if _debug:
                 ClientSSM._debug("    - retry count exceeded")
@@ -1948,6 +1945,18 @@ class ApplicationServiceAccessPoint(Client[PDU], ServiceAccessPoint):
         abort = AbortPDU(server, apdu.apduInvokeID, AbortReason.invalidApduInThisState)
         abort.pduDestination = apdu.pduSource
         await self.request(abort)
+
+    def abort_transactions(self) -> None:
+        """
+        Abort the client and server transactions that are still running and
+        stop their timers.  Neither the peers nor the application are told.
+        """
+        if _debug:
+            ApplicationServiceAccessPoint._debug("abort_transactions")
+
+        # an aborted transaction removes itself from its list
+        for tr in self.clientTransactions + self.serverTransactions:
+            tr.abort(AbortReason.other)
 
     async def confirmation(self, pdu: PDU) -> None:
         """
