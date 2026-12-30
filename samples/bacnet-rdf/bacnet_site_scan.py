@@ -640,9 +640,9 @@ async def main() -> int:
     any_fixed = anyvalue_fix_present()
     log(f"bacpypes3 {bacpypes3.__version__} from {bacpypes3.__file__}")
     log("RDF fix present (#181)" if fixed else
-        "RDF fix NOT present: priority arrays become Python text and set status flags break the Turtle. See README.")
+        "RDF fix NOT present: priority arrays become Python text and set status flags break the Turtle. See Install in docs/NOTES.md.")
     log("RDF any-value fix present (#183)" if any_fixed else
-        "RDF any-value fix NOT present: schedule-default / relinquish-default become Python text. See README.")
+        "RDF any-value fix NOT present: schedule-default / relinquish-default become Python text. See Install in docs/NOTES.md.")
     chain = class_chain_present()
     log(f"RDF namespace {BACNET}; csml2rdf class chain + value shapes (#193) "
         + ("present" if chain else "not present (optional, see docs/NOTES.md)"))
