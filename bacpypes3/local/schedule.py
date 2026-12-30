@@ -298,6 +298,8 @@ class ScheduleObject(_Object, _ScheduleObject):
         self._property_monitors["presentValue"].append(self.present_value_changed)
         self._property_monitors["weeklySchedule"].append(self.schedule_changed)
         self._property_monitors["exceptionSchedule"].append(self.schedule_changed)
+        self._property_monitors["scheduleDefault"].append(self.schedule_changed)
+        self._property_monitors["effectivePeriod"].append(self.schedule_changed)
 
         # check it now
         ###TODO self.check_reliability()
@@ -514,9 +516,10 @@ class ScheduleObject(_Object, _ScheduleObject):
 
     def schedule_changed(self, old_value, new_value):
         """
-        This function is called when the weeklySchedule or the exceptionSchedule
-        property of the local schedule object has changed, both internally by
-        this interpreter, or externally by some client using WriteProperty.
+        This function is called when the weeklySchedule, exceptionSchedule,
+        scheduleDefault or effectivePeriod property of the local schedule
+        object has changed, both internally by this interpreter, or externally
+        by some client using WriteProperty.
         """
         if _debug:
             ScheduleObject._debug(
@@ -538,6 +541,11 @@ class ScheduleObject(_Object, _ScheduleObject):
     def interpret_schedule(self):
         if _debug:
             ScheduleObject._debug("interpret_schedule(%s)", self.objectName)
+
+        # this replaces the interpretation that was already scheduled, if any
+        if self._interpret_schedule_handle:
+            self._interpret_schedule_handle.cancel()
+            self._interpret_schedule_handle = None
 
         # check for a valid configuration
         if self.reliability != Reliability.noFaultDetected:
@@ -570,17 +578,20 @@ class ScheduleObject(_Object, _ScheduleObject):
         if eval_result is None:
             if _debug:
                 ScheduleObject._debug("    - outside effectivePeriod")
-            return
-        current_value, next_transition = eval_result
-        if _debug:
-            ScheduleObject._debug(
-                "    - current_value, next_transition: %r, %r",
-                current_value,
-                next_transition,
-            )
 
-        # set the present value
-        self.presentValue = current_value
+            # leave the present value alone and check again tomorrow
+            next_transition = (24, 0, 0, 0)
+        else:
+            current_value, next_transition = eval_result
+            if _debug:
+                ScheduleObject._debug(
+                    "    - current_value, next_transition: %r, %r",
+                    current_value,
+                    next_transition,
+                )
+
+            # set the present value
+            self.presentValue = current_value
 
         # compute the time of the next transition
         transition_time = datetime_to_time(current_date, next_transition) - datetime_to_time(current_date, current_time)
