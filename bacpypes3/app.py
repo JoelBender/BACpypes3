@@ -484,6 +484,9 @@ class Application(
         # the tasks that are sending confirmed requests
         self._request_tasks = set()
 
+        # set by close(), nothing more is sent
+        self._closed = False
+
         # other services
         ChangeOfValueServices.__init__(self)
 
@@ -2196,6 +2199,9 @@ class Application(
         if _debug:
             Application._debug("close")
 
+        # requests made from now on are not sent
+        self._closed = True
+
         # nothing to start up
         if self._startup_task is not None:
             self._startup_task.cancel()
@@ -2210,6 +2216,11 @@ class Application(
                 obj._pre_delete()
             except Exception as err:
                 Application._warning("%s _pre_delete: %r", obj.objectIdentifier, err)
+
+        # stop refreshing the COV subscriptions this application made, their
+        # contexts are left to be exited
+        for context in list(getattr(self, "_cov_contexts", {}).values()):
+            context.stop_refresh()
 
         self._abort_transactions()
 
@@ -2256,12 +2267,26 @@ class Application(
         There is no throttling of the number of outstanding requests, but
         when all 256 invoke IDs for the destination are in use the future is
         set to an AbortPDU with reason out-of-resources.
+
+        After close() nothing is sent: the future of a confirmed request is set
+        to an AbortPDU with reason other, like the requests close() aborted.
         """
         if _debug:
             Application._debug("request %r", apdu)
 
         # create a future
         future = APDUFuture()
+        if self._closed:
+            if _debug:
+                Application._debug("    - closed")
+            if isinstance(apdu, UnconfirmedRequestPDU):
+                future.set_result(None)
+            elif isinstance(apdu, ConfirmedRequestPDU):
+                future.set_exception(AbortPDU(reason=AbortReason.other, context=apdu))
+            else:
+                raise TypeError("APDU expected")
+            return future
+
         if isinstance(apdu, UnconfirmedRequestPDU):
             future.set_result(None)
 
@@ -2310,9 +2335,25 @@ class Application(
         task = asyncio.create_task(ApplicationServiceElement.request(self, apdu))
         if isinstance(apdu, ConfirmedRequestPDU):
             self._request_tasks.add(task)
-            task.add_done_callback(self._request_tasks.discard)
+        task.add_done_callback(self._request_task_done)
 
         return future
+
+    def _request_task_done(self, task: asyncio.Task) -> None:
+        """
+        This function is called when a task sending a request is finished.
+        When the send failed, for example through a link layer that is down,
+        a confirmed request is retried and times out like any other.  The
+        failure is logged as a warning rather than as an exception in a task
+        that nothing waits for.
+        """
+        self._request_tasks.discard(task)
+        if task.cancelled():
+            return
+
+        err = task.exception()
+        if err is not None:
+            Application._warning("request not sent: %r", err)
 
     def _request_done(self, apdu, future) -> None:
         """
