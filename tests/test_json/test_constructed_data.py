@@ -4,7 +4,15 @@ from copy import deepcopy
 
 import pytest
 
-from bacpypes3.basetypes import BinaryPV, DateTime, LogRecord, LogRecordLogDatum
+from bacpypes3.basetypes import (
+    BinaryPV,
+    DailySchedule,
+    DateTime,
+    LogRecord,
+    LogRecordLogDatum,
+    NameValue,
+    TimeValue,
+)
 from bacpypes3.json.util import json_to_sequence, sequence_to_json
 from bacpypes3.primitivedata import Boolean, Date, Null, Real, Time, Unsigned
 
@@ -34,4 +42,28 @@ def test_log_record_json_roundtrip(log_datum):
     decoded = json_to_sequence(deepcopy(json_value), LogRecord)
 
     assert decoded == original
+    assert sequence_to_json(decoded) == json_value
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        TimeValue(time=Time("08:00:00.00"), value=Real(21.5)),
+        TimeValue(time=Time("08:00:00.00"), value=Boolean(True)),
+        TimeValue(time=Time("08:00:00.00"), value=Null(())),
+        DailySchedule(
+            daySchedule=[
+                TimeValue(time=Time("08:00:00.00"), value=BinaryPV("active")),
+                TimeValue(time=Time("17:00:00.00"), value=Null(())),
+            ]
+        ),
+        NameValue(name="setpoint", value=Real(21.5)),
+    ],
+    ids=["real", "boolean", "null", "daily-schedule", "name-value"],
+)
+def test_any_atomic_json_roundtrip(value):
+    json_value = sequence_to_json(value)
+    decoded = json_to_sequence(deepcopy(json_value), type(value))
+
+    assert decoded == value
     assert sequence_to_json(decoded) == json_value

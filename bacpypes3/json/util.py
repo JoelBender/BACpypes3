@@ -564,7 +564,7 @@ def json_list_to_taglist(json_list: _List[Dict[str, _Any]]) -> Any:
 
         else:
             tag_name, tag_data = list(tag_dict.items())[0]
-            tag_number = tag._app_tag_name.index(tag_name)
+            tag_number = Tag._app_tag_name.index(tag_name)
 
             if tag_number == TagNumber.boolean:
                 tag = Tag(
