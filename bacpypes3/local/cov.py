@@ -1,6 +1,7 @@
 """
 Change Of Value
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -172,6 +173,11 @@ class DetectionAlgorithm:
 
         # abandon the array
         self._monitors = []
+
+        # nothing left to detect
+        if self._execute_handle:
+            self._execute_handle.cancel()
+            self._execute_handle = None
 
     def _execute(self):
         if _debug:

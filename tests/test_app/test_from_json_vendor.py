@@ -52,6 +52,15 @@ class ProprietaryObject(_Object):
     custom_property: Integer
 
 
+# a vendor with its own Device Object class
+DEVICE_VENDOR = 9806
+VendorInfo(DEVICE_VENDOR)
+
+
+class VendorDeviceObject(local_device.DeviceObject):
+    _vendor_id = DEVICE_VENDOR
+
+
 _network_counter = itertools.count(1)
 
 
@@ -97,6 +106,16 @@ async def test_unregistered_vendor_gets_local_classes():
         network_port = app.get_object_name("NetworkPort-1")
         assert isinstance(network_port, local_networkport.NetworkPortObject)
         assert len(app.link_layers) == 1
+    finally:
+        app.close()
+
+
+async def test_vendor_device_object():
+    # the Device Object class the vendor registered comes first
+    app = Application.from_json([_device(DEVICE_VENDOR)])
+    try:
+        assert type(app.device_object) is VendorDeviceObject
+        assert app.device_object.vendorIdentifier == DEVICE_VENDOR
     finally:
         app.close()
 

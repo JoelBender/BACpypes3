@@ -19,7 +19,12 @@ from ..object import (
 from .object import Object as _Object
 from .cov import GenericCriteria
 from .cmd import Commandable
-from .event import ChangeOfStateEventAlgorithm, CommandFailureEventAlgorithm
+from .event import (
+    INTRINSIC_REPORTING_DEFAULTED,
+    ChangeOfStateEventAlgorithm,
+    CommandFailureEventAlgorithm,
+    intrinsic_reporting_defaults,
+)
 
 # some debugging
 _debug = 0
@@ -55,6 +60,7 @@ class BinaryInputObjectIR(BinaryInputObject):
 
     _debug: Callable[..., None]
     _event_algorithm: ChangeOfStateEventAlgorithm
+    _defaulted = INTRINSIC_REPORTING_DEFAULTED
 
     _required = (  # footnote 5
         "timeDelay",
@@ -76,10 +82,22 @@ class BinaryInputObjectIR(BinaryInputObject):
     def __init__(self, **kwargs):
         if _debug:
             BinaryInputObjectIR._debug("__init__ ...")
+
+        # status properties the event algorithm needs
+        intrinsic_reporting_defaults(kwargs)
+
         super().__init__(**kwargs)
 
         # intrinsic event algorithm
         self._event_algorithm = ChangeOfStateEventAlgorithm(None, self)
+
+    def _pre_delete(self) -> None:
+        if _debug:
+            BinaryInputObjectIR._debug("_pre_delete")
+        super()._pre_delete()
+
+        # stop the intrinsic event reporting
+        self._event_algorithm.stop()
 
 
 @bacpypes_debugging
@@ -110,6 +128,7 @@ class BinaryOutputObjectIR(BinaryOutputObject):
 
     _debug: Callable[..., None]
     _event_algorithm: CommandFailureEventAlgorithm
+    _defaulted = INTRINSIC_REPORTING_DEFAULTED
 
     _required = (  # footnote 4
         "timeDelay",
@@ -131,10 +150,22 @@ class BinaryOutputObjectIR(BinaryOutputObject):
     def __init__(self, **kwargs):
         if _debug:
             BinaryOutputObjectIR._debug("__init__ ...")
+
+        # status properties the event algorithm needs
+        intrinsic_reporting_defaults(kwargs)
+
         super().__init__(**kwargs)
 
         # intrinsic event algorithm
         self._event_algorithm = CommandFailureEventAlgorithm(None, self)
+
+    def _pre_delete(self) -> None:
+        if _debug:
+            BinaryOutputObjectIR._debug("_pre_delete")
+        super()._pre_delete()
+
+        # stop the intrinsic event reporting
+        self._event_algorithm.stop()
 
 
 @bacpypes_debugging
@@ -171,6 +202,7 @@ class BinaryValueObjectIR(BinaryValueObjectCmd):
 
     _debug: Callable[..., None]
     _event_algorithm: ChangeOfStateEventAlgorithm
+    _defaulted = INTRINSIC_REPORTING_DEFAULTED
     _required = (  # footnote 6
         "timeDelay",
         "notificationClass",
@@ -191,7 +223,19 @@ class BinaryValueObjectIR(BinaryValueObjectCmd):
     def __init__(self, **kwargs):
         if _debug:
             BinaryValueObjectIR._debug("__init__ ...")
+
+        # status properties the event algorithm needs
+        intrinsic_reporting_defaults(kwargs)
+
         super().__init__(**kwargs)
 
         # intrinsic event algorithm
         self._event_algorithm = ChangeOfStateEventAlgorithm(None, self)
+
+    def _pre_delete(self) -> None:
+        if _debug:
+            BinaryValueObjectIR._debug("_pre_delete")
+        super()._pre_delete()
+
+        # stop the intrinsic event reporting
+        self._event_algorithm.stop()
