@@ -83,6 +83,47 @@ async def test_exception_schedule_null_relinquishes_to_lower_priority():
     assert val_relinquished == Real(55.0)
 
 
+async def test_exception_schedule_same_priority_lowest_index_wins():
+    period = SpecialEventPeriod(
+        calendarEntry=CalendarEntry(date=Date("2026-01-05"))
+    )
+    first = SpecialEvent(
+        period=period,
+        listOfTimeValues=[
+            TimeValue(time=Time("09:00:00.00"), value=Real(99.0)),
+            TimeValue(time=Time("11:00:00.00"), value=Null(())),
+        ],
+        eventPriority=5,
+    )
+    second = SpecialEvent(
+        period=period,
+        listOfTimeValues=[
+            TimeValue(time=Time("08:00:00.00"), value=Real(55.0)),
+            TimeValue(time=Time("10:30:00.00"), value=Null(())),
+            TimeValue(time=Time("12:00:00.00"), value=Real(66.0)),
+        ],
+        eventPriority=5,
+    )
+    sched = _make_schedule(exceptionSchedule=[first, second])
+
+    # only the second one has a value, the first one is the next transition
+    value, transition = sched.eval(Date("2026-01-05"), Time("08:30:00.00"))
+    assert value == Real(55.0)
+    assert transition == Time("09:00:00.00")
+
+    # both have a value
+    value, _ = sched.eval(Date("2026-01-05"), Time("10:00:00.00"))
+    assert value == Real(99.0)
+
+    # the NULL in the second one relinquishes only its own value
+    value, _ = sched.eval(Date("2026-01-05"), Time("10:45:00.00"))
+    assert value == Real(99.0)
+
+    # the first one has been relinquished
+    value, _ = sched.eval(Date("2026-01-05"), Time("12:30:00.00"))
+    assert value == Real(66.0)
+
+
 async def test_interpret_schedule_outside_effective_period_does_not_raise():
     sched = _make_schedule(
         effectivePeriod=DateRange(

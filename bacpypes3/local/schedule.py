@@ -607,13 +607,12 @@ class ScheduleObject(_Object, _ScheduleObject):
         if not match_date_range(edate, self.effectivePeriod):
             return None
 
-        # the event priority is a list of values that are in effect for
-        # exception schedules with the special event priority, see 135.1-2013
-        # clause 7.3.2.23.10.3.8, Revision 4 Event Priority Test
-        event_priority = [None] * 16
+        # the event results are the priority, the value that is in effect and
+        # the next transition time of the special events that match the date,
+        # see 135.1-2013 clause 7.3.2.23.10.3.8, Revision 4 Event Priority Test
+        event_results = []
 
         next_day = (24, 0, 0, 0)
-        next_transition_time = [None] * 16
 
         # check the exception schedule values
         if self.exceptionSchedule:
@@ -666,9 +665,13 @@ class ScheduleObject(_Object, _ScheduleObject):
                     raise ValueError(
                         f"eventPriority out of range (1..16): {special_event.eventPriority}"
                     )
-                priority = special_event.eventPriority - 1
                 if _debug:
-                    ScheduleObject._debug("    - priority: %r", priority)
+                    ScheduleObject._debug(
+                        "    - priority: %r", special_event.eventPriority
+                    )
+
+                event_value = None
+                event_transition = None
 
                 # look for all of the possible times
                 for time_value in special_event.listOfTimeValues:
@@ -684,26 +687,30 @@ class ScheduleObject(_Object, _ScheduleObject):
                                 ScheduleObject._debug(
                                     "    - relinquish exception @ %r", tval
                                 )
-                            event_priority[priority] = None
-                            next_transition_time[priority] = None
+                            event_value = None
+                            event_transition = None
                         else:
                             if _debug:
                                 ScheduleObject._debug(
                                     "    - consider exception @ %r", tval
                                 )
-                            event_priority[priority] = time_value_value
-                            next_transition_time[priority] = next_day
+                            event_value = time_value_value
+                            event_transition = next_day
                     else:
-                        next_transition_time[priority] = tval
+                        event_transition = tval
                         break
+
+                event_results.append(
+                    (special_event.eventPriority, event_value, event_transition)
+                )
 
         # assume the next transition will be at the start of the next day
         earliest_transition = next_day
 
-        # check if any of the special events came up with something
-        for priority_value, next_transition in zip(
-            event_priority, next_transition_time
-        ):
+        # check if any of the special events came up with something, for events
+        # with the same priority the one that comes first in the array wins
+        event_results.sort(key=lambda event_result: event_result[0])
+        for _, priority_value, next_transition in event_results:
             if next_transition is not None:
                 earliest_transition = min(earliest_transition, next_transition)
             if priority_value is not None:
