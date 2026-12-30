@@ -7,10 +7,13 @@
 # What it does, in order:
 #   1. Preflight (read-only): argument shape, clean tree, on `main`,
 #      remote up-to-date, tag doesn't exist, new version > current,
-#      publish credentials in place. Any failure aborts BEFORE any
-#      mutation.
-#   2. Bump __version__ in bacpypes3/__init__.py.
-#   3. Commit that ("bump version to <version>").
+#      CHANGELOG.md has entries under `## Unreleased` and no heading for
+#      the new version yet, publish credentials in place. Any failure
+#      aborts BEFORE any mutation.
+#   2. Bump __version__ in bacpypes3/__init__.py, and in CHANGELOG.md
+#      rename `## Unreleased` to `## <version> (<today>)` with a new,
+#      empty `## Unreleased` above it.
+#   3. Commit both ("bump version to <version>").
 #   4. Create lightweight tag v<version> (matches the 13 existing
 #      tags; no annotated tags have ever been used).
 #   5. Push commit + tag to origin.
@@ -22,6 +25,7 @@
 set -euo pipefail
 
 INIT_FILE="bacpypes3/__init__.py"
+CHANGELOG="CHANGELOG.md"
 PUBLISH_SCRIPT="./release_to_pypi.sh"
 CRED_FILE="${HOME}/.uv-publish.pypi.env"
 
@@ -51,6 +55,8 @@ NEW_VERSION="$1"
 # Must be at the repo root — the paths below are all repo-relative.
 [[ -f "$INIT_FILE" ]] \
     || die "$INIT_FILE not found; run from the repo root"
+[[ -f "$CHANGELOG" ]] \
+    || die "$CHANGELOG not found; run from the repo root"
 [[ -x "$PUBLISH_SCRIPT" ]] \
     || die "$PUBLISH_SCRIPT not found or not executable"
 
@@ -106,15 +112,41 @@ if [[ "$highest" != "$NEW_VERSION" ]]; then
     die "new version $NEW_VERSION is not greater than current $current_version"
 fi
 
+# CHANGELOG.md: the release takes the `## Unreleased` section, so it
+# must be the first `##` section, appear once, and have at least one
+# entry. v0.2.2 shipped with its entries still under Unreleased because
+# nothing renamed it.
+first_section=$(grep -m1 '^## ' "$CHANGELOG" || true)
+[[ "$first_section" == "## Unreleased" ]] \
+    || die "the first section of $CHANGELOG is '$first_section', not '## Unreleased'"
+[[ $(grep -c '^## Unreleased$' "$CHANGELOG") -eq 1 ]] \
+    || die "$CHANGELOG has more than one '## Unreleased' section"
+unreleased_entries=$(awk '
+    /^## / { if (in_section) exit; if ($0 == "## Unreleased") in_section = 1; next }
+    in_section && /^- / { n++ }
+    END { print n + 0 }
+' "$CHANGELOG")
+[[ "$unreleased_entries" -gt 0 ]] \
+    || die "the '## Unreleased' section of $CHANGELOG has no entries"
+if grep -Eq "^## ${NEW_VERSION//./\\.}( |$)" "$CHANGELOG"; then
+    die "$CHANGELOG already has a section for $NEW_VERSION"
+fi
+
+RELEASE_DATE=$(date +%Y-%m-%d)
+
 echo "current version: $current_version"
 echo "new version:     $NEW_VERSION"
+echo "changelog:       $unreleased_entries entries under Unreleased become ## $NEW_VERSION ($RELEASE_DATE)"
 echo
 
 # ---------------------------------------------------------------------------
 # 2. Bump
 # ---------------------------------------------------------------------------
 
-sed -i 's/^__version__ = ".*"$/__version__ = "'"$NEW_VERSION"'"/' "$INIT_FILE"
+# `sed -i.bak` works with both GNU and BSD (macOS) sed; plain `sed -i`
+# takes the next argument as the backup suffix on BSD and fails.
+sed -i.bak 's/^__version__ = ".*"$/__version__ = "'"$NEW_VERSION"'"/' "$INIT_FILE"
+rm -f "$INIT_FILE.bak"
 
 # Verify the edit actually took. Catches a botched sed if the file
 # format ever drifts (e.g. someone changes single-quote to double, or
@@ -123,11 +155,24 @@ if ! grep -Fxq "__version__ = \"$NEW_VERSION\"" "$INIT_FILE"; then
     die "sed did not update $INIT_FILE as expected; check the file"
 fi
 
+# The Unreleased entries become the release's section, and a new, empty
+# Unreleased section goes above it for the next changes.
+awk -v heading="## $NEW_VERSION ($RELEASE_DATE)" '
+    !done && $0 == "## Unreleased" { print; print ""; print heading; done = 1; next }
+    { print }
+' "$CHANGELOG" > "$CHANGELOG.tmp"
+mv "$CHANGELOG.tmp" "$CHANGELOG"
+
+if ! grep -Fxq "## $NEW_VERSION ($RELEASE_DATE)" "$CHANGELOG" \
+    || [[ $(grep -m2 '^## ' "$CHANGELOG" | tail -1) != "## $NEW_VERSION ($RELEASE_DATE)" ]]; then
+    die "did not update $CHANGELOG as expected; check the file"
+fi
+
 # ---------------------------------------------------------------------------
 # 3-5. Commit, tag, push
 # ---------------------------------------------------------------------------
 
-git add "$INIT_FILE"
+git add "$INIT_FILE" "$CHANGELOG"
 git commit -m "bump version to $NEW_VERSION"
 git tag "v$NEW_VERSION"
 
