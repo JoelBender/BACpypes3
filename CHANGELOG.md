@@ -187,6 +187,17 @@ page.
   and it could also decode forever.
 - The RDF decoder reads an `ArrayOf(ListOf(...))`, whose elements are RDF
   lists. Before, it raised `TypeError`.
+- Reading or writing an element of a local object that isn't defined as
+  a property, like Present_Value, no longer looks for one with
+  `inspect.getattr_static()`. The elements that are properties are known
+  from the class (`_property_elements`). In a quick measurement, reading
+  Present_Value took 0.75 µs instead of 4.4 µs, and writing it 2.8 µs
+  instead of 6.5 µs.
+- The value given when a sequence or local object is made for an element
+  defined as a property with a coroutine setter goes through the setter.
+  Before, the coroutine it returned was never awaited, so the value was
+  lost and Python warned "coroutine ... was never awaited". An error from
+  the setter is raised to the caller, like one from a plain setter.
 
 ## 0.2.2 (2026-12-19)
 

@@ -7,9 +7,11 @@ Constructed Data
 from __future__ import annotations
 
 # import traceback
+import asyncio
 import copy
 import inspect
 import sys
+import threading
 from functools import partial
 from typing import Any as _Any
 from typing import Callable, Dict, FrozenSet
@@ -260,6 +262,30 @@ class SequenceMetaclass(ElementMetaclass):
         return cast(Sequence, type.__call__(new_type, *args, **kwargs))
 
 
+def _run_in_own_loop(coroutine) -> _Any:
+    """
+    Run a coroutine to completion and return its result, or raise its
+    exception.  It runs in a thread with its own event loop, so it works
+    whether or not an event loop is running in this thread, like the property
+    functions of local objects (see local/object.py).
+    """
+    outcome: Dict[str, _Any] = {}
+
+    def run() -> None:
+        try:
+            outcome["result"] = asyncio.run(coroutine)
+        except BaseException as err:
+            outcome["error"] = err
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join()
+
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("result")
+
+
 @bacpypes_debugging
 class Sequence(Element, DebugContents, metaclass=SequenceMetaclass):
     """
@@ -335,6 +361,16 @@ class Sequence(Element, DebugContents, metaclass=SequenceMetaclass):
                         f"    - {attr} casting call: %r, element: %r", value, element
                     )
                 value = element(element.cast(value))
+
+            # a property whose setter is a coroutine function returns a
+            # coroutine that setting the attribute would drop, run it
+            if attr in self._property_elements:
+                attr_property = inspect.getattr_static(self, attr)
+                if inspect.iscoroutinefunction(attr_property.fset):
+                    if _debug:
+                        Sequence._debug(f"    - {attr} has a coroutine setter")
+                    _run_in_own_loop(attr_property.fset(self, value))
+                    continue
 
             super().__setattr__(attr, value)
 

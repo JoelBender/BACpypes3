@@ -472,10 +472,11 @@ class Object(_Object):
         if _debug:
             Object._debug("__getattribute__ %r", attr)
 
-        # this might not be an @property defined attribute
-        try:
+        # only an element defined as a property needs looking up, which ones
+        # they are is known from the class (PR #246)
+        if attr in self._property_elements:
             attr_property = inspect.getattr_static(self, attr)
-        except AttributeError:
+        else:
             attr_property = None
         if _debug:
             Object._debug("    - attr_property: %r", attr_property)
@@ -529,10 +530,10 @@ class Object(_Object):
                 )
             value = element(element.cast(value))
 
-        # this might not be an @property defined attribute
-        try:
+        # only an element defined as a property needs looking up
+        if attr in self._property_elements:
             attr_property = inspect.getattr_static(self, attr)
-        except AttributeError:
+        else:
             attr_property = None
         if _debug:
             Object._debug("    - attr_property: %r", attr_property)
