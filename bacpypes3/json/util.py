@@ -622,7 +622,7 @@ def json_to_apdu(json_blob: JSONDict) -> APDU:
     # extract the type and service to find the appropriate class
     apdu_type = json_blob.pop("apduType", None)
     apdu_service = json_blob.pop("apduService", None)
-    if not apdu_type:
+    if apdu_type is None:
         raise DecodingError("apduType expected")
 
     try:
@@ -653,6 +653,7 @@ def json_to_apdu(json_blob: JSONDict) -> APDU:
         apdu = json_to_sequence(json_blob, apdu_class)
     else:
         apdu = apdu_class()
+        apdu.apduService = apdu_service
 
     for attr in PCI._debug_contents:
         attr_value = json_blob.pop(attr, None)
