@@ -1213,10 +1213,17 @@ class ExtendedList(list, ElementInterface, metaclass=ExtendedListMetaclass):  # 
                 if _debug:
                     ExtendedList._debug("    - value: %r", value)
 
+                # an element that consumed no tags isn't in the encoding, like
+                # a sequence of optional elements that are all absent, and
+                # trying again from the same tag would never end
+                consumed = len(tag_list.tagList) - len(tag_list_copy.tagList)
+                if consumed == 0:
+                    if _debug:
+                        ExtendedList._debug("    - no tags consumed")
+                    break
+
                 # delete from this list the tags that were consumed
-                del tag_list.tagList[
-                    : len(tag_list.tagList) - len(tag_list_copy.tagList)
-                ]
+                del tag_list.tagList[:consumed]
             except (AttributeError, InvalidTag):
                 break
 
@@ -1250,6 +1257,11 @@ def SequenceOf(cls: type, **kwargs: _Any) -> type:
     # no SequenceOf(SequenceOf(...)) allowed
     if cls in _sequence_of_classes:
         raise TypeError("nested sequences disallowed")
+    # no SequenceOf(ListOf(...)) allowed, like ListOf(ListOf(...)) there is no
+    # encoding that keeps the boundaries between the lists, only a
+    # BACnetARRAY of BACnetLIST has one (Clause 20.2.20)
+    if cls in _list_of_classes:
+        raise TypeError("sequences of lists disallowed")
     # no SequenceOf(ArrayOf(...)) allowed
     if cls in _array_of_classes:
         raise TypeError("sequences of arrays disallowed")
@@ -1317,7 +1329,7 @@ def ListOf(cls: type, **kwargs: _Any) -> type:
         raise TypeError("nested sequences disallowed")
     # no ListOf(ListOf(...)) allowed
     if cls in _list_of_classes:
-        raise TypeError("sequences of arrays disallowed")
+        raise TypeError("nested lists disallowed")
     # no ListOf(ArrayOf(...)) allowed
     if cls in _array_of_classes:
         raise TypeError("sequences of arrays disallowed")

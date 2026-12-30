@@ -177,6 +177,16 @@ page.
   13.14.1.1 of 135-2024**, where only the presence of Issue Confirmed
   Notifications marks a re-subscription, so a renewal with only a Lifetime
   is malformed too. It is kept for clients that renew that way.
+- Decoding a `SequenceOf()`, `ListOf()` or `ArrayOf()` stops at an element
+  that consumes no tags, like a sequence whose elements are all optional
+  and absent. Before, the element was appended again and again and the
+  decode never ended. `SequenceOf(ListOf(...))` raises `TypeError`, like
+  `ListOf(ListOf(...))` already did: a list of lists has no encoding that
+  keeps the boundaries between them, only a BACnetARRAY of BACnetLIST does
+  (Clause 20.2.20). Before, its lists were merged into one when decoding,
+  and it could also decode forever.
+- The RDF decoder reads an `ArrayOf(ListOf(...))`, whose elements are RDF
+  lists. Before, it raised `TypeError`.
 
 ## 0.2.2 (2026-12-19)
 
