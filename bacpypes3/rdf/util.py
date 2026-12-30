@@ -962,9 +962,9 @@ def any_decode(
 
 
 def value_decode(graph: Graph, value, class_: type) -> Any:
-    """Decode the node of a value, the inverse of value_encode().  Extended
-    lists are not decoded here, decoding them needs the subject and the
-    predicate, see graph_to_extendedlist()."""
+    """Decode the node of a value, the inverse of value_encode().  An extended
+    list is the head of an RDF list, like the elements of a BACnetARRAY of
+    BACnetLIST."""
     if issubclass(class_, Atomic):
         return atomic_decode(graph, value, class_)
     if issubclass(class_, DateTimePattern):
@@ -972,6 +972,8 @@ def value_decode(graph: Graph, value, class_: type) -> Any:
         return datetime_decode(graph, value, class_)
     if issubclass(class_, Sequence):
         return graph_to_sequence(graph, value, class_)
+    if issubclass(class_, ExtendedList):
+        return node_to_extendedlist(graph, value, class_)
     if issubclass(class_, AnyAtomic):
         # AnyAtomic is an Any, check it first
         return anyatomic_decode(graph, value)
@@ -1105,6 +1107,18 @@ def graph_to_extendedlist(
     if list_node is None:
         return None
 
+    return node_to_extendedlist(
+        graph, list_node, xlist_class, where=f"{subject} {predicate}"
+    )
+
+
+def node_to_extendedlist(
+    graph: Graph, list_node, xlist_class: type, where: str = ""
+) -> ExtendedList:
+    """Decode an extended list from the head of an RDF list, the inverse of
+    extendedlist_to_node().  The error for a list that doesn't end with
+    rdf:nil says where it is."""
+    head = list_node
     xlist = []
     xlist_class_subtype = xlist_class._subtype  # type: ignore[attr-defined]
 
@@ -1114,6 +1128,6 @@ def graph_to_extendedlist(
 
         list_node = graph.value(subject=list_node, predicate=RDF.rest)
         if list_node is None:
-            raise ValueError(f"unterminated list: {subject} {predicate}")
+            raise ValueError(f"unterminated list: {where or head}")
 
     return xlist_class(xlist)

@@ -19,7 +19,7 @@ from bacpypes3.basetypes import (
     PropertyValue,
     TimeValue,
 )
-from bacpypes3.constructeddata import Any, AnyAtomic, ListOf
+from bacpypes3.constructeddata import Any, AnyAtomic, ArrayOf, ListOf, Sequence
 from bacpypes3.object import ScheduleObject
 from bacpypes3.primitivedata import (
     BitString,
@@ -193,6 +193,29 @@ def test_list_of(xlist_class, values):
             assert result_value.tagList.tagList == value.tagList.tagList
         else:
             assert result_value == value
+
+
+class SequenceWithArrayOfLists(Sequence):
+    _order = ("items",)
+    items = ArrayOf(ListOf(Integer), _context=0)
+
+
+@pytest.mark.parametrize("items", [[[1, 2, 3], [], [4, 5, 6]], [], [[]], [[7]]])
+def test_array_of_list_of(items):
+    """The elements of a BACnetARRAY of BACnetLIST are RDF lists too."""
+    seq = SequenceWithArrayOfLists(items=items)
+    _, result = _round_trip(seq)
+    assert result == seq
+    assert [list(element) for element in result.items] == items
+    assert all(isinstance(element, ListOf(Integer)) for element in result.items)
+
+
+def test_unterminated_list():
+    graph = extendedlist_to_graph(ListOf(Integer)([1, 2]), NODE, BACNET["list"])
+    last = [s for s, o in graph.subject_objects(RDF.rest) if o == RDF.nil][0]
+    graph.remove((last, RDF.rest, RDF.nil))
+    with pytest.raises(ValueError, match="unterminated list"):
+        graph_to_extendedlist(graph, NODE, BACNET["list"], ListOf(Integer))
 
 
 def test_unnamed_bits():
