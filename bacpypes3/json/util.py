@@ -468,6 +468,8 @@ def extendedlist_to_json_list(
             value = atomic_encode(value)
         elif isinstance(value, Sequence):
             value = sequence_to_json(value)
+        elif isinstance(value, ExtendedList):
+            value = extendedlist_to_json_list(value)
         else:
             raise TypeError(value)
 
@@ -494,6 +496,8 @@ def json_list_to_extendedlist(
             value = atomic_decode(value, xlist_class_subtype)
         elif issubclass(xlist_class_subtype, Sequence):
             value = json_to_sequence(value, xlist_class_subtype)
+        elif issubclass(xlist_class_subtype, ExtendedList):
+            value = json_list_to_extendedlist(value, xlist_class_subtype)
         else:
             raise TypeError(xlist_class_subtype)
 
