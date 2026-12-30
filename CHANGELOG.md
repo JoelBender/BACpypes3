@@ -80,6 +80,16 @@ page.
   transition waiting for its time delay, a schedule's writes in progress,
   and the COV subscriptions to it.
 - The RDF decoder reads an unnamed bit of a bit string.
+- `Application.close()` aborts the transactions that are still running. An
+  outstanding request raises an `AbortPDU` with reason `other`. Before, the
+  retries went on after the link layers were closed, each one logging an
+  unhandled exception, and the request never finished
+  ([#257](https://github.com/JoelBender/BACpypes3/issues/257)).
+- A confirmed request ends with `tsmTimeout` after the configured number of
+  retries when the retries can't be sent. Before, a retry that raised an
+  exception or had to wait for the link layer wasn't counted, so the request
+  was retried forever
+  ([#257](https://github.com/JoelBender/BACpypes3/issues/257)).
 
 ## 0.2.2 (2026-12-19)
 
@@ -184,16 +194,6 @@ page.
   new registration right away. When a registration expires (TTL + 30
   seconds without an acknowledgement) the device keeps trying to register.
   Before, it stopped until the application called `register()` again.
-- `Application.close()` aborts the transactions that are still running. An
-  outstanding request raises an `AbortPDU` with reason `other`. Before, the
-  retries went on after the link layers were closed, each one logging an
-  unhandled exception, and the request never finished
-  ([#257](https://github.com/JoelBender/BACpypes3/issues/257)).
-- A confirmed request ends with `tsmTimeout` after the configured number of
-  retries when the retries can't be sent. Before, a retry that raised an
-  exception or had to wait for the link layer wasn't counted, so the request
-  was retried forever
-  ([#257](https://github.com/JoelBender/BACpypes3/issues/257)).
 
 ## 0.2.1 (2026-12-18)
 
