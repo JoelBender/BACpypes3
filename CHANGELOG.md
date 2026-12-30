@@ -104,15 +104,23 @@ page.
   transition waiting for its time delay, a schedule's writes in progress,
   and the COV subscriptions to it.
 - The RDF decoder reads an unnamed bit of a bit string.
-- `Application.close()` aborts the transactions that are still running. An
-  outstanding request raises an `AbortPDU` with reason `other`. Before, the
-  retries went on after the link layers were closed, each one logging an
-  unhandled exception, and the request never finished
+- `Application.close()` aborts the transactions that are still running,
+  including a retry waiting for the link layer. An outstanding request
+  raises an `AbortPDU` with reason `other`, and so does a confirmed request
+  made after `close()`, which isn't sent; an unconfirmed one isn't sent
+  either. The COV subscriptions the application made stop being refreshed,
+  and leaving a `change_of_value()` context doesn't send the unsubscribe.
+  Before, the retries went on after the link layers were closed, each one
+  logging an unhandled exception, and the request never finished; a send
+  that ended after the transaction was aborted, including a reply to a
+  client, raised `RuntimeError`
   ([#257](https://github.com/JoelBender/BACpypes3/issues/257)).
 - A confirmed request ends with `tsmTimeout` after the configured number of
-  retries when the retries can't be sent. Before, a retry that raised an
-  exception or had to wait for the link layer wasn't counted, so the request
-  was retried forever
+  retries when the retries can't be sent. A send that fails is logged as a
+  warning, and of a request's retries only the first one that fails is.
+  Before, a retry that raised an exception or had to wait for the link
+  layer wasn't counted, so the request was retried forever, and each failed
+  send logged an unhandled exception in a task
   ([#257](https://github.com/JoelBender/BACpypes3/issues/257)).
 - A COV subscription to a local Multi-state Input, Output or Value object
   works. They report a change of Present_Value or Status_Flags, like the

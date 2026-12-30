@@ -111,16 +111,7 @@ class SubscriptionContextManager:
             SubscriptionContextManager._debug("__aexit__ %r", exc_details)
 
         # cancel the refresh
-        if self.refresh_subscription_handle:
-            if _debug:
-                SubscriptionContextManager._debug("    - cancel refresh")
-            self.refresh_subscription_handle.cancel()
-
-        # a refresh that has started but not finished is abandoned
-        if self.refresh_subscription_task and not self.refresh_subscription_task.done():
-            if _debug:
-                SubscriptionContextManager._debug("    - cancel refresh task")
-            self.refresh_subscription_task.cancel()
+        self.stop_refresh()
 
         # delete the reference to this context
         del self.app._cov_contexts[(self.address, self.subscriber_process_identifier)]
@@ -128,6 +119,12 @@ class SubscriptionContextManager:
         if exc_details != (None, None, None):
             if _debug:
                 SubscriptionContextManager._debug("    - abandon context")
+            return
+
+        # a closed application sends nothing, the subscription runs out
+        if getattr(self.app, "_closed", False):
+            if _debug:
+                SubscriptionContextManager._debug("    - application closed")
             return
 
         # create a request to cancel the subscription
@@ -146,6 +143,24 @@ class SubscriptionContextManager:
                 SubscriptionContextManager._debug(
                     "    - error/reject/abort: %r", response
                 )
+
+    def stop_refresh(self) -> None:
+        """
+        Stop refreshing the subscription, Application.close() calls this too.
+        """
+        if _debug:
+            SubscriptionContextManager._debug("stop_refresh")
+
+        if self.refresh_subscription_handle:
+            if _debug:
+                SubscriptionContextManager._debug("    - cancel refresh")
+            self.refresh_subscription_handle.cancel()
+
+        # a refresh that has started but not finished is abandoned
+        if self.refresh_subscription_task and not self.refresh_subscription_task.done():
+            if _debug:
+                SubscriptionContextManager._debug("    - cancel refresh task")
+            self.refresh_subscription_task.cancel()
 
     async def refresh_subscription(self):
         """

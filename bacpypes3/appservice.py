@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 
 from typing import (
+    Any,
     Callable,
     List,
     Optional,
@@ -126,6 +127,7 @@ class SSM(DebugContents):
         self.invokeID = None  # invoke ID
         self._timer_handle = None  # no timer scheduled
         self._timer_expired_request = None  # no timer expired action scheduled
+        self._timer_expired_warned = False  # a failed timeout action was logged
 
         self.state = IDLE  # initial state
         self.segmentAPDU = None  # refers to request or response
@@ -205,13 +207,14 @@ class SSM(DebugContents):
             self._timer_handle.cancel()
             self._timer_handle = None
 
-            # cancel a pending timer expired action, unless that is what is
-            # running now: a timeout handler that changes state ends up here
-            # and must not cancel itself
-            if self._timer_expired_request:
-                loop = self._timer_expired_request.get_loop()
-                if self._timer_expired_request is not asyncio.current_task(loop):
-                    self._timer_expired_request.cancel()
+        # cancel a pending timer expired action, unless that is what is
+        # running now: a timeout handler that changes state ends up here and
+        # must not cancel itself.  It stays referenced while it runs, a retry
+        # can be waiting to send when the transaction is aborted.
+        if self._timer_expired_request:
+            loop = self._timer_expired_request.get_loop()
+            if self._timer_expired_request is not asyncio.current_task(loop):
+                self._timer_expired_request.cancel()
                 self._timer_expired_request = None
 
     def restart_timer(self, msecs: int) -> None:
@@ -227,6 +230,46 @@ class SSM(DebugContents):
         by a subclass.
         """
         raise NotImplementedError("timer_expired")
+
+    def _start_timer_expired(self, fn: Callable[[], Any]) -> None:
+        """
+        Run the timeout handler fn() in a task.  A handler that is still
+        running, a retry waiting to send, is canceled so there is only one.
+        """
+        previous = self._timer_expired_request
+        if (previous is not None) and (not previous.done()):
+            if _debug:
+                SSM._debug("    - cancel the previous timeout handler")
+            previous.cancel()
+
+        self._timer_expired_request = asyncio.ensure_future(self._timer_expired(fn))
+
+    async def _timer_expired(self, fn: Callable[[], Any]) -> None:
+        """
+        Run a timeout handler.  When its send fails, for example a retry
+        through a link layer that is down, the transaction carries on and
+        times out like any other, the first failure is logged as a warning
+        rather than as an unhandled exception in the task, and the rest are
+        debugging messages.
+        """
+        try:
+            await fn()
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            if self._timer_expired_warned:
+                if _debug:
+                    SSM._debug("    - timeout handler failed: %r", err)
+                return
+            self._timer_expired_warned = True
+            SSM._warning(
+                "%s invoke ID %r to %s: %s failed: %r",
+                self.__class__.__name__,
+                self.invokeID,
+                self.pdu_address,
+                getattr(fn, "__name__", fn),
+                err,
+            )
 
     def set_state(self, newState, msecs: int = 0) -> None:
         """
@@ -675,6 +718,14 @@ class ClientSSM(SSM):
             if _debug:
                 ClientSSM._debug("    - communication error: %r", err)
 
+            # the transaction ended while this was sending, aborted by
+            # Application.close() or completed by a reply, and the
+            # application already has its answer
+            if self.state in (COMPLETED, ABORTED):
+                if _debug:
+                    ClientSSM._debug("    - transaction already ended")
+                return
+
             # completed
             self.set_state(COMPLETED)
 
@@ -745,7 +796,7 @@ class ClientSSM(SSM):
             raise err
 
         if fn:
-            self._timer_expired_request = asyncio.ensure_future(fn())
+            self._start_timer_expired(fn)
 
     def abort(self, reason):
         """This function is called when the transaction should be aborted."""
@@ -1402,16 +1453,18 @@ class ServerSSM(SSM):
             self.initialSegment = 0
             self.actualWindowSize = 1
 
-            # send out the first segment (or the whole thing)
+            # send out the first segment (or the whole thing).  Change the
+            # state before sending: the transaction can be aborted, by
+            # Application.close() for example, while the send is waiting.
             if self.segmentCount == 1:
                 apdu.apduSeg = False
                 apdu.apduMor = False
 
-                await self.response(apdu)
                 self.set_state(COMPLETED)
+                await self.response(apdu)
             else:
-                await self.response(self.get_segment(0))
                 self.set_state(SEGMENTED_RESPONSE, self.segmentTimeout)
+                await self.response(self.get_segment(0))
 
         else:
             raise RuntimeError("invalid APDU (4)")
@@ -1443,7 +1496,7 @@ class ServerSSM(SSM):
             raise RuntimeError("invalid state")
 
         if fn:
-            self._timer_expired_request = asyncio.ensure_future(fn())
+            self._start_timer_expired(fn)
 
     def reply_timeout(self) -> int:
         """
