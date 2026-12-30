@@ -1,6 +1,7 @@
 """
 Event
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -107,10 +108,52 @@ from .fault import FaultAlgorithm, OutOfRangeFaultAlgorithm
 _debug = 0
 _log = ModuleLogger(globals())
 
+# register the local EventEnrollmentObject with the BACpypes vendor
+# information, the algorithms are not objects
+_vendor_id = 999
+
 # record numbers in a log buffer wrap from 2**32 - 1 back to 1
 _BUFFER_READY_WRAP = 4294967295
 
 #
+#
+#   Intrinsic Reporting Defaults
+#
+
+# the status properties of an object with intrinsic reporting that have the
+# same value in every newly created object, so they do not need to be in the
+# configuration of the object
+INTRINSIC_REPORTING_DEFAULTED = (
+    "eventEnable",
+    "ackedTransitions",
+    "notifyType",
+    "eventTimeStamps",
+    "eventDetectionEnable",
+)
+
+
+def intrinsic_reporting_defaults(
+    kwargs: Dict[str, _Any], notify_type: str = "alarm"
+) -> None:
+    """
+    Give the status properties of an object with intrinsic reporting that
+    were not provided the values of a newly created object: all transitions
+    enabled and acknowledged, no time stamps, and event detection enabled.
+    The event algorithms update eventTimeStamps and ackedTransitions, so
+    they must be there.
+    """
+    unspecified = TimeStamp(time=Time((255, 255, 255, 255)))
+    for attr, value in (
+        ("eventEnable", [1, 1, 1]),
+        ("ackedTransitions", [1, 1, 1]),
+        ("notifyType", notify_type),
+        ("eventTimeStamps", [unspecified, unspecified, unspecified]),
+        ("eventDetectionEnable", True),
+    ):
+        if kwargs.get(attr, None) is None:
+            kwargs[attr] = value
+
+
 #   EventAlgorithm
 #
 
@@ -420,6 +463,18 @@ class EventAlgorithm(Algorithm, DebugContents):
         # transition now please
         self.state_transition(new_state, True)
 
+    def stop(self) -> None:
+        """
+        Stop the algorithm, also cancel a transition that is waiting for the
+        time delay so it isn't reported after the object is gone.
+        """
+        if _debug:
+            EventAlgorithm._debug("stop")
+        super().stop()
+
+        if self._transition_timeout_handle:
+            self.state_transition_cancel()
+
     def state_transition_cancel(self) -> None:
         """
         This method is called to cancel a transition that has been scheduled.
@@ -630,14 +685,14 @@ class EventAlgorithm(Algorithm, DebugContents):
             # Notify Type will be ALARM or EVENT and not ACK_NOTIFICATION, so this
             # is always CHANGE_OF_RELIABILITY, Clause 13.9.1.1.7
             notification_parameters["eventType"] = EventType.changeOfReliability
-            notification_parameters[
-                "eventValues"
-            ] = self.fault_notification_parameters()
+            notification_parameters["eventValues"] = (
+                self.fault_notification_parameters()
+            )
         else:
             notification_parameters["eventType"] = self.event_type
-            notification_parameters[
-                "eventValues"
-            ] = self.event_notification_parameters()
+            notification_parameters["eventValues"] = (
+                self.event_notification_parameters()
+            )
 
         # pass these parameters to send out confirmed or unconfirmed event
         # notification requests
@@ -1229,9 +1284,7 @@ class CommandFailureEventAlgorithm(EventAlgorithm):
         super().__init__(monitoring_object, monitored_object)
 
         if monitoring_object:
-            fpr: DeviceObjectPropertyReference = (
-                monitoring_object.eventParameters.commandFailure.feedbackPropertyReference
-            )
+            fpr: DeviceObjectPropertyReference = monitoring_object.eventParameters.commandFailure.feedbackPropertyReference
 
             # resolve the fpr.objectIdentifier to point to an object
             fpr_object: Optional[Object] = None
@@ -2581,6 +2634,19 @@ class EventEnrollmentObject(Object, _EventEnrollmentObject):
                 "    - _event_algorithm: %r",
                 self._event_algorithm,
             )
+
+    def _pre_delete(self) -> None:
+        if _debug:
+            EventEnrollmentObject._debug("_pre_delete")
+        super()._pre_delete()
+
+        # stop the fault detection, if there is one
+        if self._fault_algorithm is not None:
+            self._fault_algorithm.stop()
+
+        # stop the algorithmic event reporting, if there is one
+        if self._event_algorithm is not None:
+            self._event_algorithm.stop()
 
     @property
     def reliability(self) -> Reliability:

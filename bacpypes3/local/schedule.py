@@ -5,9 +5,9 @@ from time import mktime as _mktime
 from typing import Any, Optional, Tuple
 
 from ..debugging import bacpypes_debugging, ModuleLogger
-from ..primitivedata import Atomic, Null, Unsigned, Date, DatePattern, Time
+from ..primitivedata import Atomic, Null, TagList, Unsigned, Date, DatePattern, Time
 from ..basetypes import CalendarEntry, DateRange, WeekNDay, Reliability
-from ..constructeddata import Array
+from ..constructeddata import AnyAtomic, Array
 from ..object import ScheduleObject as _ScheduleObject
 from ..vendor import get_vendor_info
 
@@ -17,7 +17,8 @@ from .object import Object as _Object
 _debug = 0
 _log = ModuleLogger(globals())
 
-_write_tasks: "set[asyncio.Future]" = set()
+# register the local ScheduleObject with the BACpypes vendor information
+_vendor_id = 999
 
 #
 #   match_date
@@ -274,21 +275,71 @@ def datetime_to_time(date: Date, time: Time) -> float:
 #
 
 
+def _atomic_value(value: Any) -> Optional[Atomic]:
+    """Return the atomic value of a schedule value given to a ScheduleObject,
+    which can be an atomic value, an AnyAtomic, or the tag list of one."""
+    if value is None:
+        return None
+    if isinstance(value, Atomic):
+        return value
+    if isinstance(value, TagList):
+        value = AnyAtomic(value)
+    if isinstance(value, AnyAtomic):
+        return value.get_value()
+    return None
+
+
+def _initial_present_value(kwargs: dict) -> Optional[Atomic]:
+    """Return an initial present value for a ScheduleObject that was not given
+    one, it must have the datatype of the schedule: the schedule default, or
+    when that is Null the first value of the weekly schedule or the exception
+    schedule that is not Null.  The schedule is interpreted when the object is
+    created so this value is soon replaced.  When there is nothing but Null
+    the schedule default is returned, None when there is no value at all."""
+    schedule_default = _atomic_value(kwargs.get("scheduleDefault", None))
+    if (schedule_default is not None) and not isinstance(schedule_default, Null):
+        return schedule_default
+
+    time_values = []
+    for daily_schedule in kwargs.get("weeklySchedule", None) or ():
+        time_values.extend(getattr(daily_schedule, "daySchedule", None) or ())
+    for special_event in kwargs.get("exceptionSchedule", None) or ():
+        time_values.extend(getattr(special_event, "listOfTimeValues", None) or ())
+    for time_value in time_values:
+        value = _atomic_value(getattr(time_value, "value", None))
+        if (value is not None) and not isinstance(value, Null):
+            return value
+
+    return schedule_default
+
+
 @bacpypes_debugging
 class ScheduleObject(_Object, _ScheduleObject):
     _interpret_schedule_handle: Optional[asyncio.Handle]
+    _write_tasks: "set[asyncio.Future]"
 
     def __init__(self, **kwargs):
         if _debug:
             ScheduleObject._debug("__init__ %r", kwargs)
 
-        # make sure present value was provided
-        if "presentValue" not in kwargs:
-            raise RuntimeError("presentValue required")
+        # the present value has the datatype of the schedule, when it is not
+        # provided, like in a configuration, take it from the schedule
+        if kwargs.get("presentValue", None) is None:
+            present_value = _initial_present_value(kwargs)
+            if present_value is None:
+                raise RuntimeError(
+                    "presentValue required, there is no schedule value to take"
+                    " its datatype from"
+                )
+            kwargs["presentValue"] = present_value
         if not isinstance(kwargs["presentValue"], Atomic):
             raise TypeError("presentValue must be an Atomic value")
 
         # continue initialization
+        # the writes to the objects in the list of object property references
+        # that are in progress, kept so they can be cancelled
+        self._write_tasks = set()
+
         super().__init__(**kwargs)
 
         # add some monitors to check the reliability if these properties change
@@ -298,18 +349,41 @@ class ScheduleObject(_Object, _ScheduleObject):
         self._property_monitors["presentValue"].append(self.present_value_changed)
         self._property_monitors["weeklySchedule"].append(self.schedule_changed)
         self._property_monitors["exceptionSchedule"].append(self.schedule_changed)
+        self._property_monitors["scheduleDefault"].append(self.schedule_changed)
+        self._property_monitors["effectivePeriod"].append(self.schedule_changed)
 
         # check it now
         ###TODO self.check_reliability()
         self.reliability = Reliability.noFaultDetected
 
+        # the schedule is interpreted when the object is part of an application
+        # and the objects it writes to are there, see _post_init()
+        self._interpret_schedule_handle = None
+
+    async def _post_init(self):
+        if _debug:
+            ScheduleObject._debug("_post_init")
+        await super()._post_init()
+
         # schedule an interpretation
-        try:
-            self._interpret_schedule_handle = asyncio.get_running_loop().call_soon(
-                self.interpret_schedule
-            )
-        except RuntimeError:
+        self._interpret_schedule_handle = asyncio.get_running_loop().call_soon(
+            self.interpret_schedule
+        )
+
+    def _pre_delete(self) -> None:
+        if _debug:
+            ScheduleObject._debug("_pre_delete")
+        super()._pre_delete()
+
+        # no more interpretations
+        if self._interpret_schedule_handle is not None:
+            self._interpret_schedule_handle.cancel()
             self._interpret_schedule_handle = None
+
+        # stop the writes that are in progress
+        for write_task in list(self._write_tasks):
+            write_task.cancel()
+        self._write_tasks.clear()
 
     def check_reliability(self, old_value=None, new_value=None):
         """
@@ -494,14 +568,14 @@ class ScheduleObject(_Object, _ScheduleObject):
                         priority=self.priorityForWriting,
                     )
                 )
-                _write_tasks.add(write_task)
+                self._write_tasks.add(write_task)
                 write_task.add_done_callback(self._write_done)
             except Exception as err:
                 if _debug:
                     ScheduleObject._debug("    - error: %r", err)
 
     def _write_done(self, write_task: asyncio.Future) -> None:
-        _write_tasks.discard(write_task)
+        self._write_tasks.discard(write_task)
         if write_task.cancelled():
             return
 
@@ -514,9 +588,10 @@ class ScheduleObject(_Object, _ScheduleObject):
 
     def schedule_changed(self, old_value, new_value):
         """
-        This function is called when the weeklySchedule or the exceptionSchedule
-        property of the local schedule object has changed, both internally by
-        this interpreter, or externally by some client using WriteProperty.
+        This function is called when the weeklySchedule, exceptionSchedule,
+        scheduleDefault or effectivePeriod property of the local schedule
+        object has changed, both internally by this interpreter, or externally
+        by some client using WriteProperty.
         """
         if _debug:
             ScheduleObject._debug(
@@ -538,6 +613,11 @@ class ScheduleObject(_Object, _ScheduleObject):
     def interpret_schedule(self):
         if _debug:
             ScheduleObject._debug("interpret_schedule(%s)", self.objectName)
+
+        # this replaces the interpretation that was already scheduled, if any
+        if self._interpret_schedule_handle:
+            self._interpret_schedule_handle.cancel()
+            self._interpret_schedule_handle = None
 
         # check for a valid configuration
         if self.reliability != Reliability.noFaultDetected:
@@ -570,20 +650,25 @@ class ScheduleObject(_Object, _ScheduleObject):
         if eval_result is None:
             if _debug:
                 ScheduleObject._debug("    - outside effectivePeriod")
-            return
-        current_value, next_transition = eval_result
-        if _debug:
-            ScheduleObject._debug(
-                "    - current_value, next_transition: %r, %r",
-                current_value,
-                next_transition,
-            )
 
-        # set the present value
-        self.presentValue = current_value
+            # leave the present value alone and check again tomorrow
+            next_transition = (24, 0, 0, 0)
+        else:
+            current_value, next_transition = eval_result
+            if _debug:
+                ScheduleObject._debug(
+                    "    - current_value, next_transition: %r, %r",
+                    current_value,
+                    next_transition,
+                )
+
+            # set the present value
+            self.presentValue = current_value
 
         # compute the time of the next transition
-        transition_time = datetime_to_time(current_date, next_transition) - datetime_to_time(current_date, current_time)
+        transition_time = datetime_to_time(
+            current_date, next_transition
+        ) - datetime_to_time(current_date, current_time)
 
         # schedule this to run
         try:
@@ -598,22 +683,24 @@ class ScheduleObject(_Object, _ScheduleObject):
         Evaluate the schedule according to the provided date and time and
         return the appropriate present value with the time of the next
         transition, or None if not in the effective
-        period.
+        period.  A schedule without an effective period is always in effect.
         """
         if _debug:
             ScheduleObject._debug("eval %r %r", edate, etime)
 
-        # verify the date falls in the effective period
-        if not match_date_range(edate, self.effectivePeriod):
+        # verify the date falls in the effective period, when there is one
+        effective_period = self.effectivePeriod
+        if (effective_period is not None) and not match_date_range(
+            edate, effective_period
+        ):
             return None
 
-        # the event priority is a list of values that are in effect for
-        # exception schedules with the special event priority, see 135.1-2013
-        # clause 7.3.2.23.10.3.8, Revision 4 Event Priority Test
-        event_priority = [None] * 16
+        # the event results are the priority, the value that is in effect and
+        # the next transition time of the special events that match the date,
+        # see 135.1-2013 clause 7.3.2.23.10.3.8, Revision 4 Event Priority Test
+        event_results = []
 
         next_day = (24, 0, 0, 0)
-        next_transition_time = [None] * 16
 
         # check the exception schedule values
         if self.exceptionSchedule:
@@ -666,9 +753,13 @@ class ScheduleObject(_Object, _ScheduleObject):
                     raise ValueError(
                         f"eventPriority out of range (1..16): {special_event.eventPriority}"
                     )
-                priority = special_event.eventPriority - 1
                 if _debug:
-                    ScheduleObject._debug("    - priority: %r", priority)
+                    ScheduleObject._debug(
+                        "    - priority: %r", special_event.eventPriority
+                    )
+
+                event_value = None
+                event_transition = None
 
                 # look for all of the possible times
                 for time_value in special_event.listOfTimeValues:
@@ -684,26 +775,30 @@ class ScheduleObject(_Object, _ScheduleObject):
                                 ScheduleObject._debug(
                                     "    - relinquish exception @ %r", tval
                                 )
-                            event_priority[priority] = None
-                            next_transition_time[priority] = None
+                            event_value = None
+                            event_transition = None
                         else:
                             if _debug:
                                 ScheduleObject._debug(
                                     "    - consider exception @ %r", tval
                                 )
-                            event_priority[priority] = time_value_value
-                            next_transition_time[priority] = next_day
+                            event_value = time_value_value
+                            event_transition = next_day
                     else:
-                        next_transition_time[priority] = tval
+                        event_transition = tval
                         break
+
+                event_results.append(
+                    (special_event.eventPriority, event_value, event_transition)
+                )
 
         # assume the next transition will be at the start of the next day
         earliest_transition = next_day
 
-        # check if any of the special events came up with something
-        for priority_value, next_transition in zip(
-            event_priority, next_transition_time
-        ):
+        # check if any of the special events came up with something, for events
+        # with the same priority the one that comes first in the array wins
+        event_results.sort(key=lambda event_result: event_result[0])
+        for _, priority_value, next_transition in event_results:
             if next_transition is not None:
                 earliest_transition = min(earliest_transition, next_transition)
             if priority_value is not None:
