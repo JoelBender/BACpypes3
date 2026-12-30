@@ -169,6 +169,14 @@ page.
   that is in effect when it starts. Before, only a change of Present_Value
   was written, so a referenced object could keep a value written by
   something else.
+- The COV server rejects a SubscribeCOV for a new subscription that has a
+  Lifetime but no Issue Confirmed Notifications, with reason
+  `missingRequiredParameter` (Clause 13.14.1.1). Before, it was accepted as
+  a subscription for unconfirmed notifications. A renewal like that is still
+  accepted and keeps its notification mode. **This differs from Clause
+  13.14.1.1 of 135-2024**, where only the presence of Issue Confirmed
+  Notifications marks a re-subscription, so a renewal with only a Lifetime
+  is malformed too. It is kept for clients that renew that way.
 
 ## 0.2.2 (2026-12-19)
 

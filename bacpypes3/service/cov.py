@@ -21,6 +21,7 @@ from ..pdu import Address
 from ..errors import (
     DecodingError,
     ExecutionError,
+    MissingRequiredParameter,
     ServicesError,
 )
 from ..primitivedata import Unsigned, ObjectIdentifier
@@ -617,6 +618,18 @@ class ChangeOfValueServices:
         confirmed = apdu.issueConfirmedNotifications
         lifetime = apdu.lifetime
 
+        # a Lifetime requires Issue Confirmed Notifications, Clause 13.14.1.1,
+        # a new subscription without it is rejected and a renewal keeps the
+        # notification mode it has.
+        #
+        # NOTE: accepting the renewal differs from Clause 13.14.1.1 of
+        # 135-2024, which says that Issue Confirmed Notifications "if present,
+        # shall indicate a subscription or re-subscription is to occur", so a
+        # request with only a Lifetime is not a re-subscription either.  It is
+        # accepted on purpose to stay compatible with clients that renew this
+        # way (see PR #209); 135.1-2011 has no test for it either way.
+        missing_confirmed = (lifetime is not None) and (confirmed is None)
+
         # request is to cancel the subscription
         cancel_subscription = (confirmed is None) and (lifetime is None)
 
@@ -643,6 +656,10 @@ class ChangeOfValueServices:
 
         # if there isn't one, make one and associate it with the object
         if not cov_detection:
+            # without one there are no subscriptions to renew
+            if missing_confirmed:
+                raise MissingRequiredParameter("issueConfirmedNotifications")
+
             # look for an associated class and if it's not there it's not supported
             criteria_class = getattr(obj, "_cov_criteria", None)
             if _debug:
@@ -696,6 +713,8 @@ class ChangeOfValueServices:
                     ChangeOfValueServices._debug(
                         "    - cancel a subscription that doesn't exist"
                     )
+            elif missing_confirmed:
+                raise MissingRequiredParameter("issueConfirmedNotifications")
             else:
                 if _debug:
                     ChangeOfValueServices._debug("    - create a subscription")
