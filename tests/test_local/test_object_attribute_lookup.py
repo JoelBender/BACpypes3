@@ -90,10 +90,7 @@ class AsyncValue(AnalogValueObject):
 def test_property_present_value(cls, factor):
     assert "presentValue" in cls._property_elements
 
-    # set after the object is made, Sequence.__init__ doesn't await a
-    # coroutine setter
-    obj = cls(objectIdentifier="analog-value,1", objectName="av")
-    obj._value = 1.0
+    obj = analog_value(cls)
     assert obj.presentValue == 1.0 * factor
 
     obj.presentValue = Real(5.0)

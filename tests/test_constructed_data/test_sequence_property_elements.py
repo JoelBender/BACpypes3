@@ -8,9 +8,13 @@ finds them once for each class instead of Sequence.__init__ checking each
 unset element of each instance (#179).
 """
 
+import gc
 import inspect
 import importlib
 import pkgutil
+import warnings
+
+import pytest
 
 import bacpypes3
 from bacpypes3.basetypes import PropertyIdentifier
@@ -89,3 +93,50 @@ def test_same_as_instance_check():
             if isinstance(inspect.getattr_static(instance, attr, None), property)
         }
         assert cls._property_elements == instance_check, cls
+
+
+class AsyncReading(Reading):
+    """The value is a property with a coroutine setter."""
+
+    @property
+    def value(self) -> Real:
+        return self._value
+
+    @value.setter
+    async def value(self, value) -> None:
+        if value < 0:
+            raise ValueError("negative")
+        self._value = Real(value)
+
+
+def _make_async_reading(**kwargs):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        reading = AsyncReading(**kwargs)
+        gc.collect()
+    assert [w for w in caught if "never awaited" in str(w.message)] == []
+    return reading
+
+
+def test_coroutine_setter_initial_value():
+    """The value given when the sequence is made goes through the setter."""
+    reading = _make_async_reading(count=1, value=2.5)
+    assert reading.value == 2.5
+    assert "value" not in vars(reading)
+
+
+async def test_coroutine_setter_in_running_loop():
+    reading = _make_async_reading(count=1, value=4.0)
+    assert reading.value == 4.0
+
+
+def test_coroutine_setter_error():
+    """An error from the setter reaches the caller, like a plain setter's."""
+    with pytest.raises(ValueError, match="negative"):
+        AsyncReading(count=1, value=-1.0)
+
+
+def test_coroutine_setter_not_given():
+    """No value, the setter isn't called."""
+    reading = _make_async_reading(count=1)
+    assert "_value" not in vars(reading)

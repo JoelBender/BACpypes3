@@ -193,6 +193,11 @@ page.
   from the class (`_property_elements`). In a quick measurement, reading
   Present_Value took 0.75 µs instead of 4.4 µs, and writing it 2.8 µs
   instead of 6.5 µs.
+- The value given when a sequence or local object is made for an element
+  defined as a property with a coroutine setter goes through the setter.
+  Before, the coroutine it returned was never awaited, so the value was
+  lost and Python warned "coroutine ... was never awaited". An error from
+  the setter is raised to the caller, like one from a plain setter.
 
 ## 0.2.2 (2026-12-19)
 
