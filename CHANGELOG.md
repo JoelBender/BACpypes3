@@ -102,6 +102,38 @@ page.
   exception or had to wait for the link layer wasn't counted, so the request
   was retried forever
   ([#257](https://github.com/JoelBender/BACpypes3/issues/257)).
+- A COV subscription to a local Multi-state Input, Output or Value object
+  works. They report a change of Present_Value or Status_Flags, like the
+  binary objects; before, they used the COV increment criteria and every
+  SubscribeCOV raised `AttributeError`. A local analog object without a
+  COV_Increment reports every change; before, a subscription was accepted
+  and then every write to its Present_Value raised `TypeError`. A
+  SubscribeCOV without a Lifetime is indefinite; before, a new
+  subscription raised `TypeError` ([#250](https://github.com/JoelBender/BACpypes3/pull/250)).
+- A local Schedule outside its Effective_Period keeps its Present_Value
+  and checks again at the start of the next day. Before, it stopped and
+  didn't start until the application was restarted, so a schedule created
+  before its period, or one with a yearly period that ended, never ran.
+  Writing Effective_Period or Schedule_Default interprets the schedule
+  again, and a change no longer adds a timer to the ones already running
+  ([#251](https://github.com/JoelBender/BACpypes3/pull/251)).
+- Of special events in a local Schedule's Exception_Schedule with the same
+  Event_Priority, the one with the lower array index takes precedence
+  (Clause 12.24.8). Before, the last one did, a Null in one of them
+  relinquished the value of the other, and the next transition of the
+  first one could be missed ([#252](https://github.com/JoelBender/BACpypes3/pull/252)).
+- `ArrayOf(ListOf(...))` works. Plain lists and tuples are cast to the list
+  type, and an array encoded as a whole puts each list in context tag [0]
+  (Clause 20.2.20); an element read by its index is a plain list. Before,
+  the elements weren't cast, the boundaries between the lists were lost
+  when encoding, and decoding a correctly framed array never returned
+  ([#31](https://github.com/JoelBender/BACpypes3/issues/31), [#253](https://github.com/JoelBender/BACpypes3/pull/253)).
+- `json_to_sequence()` decodes a tag list that starts with an application
+  tag, like the values in a Weekly_Schedule or Exception_Schedule written
+  by `sequence_to_json()`. Before, it raised `UnboundLocalError` ([#255](https://github.com/JoelBender/BACpypes3/pull/255)).
+- `json_to_apdu()` decodes confirmed requests, which it rejected with
+  "apduType expected" because their type is 0, and a SimpleAck keeps its
+  service, so it can be encoded again ([#256](https://github.com/JoelBender/BACpypes3/pull/256)).
 
 ## 0.2.2 (2026-12-19)
 
