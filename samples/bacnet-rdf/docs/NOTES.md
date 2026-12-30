@@ -207,6 +207,11 @@ Details of the 0.1.0 encoding:
 - **Dates and times (#193).** `local-date` is `"YYYY-MM-DD D"`, where D is the
   day of week (1 = Monday), for example `"1970-02-23 1"`. `local-time` is
   `"HH:MM:SS.hh"`, for example `"18:37:29.85"`. `DateTime` stays `xsd:dateTime`.
+  Later builds follow Addendum 135-2024ct (YY.1.11 - YY.1.14) instead: a
+  complete Date is `"1970-02-23"^^xsd:date`, a Time without hundredths is
+  `"18:37:29"^^xsd:time`, and a value with unspecified fields or hundredths
+  is a typed pattern string, `"*-12-25 *"^^bacnet:datePattern` or
+  `"18:37:29.85"^^bacnet:timePattern`. The untyped strings still decode.
 - **Device instance.** `device-instance` is typed `xsd:nonNegativeInteger`.
 
 The scripts still work with older builds. `bacnet_site_scan.py` takes the

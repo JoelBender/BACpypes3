@@ -154,7 +154,7 @@ class TestAnyValues(unittest.TestCase):
         obj.presentValue = AnyAtomic(Date("2026-11-04"))
         no_python_repr(g)
         value = g.value(obj._object_iri, BACNET["present-value"])
-        assert value == Literal("2026-11-04 3")
+        assert value == Literal("2026-11-04", datatype=namespace.XSD.date)
 
     def test_datetime_same_inside_and_outside_sequence(self):
         g, obj = object_proxy()

@@ -15,7 +15,11 @@ xsd:time values. BACpypes3 #193 (aligned with csml2rdf bacnet.ttl) writes:
   BitstringValueObject, ...)
 * object-identifier as a plain "type,instance" string ("analog-input,0")
 * dates and times as strings that match the csml2rdf patterns
-  ("1970-02-23 1", "18:37:29.85", "*:*:*.*")
+  ("1970-02-23 1", "18:37:29.85", "*:*:*.*"); later builds follow Addendum
+  135-2024ct instead, xsd:date and xsd:time for complete values and typed
+  bacnet:datePattern / bacnet:timePattern strings for values with
+  unspecified fields (or hundredths), and this script writes whichever form
+  the installed encoders use
 * device-instance as an xsd:nonNegativeInteger, the encoding used in
   bacpypes3 0.1.0 (unsigned_encode)
 
@@ -29,6 +33,7 @@ bench graph does not contain those terms.
     python upgrade_ttl_2024.py                       # site_scan.ttl in place
     python upgrade_ttl_2024.py --ttl old.ttl --out new.ttl
 """
+
 from __future__ import annotations
 
 import argparse
@@ -57,12 +62,12 @@ def rename(term):
     if isinstance(term, URIRef):
         text = str(term)
         if text.startswith(LEGACY) and not text.startswith(NEW):
-            return URIRef(NEW + text[len(LEGACY):])
+            return URIRef(NEW + text[len(LEGACY) :])
         return term
     if isinstance(term, Literal) and term.datatype is not None:
         text = str(term.datatype)
         if text.startswith(LEGACY) and not text.startswith(NEW):
-            return Literal(str(term), datatype=URIRef(NEW + text[len(LEGACY):]))
+            return Literal(str(term), datatype=URIRef(NEW + text[len(LEGACY) :]))
     return term
 
 
@@ -77,7 +82,8 @@ def reencode(g: Graph, term):
     if term.datatype == XSD.time:
         value = term.value
         return time_encode(
-            g, Time((value.hour, value.minute, value.second, value.microsecond // 10000))
+            g,
+            Time((value.hour, value.minute, value.second, value.microsecond // 10000)),
         )
     if term.datatype in (BACNET.datePattern, BACNET.timePattern):
         cls = Date if term.datatype == BACNET.datePattern else Time
@@ -128,7 +134,9 @@ def upgrade(old: Graph) -> tuple[Graph, dict]:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--ttl", type=Path, default=HERE / "site_scan.ttl")
-    parser.add_argument("--out", type=Path, default=None, help="default: overwrite --ttl")
+    parser.add_argument(
+        "--out", type=Path, default=None, help="default: overwrite --ttl"
+    )
     args = parser.parse_args(argv)
 
     old = Graph().parse(str(args.ttl), format="turtle")

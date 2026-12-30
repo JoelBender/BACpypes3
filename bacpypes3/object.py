@@ -420,6 +420,17 @@ class Object(Sequence, metaclass=ObjectMetaclass):
 
         super().__init__(**kwargs)
 
+    def _pre_delete(self) -> None:
+        """
+        This function is called by the application when the object is being
+        deleted, or when it was made for an application that could not be
+        built, before the reference to the application is removed.  Objects
+        that have timers, tasks, or other resources should extend this to
+        release them and call super()._pre_delete().
+        """
+        if _debug:
+            Object._debug("_pre_delete")
+
     @classmethod
     def get_property_type(cls, attr: Union[int, str, PropertyIdentifier]) -> _Any:
         """Given a property identifier, return its type, its associated class."""

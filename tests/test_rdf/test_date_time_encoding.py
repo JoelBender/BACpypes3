@@ -5,7 +5,9 @@
 Test RDF Date, Time, WeekNDay and ObjectIdentifier Encoding
 -----------------------------------------------------------
 
-The values are strings matching the csml2rdf bacnet.ttl shapes.
+Dates and times follow Addendum 135-2024ct (YY.1.11 - YY.1.14), xsd:date
+and xsd:time, or bacnet:datePattern and bacnet:timePattern strings matching
+the csml2rdf bacnet.ttl shapes when there are unspecified fields.
 """
 
 import re
@@ -62,10 +64,12 @@ WEEKNDAY_RE = re.compile(r"^([1-9][0-9]*|[*]),([1-9][0-9]*|[*]),([1-9][0-9]*|[*]
 
 def test_local_date():
     literal = date_encode(Graph(), Date("2026-11-10"))
-    assert literal == Literal("2026-11-10 2")
-    assert literal.datatype is None
+    assert literal == Literal("2026-11-10", datatype=XSD.date)
     assert LOCAL_DATE_RE.match(str(literal))
     assert date_decode(Graph(), literal) == Date("2026-11-10")
+
+    # the csml2rdf string form still decodes
+    assert date_decode(Graph(), Literal("2026-11-10 2")) == Date("2026-11-10")
 
 
 @pytest.mark.parametrize(
@@ -88,10 +92,18 @@ def test_date_without_day_of_week():
 
 
 def test_local_time():
+    literal = time_encode(Graph(), Time("1:02:03"))
+    assert literal == Literal("01:02:03", datatype=XSD.time)
+    assert time_decode(Graph(), literal) == Time("1:02:03")
+
+    # xsd:time does not have hundredths, the time is a pattern (YY.1.12)
     literal = time_encode(Graph(), Time("1:02:03.40"))
-    assert literal == Literal("01:02:03.40")
+    assert literal == Literal("01:02:03.40", datatype=BACNET.timePattern)
     assert LOCAL_TIME_RE.match(str(literal))
     assert time_decode(Graph(), literal) == Time("1:02:03.40")
+
+    # the csml2rdf string form still decodes
+    assert time_decode(Graph(), Literal("01:02:03.40")) == Time("1:02:03.40")
 
 
 def test_time_pattern():
@@ -134,7 +146,8 @@ def test_object_identifier_pattern():
 
 
 #
-#   Patterns are always typed, Date, Time and DateTime are not, and the
+#   Patterns are always typed, Date, Time and DateTime are xsd:date,
+#   xsd:time and xsd:dateTime unless they have unspecified fields, and the
 #   decoders accept any of the forms for either one
 #
 
@@ -158,8 +171,11 @@ def test_date_pattern_typed(value, expected):
     assert type(result) is DatePattern
     assert result == value
 
-    # the same value as a Date is not typed
-    assert date_encode(Graph(), Date(value)).datatype is None
+    # the same value as a Date is a pattern when it has unspecified fields
+    date = Date(value)
+    assert date_encode(Graph(), date).datatype == (
+        BACNET.datePattern if date.is_special else XSD.date
+    )
 
 
 @pytest.mark.parametrize(
@@ -199,7 +215,7 @@ def test_time_pattern_typed():
             result = time_decode(Graph(), literal, class_)
             assert type(result) is class_
 
-    assert time_encode(Graph(), Time("12:*")).datatype is None
+    assert time_encode(Graph(), Time("12:*")).datatype == BACNET.timePattern
 
 
 def test_datetime_pattern_typed():
