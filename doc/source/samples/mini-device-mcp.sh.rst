@@ -42,7 +42,9 @@ minimal, working example of that wire protocol:
    back as a ``text/event-stream`` payload (``event: message\ndata:
    <json>\n\n``). The script strips the SSE framing before printing.
 5. **``tools/call``.** Invokes a tool by name; the tool's typed return is
-   at ``result.structuredContent.result`` in the reply.
+   ``result.structuredContent`` in the reply for a tool that returns an
+   object, and ``result.structuredContent.result`` for one that returns a
+   list.
 
 See :ref:`bacpypes3.mcp` for the full tool list and the Python client
 patterns.

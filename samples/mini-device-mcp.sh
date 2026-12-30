@@ -198,7 +198,8 @@ list_tools() {
 # ---------------------------------------------------------------------------
 # 4. call_tool NAME ARGUMENTS_JSON — invoke a tool by name.
 #    ARGUMENTS_JSON is a JSON object (use '{}' for no arguments). The tool's
-#    structured return is at result.structuredContent.result in the reply.
+#    structured return is result.structuredContent in the reply, or its
+#    "result" member for a tool that returns a list.
 # ---------------------------------------------------------------------------
 call_tool() {
     local name="$1"

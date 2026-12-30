@@ -24,7 +24,7 @@ Installation
 You should have:
 
 * a development workstation running some flavor of Linux, Windows, or MacOS,
-  complete with the latest version of Python (>= 3.8)
+  complete with the latest version of Python (>= 3.10)
   and `setup tools <https://pypi.python.org/pypi/setuptools#unix-based-systems-including-mac-os-x>`_
   and `pip <https://pypi.org/project/pip/>`_.  It is also recommended that
   you use the builtin `venv <https://docs.python.org/3/library/venv.html>`_, or
