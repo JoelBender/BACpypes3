@@ -17,10 +17,10 @@ reads each device's facts and objects, and writes:
 Every run overwrites the last scan. Pass --stamp to keep a timestamped copy instead.
 Reads only (Who-Is, Who-Is-Router-To-Network, ReadProperty, ReadPropertyMultiple).
 It never writes to a device. Defaults stay conservative: one device and one
-object at a time, with a 10s property-read timeout. See README.md for
+object at a time, with a 10s property-read timeout. See docs/NOTES.md for
 --device-concurrency, --object-concurrency, --timeout, --rpm-chunk, and --pace.
 
-Quick start (see README.md for installing bacpypes3 with the RDF fixes):
+Quick start (see docs/NOTES.md for installing bacpypes3 with the RDF fixes):
   python bacnet_site_scan.py --check-fix
   python bacnet_site_scan.py --address 192.168.1.50/24 --discover-only
   python bacnet_site_scan.py --address 192.168.1.50/24
@@ -640,12 +640,12 @@ async def main() -> int:
     any_fixed = anyvalue_fix_present()
     log(f"bacpypes3 {bacpypes3.__version__} from {bacpypes3.__file__}")
     log("RDF fix present (#181)" if fixed else
-        "RDF fix NOT present: priority arrays become Python text and set status flags break the Turtle. See README.")
+        "RDF fix NOT present: priority arrays become Python text and set status flags break the Turtle. See Install in docs/NOTES.md.")
     log("RDF any-value fix present (#183)" if any_fixed else
-        "RDF any-value fix NOT present: schedule-default / relinquish-default become Python text. See README.")
+        "RDF any-value fix NOT present: schedule-default / relinquish-default become Python text. See Install in docs/NOTES.md.")
     chain = class_chain_present()
     log(f"RDF namespace {BACNET}; csml2rdf class chain + value shapes (#193) "
-        + ("present" if chain else "not present (optional, see NOTES.md)"))
+        + ("present" if chain else "not present (optional, see docs/NOTES.md)"))
     if args.check_fix:
         print(f"RDF fix {'present' if fixed else 'NOT present'}; any-value fix {'present' if any_fixed else 'NOT present'}; "
               f"#193 class chain {'present' if chain else 'not present (optional)'}")

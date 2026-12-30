@@ -40,16 +40,21 @@ triple.
 
 ## What is SHACL
 
-SHACL is a language for describing what a graph should look like. A shape names
-a target (for example, every node of type `bacnet:Object`) and constraints on
-its properties. A SHACL engine compares a data graph to a shapes graph and
-returns a validation report: whether the data conforms, and which nodes failed
-which constraints. That is useful for a BACnet-derived graph because missing or
-blank names, descriptions, and units are easy to miss in a CSV, but can be
-checked the same way on every scan.
+SHACL validates an RDF **data graph** (your scan) against a **shapes graph**
+(your rules). A **node shape** picks target nodes (for example every
+`bacnet:Object`) and attaches **property shapes** with **constraints** such as
+`sh:minCount`, `sh:pattern`, or a SPARQL constraint. The engine emits a **validation
+report** listing focus nodes, result paths, and messages.
 
-The default shapes in `object_basics.ttl` require a non-blank `object-name` and
-`description` on every object, and `units` on analog objects. Excerpt:
+That fits BACnet scans well: missing descriptions and blank `object-name` strings
+are easy to skim past in a spreadsheet but expensive in operations. The default
+shapes in `object_basics.ttl` require a non-blank `object-name` and
+`description` on every object, and `units` on analog objects.
+
+**Beginner walkthrough** (node shapes, targets, missing versus blank, reading
+reports, fixing data): `docs/shacl-walkthrough.md`.
+
+**Quick example** from `object_basics.ttl`:
 
 ```turtle
 @prefix bacnet: <http://data.ashrae.org/bacnet/2024#> .
@@ -66,42 +71,40 @@ bacnet:ObjectShape
     ] .
 ```
 
-Validate a saved scan with:
+Validate the checked-in sample (no BACnet traffic):
 
 ```bash
-python completeness_report.py --shacl
+python completeness_report.py          # rdflib/SPARQL, no SHACL package
+python completeness_report.py --shacl  # pyshifty if installed, else pyshacl
 python sparql_demos.py --shacl
 ```
 
-Both use pyshacl, or pyshifty if that package is installed. Against the
-checked-in sample graph, `python completeness_report.py --shacl` does not
-conform: 48 focus nodes failed, all on `bacnet:description` (2 missing, 46
-blank). A trimmed excerpt, with device identifiers replaced:
+Against `site_scan.ttl`, `python completeness_report.py --shacl` reports
+non-conformance: 48 focus nodes failed on `bacnet:description` (2 missing, 46
+blank). Trimmed lines from that report:
 
 ```
 SHACL engine: pyshacl
 SHACL conforms: False
 SHACL focus nodes with violations: 48
-Validation Report
-Conforms: False
-Results (48):
-Constraint Violation in MinCountConstraintComponent (http://www.w3.org/ns/shacl#MinCountConstraintComponent):
-	Severity: sh:Violation
-	Focus Node: <bacnet://2000/device,2000>
-	Result Path: bacnet:description
-	Message: description is missing or blank
-Constraint Violation in PatternConstraintComponent (http://www.w3.org/ns/shacl#PatternConstraintComponent):
-	Severity: sh:Violation
-	Focus Node: <bacnet://1000/analog-value,1>
-	Value Node: Literal("")
-	Result Path: bacnet:description
-	Message: description is missing or blank
 ...
+Focus Node: <bacnet://54545/device,54545>
+Result Path: bacnet:description
+Message: description is missing or blank
+...
+Focus Node: <bacnet://5007/analog-value,10007>
+Value Node: Literal("")
+Result Path: bacnet:description
 ```
 
-Non-conformance is common on a real site. Add `--strict` with `--shacl` if you
-want a non-zero exit for CI. The default completeness report uses rdflib and
-SPARQL only, and does not need a SHACL library.
+- **Missing**: no triple for the property (the device did not return it). In
+  SHACL this fails `sh:minCount`, reported as `MinCountConstraintComponent`.
+- **Blank**: a triple whose value is an empty string. In SHACL this fails
+  `sh:pattern`, reported as `PatternConstraintComponent`.
+
+Non-conformance is normal on a real site. Use `--strict` with `--shacl` for CI.
+The completeness CSV (`site_scan_completeness.csv`) mirrors the same checks in
+columns `DescriptionStatus`, `Failed`, and `RowStatus`.
 
 ## From a supervisory controller to a graph
 
@@ -130,10 +133,14 @@ reach it are first-class nodes in the sample's `scan:` namespace.
 
 ## Notes for agents
 
-Two files in `docs/` are written for people and agents that query this graph:
-`docs/priority-array.md` explains how the priority array works and how it
-appears here, and `docs/text-to-sparql.md` walks from a question to a SPARQL
-query to a live BACpypes3 read, using the identifiers the graph records.
+Files in `docs/` for people and agents working with this graph:
+
+| Doc | Purpose |
+|---|---|
+| `docs/shacl-walkthrough.md` | SHACL shapes, validation reports, completeness |
+| `docs/priority-array.md` | BACnet priority array and how it appears in Turtle |
+| `docs/text-to-sparql.md` | Question → SPARQL → live BACpypes3 read |
+| `docs/NOTES.md` | Install, commands, encoding reference |
 
 ## Install and run
 
@@ -154,6 +161,10 @@ python sparql_demos.py
 python sparql_demos.py --shacl
 ```
 
+Windows (PowerShell): use `py -3 -m venv env`, `env\Scripts\pip install ...`, and
+`env\Scripts\python` with the same script names. Full install steps are in
+`docs/NOTES.md`.
+
 `--discover-only` lists devices and routers and writes nothing. Output files,
 command options, and upgrading an older Turtle file are documented in
 `docs/NOTES.md`.
@@ -168,4 +179,5 @@ command options, and upgrading an older Turtle file are documented in
 - pySHACL: https://github.com/RDFLib/pySHACL
 - csml2rdf, the BACnet RDF data model (`bacnet.ttl`): https://github.com/JoelBender/csml2rdf
 - BACpypes3 documentation: https://bacpypes3.readthedocs.io/
-- Command options and encoding notes for this sample: `docs/NOTES.md`
+- SHACL walkthrough for this sample: `docs/shacl-walkthrough.md`
+- Command options and encoding notes: `docs/NOTES.md`
