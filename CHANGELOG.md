@@ -27,8 +27,10 @@ page.
 
 - **Local objects start when they are added to an application.** Creating
   a local object no longer starts its `_post_init()`. `add_object()` starts
-  it, or `startup()` does for an object added before the event loop was
-  running, so an object that is never added starts nothing. A local
+  it, so an object that is never added starts nothing. An object added
+  before the event loop was running starts with the first of `ready()`,
+  `startup()` or an `add_object()` in the loop, and doesn't wait for the
+  link layers, so it starts even when `ready()` raises an `OSError`. A local
   Schedule is interpreted once, by its `_post_init()` after all the objects
   are added, rather than by `add_object()` and again at construction.
 
@@ -148,6 +150,11 @@ page.
   reported as the TLS alert again, for example `TLSV1_ALERT_UNKNOWN_CA`.
   websockets 17 renamed the attribute the alert was read from, so the
   connection failed with `InvalidMessage` instead.
+- `from_json()` and `from_rdflib()` choose `BinaryValueObjectIR` for a
+  commandable Binary Value with the intrinsic reporting configuration.
+  It required Feedback_Value, which a Binary Value doesn't have, rather
+  than Alarm_Value, so such an object got `BinaryValueObjectCmd` and never
+  reported its alarms.
 
 ## 0.2.2 (2026-12-19)
 

@@ -10,6 +10,7 @@ fault detection AnalogValueObjectFD needs fault limits.  The properties of
 an object pick the variant so it has the correct behavior.
 """
 
+import asyncio
 import logging
 
 import pytest
@@ -19,14 +20,22 @@ pytest.importorskip("rdflib")
 from rdflib import Graph, URIRef  # noqa: E402
 
 from bacpypes3.app import Application, _select_local_object_class  # noqa: E402
-from bacpypes3.basetypes import LimitEnable, NotifyType, PriorityValue  # noqa: E402
+from bacpypes3.basetypes import (  # noqa: E402
+    BinaryPV,
+    EventState,
+    LimitEnable,
+    NotifyType,
+    PriorityValue,
+)
 from bacpypes3.json import sequence_to_json  # noqa: E402
 from bacpypes3.local import analog, binary  # noqa: E402
 from bacpypes3.local.device import DeviceObject  # noqa: E402
 from bacpypes3.object import (  # noqa: E402
     AnalogInputObject,
     AnalogValueObject,
+    BinaryInputObject,
     BinaryValueObject,
+    NotificationClassObject,
 )
 from bacpypes3.primitivedata import Null, ObjectIdentifier, ObjectType, Real  # noqa: E402
 from bacpypes3.rdf.core import BACNET  # noqa: E402
@@ -57,6 +66,20 @@ def _intrinsic_reporting():
         lowLimit=10.0,
         deadband=1.0,
         limitEnable=LimitEnable([1, 1]),
+    )
+
+
+def _change_of_state():
+    # the binary objects alarm on a value rather than on limits
+    return dict(notificationClass=1, timeDelay=0, alarmValue="active")
+
+
+def _bv(**kwargs):
+    return BinaryValueObject(
+        objectIdentifier="binary-value,1",
+        objectName="BV-1",
+        presentValue="inactive",
+        **kwargs,
     )
 
 
@@ -136,6 +159,24 @@ def _get(app, object_identifier):
             ),
             binary.BinaryValueObjectCmd,
         ),
+        (
+            _bv(
+                priorityArray=_priority_array(),
+                relinquishDefault="inactive",
+                **_change_of_state(),
+            ),
+            binary.BinaryValueObjectIR,
+        ),
+        (
+            BinaryInputObject(
+                objectIdentifier="binary-input,1",
+                objectName="BI-1",
+                presentValue="inactive",
+                polarity="normal",
+                **_change_of_state(),
+            ),
+            binary.BinaryInputObjectIR,
+        ),
     ],
 )
 async def test_variant(build, obj, expected):
@@ -178,6 +219,50 @@ async def test_intrinsic_reporting_defaults(build):
         assert len(av.eventTimeStamps) == 3
         assert av.notifyType == NotifyType.alarm
         assert av.eventDetectionEnable
+    finally:
+        app.close()
+
+
+@BUILDERS
+async def test_binary_value_intrinsic_reporting(build):
+    """A commandable Binary Value with an Alarm_Value and a notification
+    class is the intrinsic reporting variant, and it goes to OFFNORMAL when
+    it takes the alarm value."""
+    obj = _bv(
+        statusFlags=[0, 0, 0, 0],
+        eventState="normal",
+        outOfService=False,
+        priorityArray=_priority_array(),
+        relinquishDefault="inactive",
+        **_change_of_state(),
+    )
+    notification_class = NotificationClassObject(
+        objectIdentifier="notification-class,1",
+        objectName="NC-1",
+        notificationClass=1,
+        priority=[10, 20, 30],
+        ackRequired=[0, 0, 0],
+        recipientList=[],
+    )
+    app = build([_device(), notification_class, obj])
+    try:
+        bv = _get(app, "binary-value,1")
+        assert type(bv) is binary.BinaryValueObjectIR
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        notifications = []
+
+        async def send_notifications(notification_parameters):
+            notifications.append(notification_parameters)
+
+        bv._event_algorithm.send_notifications = send_notifications
+
+        await bv.write_property("presentValue", BinaryPV("active"), priority=8)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert bv.eventState == EventState.offnormal
+        assert len(notifications) == 1
     finally:
         app.close()
 

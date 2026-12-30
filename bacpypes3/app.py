@@ -472,7 +472,7 @@ class Application(
         self._startup_task = None
 
         # objects added before the event loop was running, their _post_init()
-        # is started by startup()
+        # is started by ready(), startup() or an add_object() in the loop
         self._deferred_post_init: List[_Any] = []
 
         # use the provided cache or make a default one
@@ -2060,7 +2060,8 @@ class Application(
         Start the _post_init() of a local object in a task when the object has
         been added to the application, the task runs after the objects added
         with it are there to be referenced.  When the event loop isn't running
-        yet it is started by startup().
+        yet it is started by the first of ready(), startup() or an
+        add_object() with the loop running, see _start_deferred_post_init().
         """
         post_init = getattr(obj, "_post_init", None)
         if post_init is None:
@@ -2074,7 +2075,30 @@ class Application(
             self._deferred_post_init.append(obj)
             return
 
+        # the objects added before the loop was running start first
+        self._start_deferred_post_init()
+
         obj._post_init_task = loop.create_task(post_init())
+
+    def _start_deferred_post_init(self) -> None:
+        """
+        Start the _post_init() of the objects added before the event loop was
+        running that are still part of the application.  They don't depend
+        on the link layers, so they start even when ready() raises an OSError,
+        and without startup(), which an application built by hand might not
+        call.  There must be a running event loop.
+        """
+        if not self._deferred_post_init:
+            return
+        if _debug:
+            Application._debug(
+                "_start_deferred_post_init %d", len(self._deferred_post_init)
+            )
+
+        deferred, self._deferred_post_init = self._deferred_post_init, []
+        for obj in deferred:
+            if self.objectIdentifier.get(obj.objectIdentifier, None) is obj:
+                self._start_post_init(obj)
 
     def _schedule_startup(self) -> None:
         """
@@ -2116,12 +2140,8 @@ class Application(
         if _debug:
             Application._debug("startup")
 
-        # objects added before the event loop was running, those that are
-        # still part of the application
-        deferred, self._deferred_post_init = self._deferred_post_init, []
-        for obj in deferred:
-            if self.objectIdentifier.get(obj.objectIdentifier, None) is obj:
-                self._start_post_init(obj)
+        # objects added before the event loop was running
+        self._start_deferred_post_init()
 
         nse = getattr(self, "nse", None)
         if nse is not None:
@@ -2138,9 +2158,14 @@ class Application(
         connection could not be made within that many attempts, the
         ConnectionError (also an OSError) is raised.  With the default count
         of zero this keeps waiting while the link layers keep trying.
+
+        The objects added before the event loop was running start first,
+        they don't wait for the link layers.
         """
         if _debug:
             Application._debug("ready")
+
+        self._start_deferred_post_init()
 
         # link layers that know when they are ready (BACnet/SC), the servers
         # of the other link layers, and the server of the stacks built

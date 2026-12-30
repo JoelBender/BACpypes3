@@ -11,6 +11,7 @@ algorithms, schedule interpretation and writes, and COV subscriptions.
 """
 
 import asyncio
+import contextlib
 import gc
 from unittest.mock import AsyncMock, MagicMock
 
@@ -112,6 +113,95 @@ async def test_post_init_starts_when_added():
 
         await schedule._post_init_task
         assert schedule._interpret_schedule_handle is not None
+    finally:
+        app.close()
+
+
+@contextlib.contextmanager
+def _no_running_loop():
+    """Add objects as if the event loop were not running yet."""
+    get_running_loop = asyncio.get_running_loop
+
+    def no_running_loop():
+        raise RuntimeError("no running event loop")
+
+    asyncio.get_running_loop = no_running_loop
+    try:
+        yield
+    finally:
+        asyncio.get_running_loop = get_running_loop
+
+
+class _UnreadyLinkLayer:
+    """A link layer whose socket could not be bound."""
+
+    async def ready(self):
+        raise OSError("address already in use")
+
+
+async def test_post_init_deferred_starts_in_ready_that_fails():
+    """Objects added before the event loop is running don't depend on the
+    link layers, they start when ready() is awaited even when it raises."""
+    app = Application()
+    schedule = _schedule()
+    with _no_running_loop():
+        app.add_object(_device())
+        app.add_object(schedule)
+    app.link_layers["unready"] = _UnreadyLinkLayer()
+    try:
+        assert schedule._post_init_task is None
+
+        with pytest.raises(OSError, match="already in use"):
+            await app.ready()
+        assert schedule._post_init_task is not None
+        assert app._deferred_post_init == []
+        await schedule._post_init_task
+        assert schedule._interpret_schedule_handle is not None
+    finally:
+        del app.link_layers["unready"]
+        app.close()
+
+
+async def test_post_init_deferred_starts_with_next_object():
+    """An application built by hand might call neither ready() nor
+    startup(), the objects added before the event loop was running start
+    when an object is added in the loop, before that one."""
+    app = Application()
+    schedule = _schedule()
+    with _no_running_loop():
+        app.add_object(_device())
+        app.add_object(schedule)
+    try:
+        assert schedule._post_init_task is None
+
+        av = AnalogInputObject(
+            objectIdentifier=("analog-input", 1),
+            objectName="AI-1",
+            presentValue=Real(1.0),
+            units="percent",
+        )
+        app.add_object(av)
+        assert schedule._post_init_task is not None
+        assert av._post_init_task is not None
+        assert app._deferred_post_init == []
+        await schedule._post_init_task
+        assert schedule._interpret_schedule_handle is not None
+    finally:
+        app.close()
+
+
+async def test_post_init_deferred_deleted_object_not_started():
+    """An object deleted before the loop was running doesn't start."""
+    app = Application()
+    schedule = _schedule()
+    with _no_running_loop():
+        app.add_object(_device())
+        app.add_object(schedule)
+        app.delete_object(schedule)
+    try:
+        await app.ready()
+        assert schedule._post_init_task is None
+        assert app._deferred_post_init == []
     finally:
         app.close()
 

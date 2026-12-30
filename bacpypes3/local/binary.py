@@ -206,7 +206,7 @@ class BinaryValueObjectIR(BinaryValueObjectCmd):
     _required = (  # footnote 6
         "timeDelay",
         "notificationClass",
-        "feedbackValue",
+        "alarmValue",
         "eventEnable",
         "ackedTransitions",
         "notifyType",
