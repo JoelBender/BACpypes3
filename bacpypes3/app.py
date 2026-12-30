@@ -447,6 +447,7 @@ class Application(
 
     next_invoke_id: int
     _requests: Dict[Address, List[Tuple[APDU, APDUFuture]]]
+    _request_tasks: Set[asyncio.Task]
 
     def __init__(
         self, *args, device_info_cache: Optional[DeviceInfoCache] = None, **kwargs
@@ -479,6 +480,9 @@ class Application(
 
         self.next_invoke_id = 0
         self._requests = {}
+
+        # the tasks that are sending confirmed requests
+        self._request_tasks = set()
 
         # other services
         ChangeOfValueServices.__init__(self)
@@ -2160,7 +2164,9 @@ class Application(
 
     def close(self):
         """
-        Close the applications link layer objects.
+        Close the applications link layer objects.  The transactions that are
+        still running are aborted, an outstanding request raises an AbortPDU
+        with reason other.
         """
         if _debug:
             Application._debug("close")
@@ -2180,10 +2186,35 @@ class Application(
             except Exception as err:
                 Application._warning("%s _pre_delete: %r", obj.objectIdentifier, err)
 
+        self._abort_transactions()
+
         for link_layer in self.link_layers.values():
             if _debug:
                 Application._debug("    - link_layer: %r", link_layer)
             self._close_link_layer(link_layer)
+
+    def _abort_transactions(self) -> None:
+        """
+        Stop everything that would still be using the link layers after they
+        are closed: requests waiting to be sent, retries and timeouts.
+        """
+        if _debug:
+            Application._debug("_abort_transactions")
+
+        for task in self._request_tasks:
+            task.cancel()
+
+        asap = getattr(self, "asap", None)
+        if asap is not None:
+            asap.abort_transactions()
+
+        # there will be no answer to the outstanding requests
+        for requests in self._requests.values():
+            for apdu, future in requests:
+                if not future.done():
+                    future.set_exception(
+                        AbortPDU(reason=AbortReason.other, context=apdu)
+                    )
 
     # -----
 
@@ -2251,7 +2282,10 @@ class Application(
             raise TypeError("APDU expected")
 
         # create a task to send it
-        asyncio.create_task(ApplicationServiceElement.request(self, apdu))
+        task = asyncio.create_task(ApplicationServiceElement.request(self, apdu))
+        if isinstance(apdu, ConfirmedRequestPDU):
+            self._request_tasks.add(task)
+            task.add_done_callback(self._request_tasks.discard)
 
         return future
 

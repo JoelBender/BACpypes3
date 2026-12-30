@@ -489,6 +489,8 @@ def extendedlist_to_json_list(
             value = atomic_encode(value)
         elif isinstance(value, Sequence):
             value = sequence_to_json(value)
+        elif isinstance(value, ExtendedList):
+            value = extendedlist_to_json_list(value)
         else:
             raise TypeError(value)
 
@@ -515,6 +517,8 @@ def json_list_to_extendedlist(
             value = atomic_decode(value, xlist_class_subtype)
         elif issubclass(xlist_class_subtype, Sequence):
             value = json_to_sequence(value, xlist_class_subtype)
+        elif issubclass(xlist_class_subtype, ExtendedList):
+            value = json_list_to_extendedlist(value, xlist_class_subtype)
         else:
             raise TypeError(xlist_class_subtype)
 
@@ -643,7 +647,7 @@ def json_to_apdu(json_blob: JSONDict) -> APDU:
     # extract the type and service to find the appropriate class
     apdu_type = json_blob.pop("apduType", None)
     apdu_service = json_blob.pop("apduService", None)
-    if not apdu_type:
+    if apdu_type is None:
         raise DecodingError("apduType expected")
 
     try:
@@ -674,6 +678,7 @@ def json_to_apdu(json_blob: JSONDict) -> APDU:
         apdu = json_to_sequence(json_blob, apdu_class)
     else:
         apdu = apdu_class()
+        apdu.apduService = apdu_service
 
     for attr in PCI._debug_contents:
         attr_value = json_blob.pop(attr, None)

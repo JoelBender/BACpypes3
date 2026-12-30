@@ -349,6 +349,8 @@ class ScheduleObject(_Object, _ScheduleObject):
         self._property_monitors["presentValue"].append(self.present_value_changed)
         self._property_monitors["weeklySchedule"].append(self.schedule_changed)
         self._property_monitors["exceptionSchedule"].append(self.schedule_changed)
+        self._property_monitors["scheduleDefault"].append(self.schedule_changed)
+        self._property_monitors["effectivePeriod"].append(self.schedule_changed)
 
         # check it now
         ###TODO self.check_reliability()
@@ -586,9 +588,10 @@ class ScheduleObject(_Object, _ScheduleObject):
 
     def schedule_changed(self, old_value, new_value):
         """
-        This function is called when the weeklySchedule or the exceptionSchedule
-        property of the local schedule object has changed, both internally by
-        this interpreter, or externally by some client using WriteProperty.
+        This function is called when the weeklySchedule, exceptionSchedule,
+        scheduleDefault or effectivePeriod property of the local schedule
+        object has changed, both internally by this interpreter, or externally
+        by some client using WriteProperty.
         """
         if _debug:
             ScheduleObject._debug(
@@ -610,6 +613,11 @@ class ScheduleObject(_Object, _ScheduleObject):
     def interpret_schedule(self):
         if _debug:
             ScheduleObject._debug("interpret_schedule(%s)", self.objectName)
+
+        # this replaces the interpretation that was already scheduled, if any
+        if self._interpret_schedule_handle:
+            self._interpret_schedule_handle.cancel()
+            self._interpret_schedule_handle = None
 
         # check for a valid configuration
         if self.reliability != Reliability.noFaultDetected:
@@ -642,17 +650,20 @@ class ScheduleObject(_Object, _ScheduleObject):
         if eval_result is None:
             if _debug:
                 ScheduleObject._debug("    - outside effectivePeriod")
-            return
-        current_value, next_transition = eval_result
-        if _debug:
-            ScheduleObject._debug(
-                "    - current_value, next_transition: %r, %r",
-                current_value,
-                next_transition,
-            )
 
-        # set the present value
-        self.presentValue = current_value
+            # leave the present value alone and check again tomorrow
+            next_transition = (24, 0, 0, 0)
+        else:
+            current_value, next_transition = eval_result
+            if _debug:
+                ScheduleObject._debug(
+                    "    - current_value, next_transition: %r, %r",
+                    current_value,
+                    next_transition,
+                )
+
+            # set the present value
+            self.presentValue = current_value
 
         # compute the time of the next transition
         transition_time = datetime_to_time(
@@ -684,13 +695,12 @@ class ScheduleObject(_Object, _ScheduleObject):
         ):
             return None
 
-        # the event priority is a list of values that are in effect for
-        # exception schedules with the special event priority, see 135.1-2013
-        # clause 7.3.2.23.10.3.8, Revision 4 Event Priority Test
-        event_priority = [None] * 16
+        # the event results are the priority, the value that is in effect and
+        # the next transition time of the special events that match the date,
+        # see 135.1-2013 clause 7.3.2.23.10.3.8, Revision 4 Event Priority Test
+        event_results = []
 
         next_day = (24, 0, 0, 0)
-        next_transition_time = [None] * 16
 
         # check the exception schedule values
         if self.exceptionSchedule:
@@ -743,9 +753,13 @@ class ScheduleObject(_Object, _ScheduleObject):
                     raise ValueError(
                         f"eventPriority out of range (1..16): {special_event.eventPriority}"
                     )
-                priority = special_event.eventPriority - 1
                 if _debug:
-                    ScheduleObject._debug("    - priority: %r", priority)
+                    ScheduleObject._debug(
+                        "    - priority: %r", special_event.eventPriority
+                    )
+
+                event_value = None
+                event_transition = None
 
                 # look for all of the possible times
                 for time_value in special_event.listOfTimeValues:
@@ -761,26 +775,30 @@ class ScheduleObject(_Object, _ScheduleObject):
                                 ScheduleObject._debug(
                                     "    - relinquish exception @ %r", tval
                                 )
-                            event_priority[priority] = None
-                            next_transition_time[priority] = None
+                            event_value = None
+                            event_transition = None
                         else:
                             if _debug:
                                 ScheduleObject._debug(
                                     "    - consider exception @ %r", tval
                                 )
-                            event_priority[priority] = time_value_value
-                            next_transition_time[priority] = next_day
+                            event_value = time_value_value
+                            event_transition = next_day
                     else:
-                        next_transition_time[priority] = tval
+                        event_transition = tval
                         break
+
+                event_results.append(
+                    (special_event.eventPriority, event_value, event_transition)
+                )
 
         # assume the next transition will be at the start of the next day
         earliest_transition = next_day
 
-        # check if any of the special events came up with something
-        for priority_value, next_transition in zip(
-            event_priority, next_transition_time
-        ):
+        # check if any of the special events came up with something, for events
+        # with the same priority the one that comes first in the array wins
+        event_results.sort(key=lambda event_result: event_result[0])
+        for _, priority_value, next_transition in event_results:
             if next_transition is not None:
                 earliest_transition = min(earliest_transition, next_transition)
             if priority_value is not None:
