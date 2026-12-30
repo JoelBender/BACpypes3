@@ -163,6 +163,12 @@ page.
   It required Feedback_Value, which a Binary Value doesn't have, rather
   than Alarm_Value, so such an object got `BinaryValueObjectCmd` and never
   reported its alarms.
+- A local Schedule that enters its Effective_Period writes its
+  Present_Value to the members of List_Of_Object_Property_References even
+  when the value doesn't change (Clause 12.24.4), and so does a schedule
+  that is in effect when it starts. Before, only a change of Present_Value
+  was written, so a referenced object could keep a value written by
+  something else.
 
 ## 0.2.2 (2026-12-19)
 

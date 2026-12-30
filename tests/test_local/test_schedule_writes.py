@@ -167,3 +167,139 @@ async def test_configuration_changes_are_interpreted_once(clocked_test, monkeypa
     assert evaluated == [Date("2026-03-02")]
 
     sched._interpret_schedule_handle.cancel()
+
+
+def counting_target() -> tuple[AnalogValueObjectCmd, list[tuple[Any, Any]]]:
+    """A target object and the (value, priority) pairs written to it."""
+    written: list[tuple[Any, Any]] = []
+
+    class CountingValue(AnalogValueObjectCmd):
+        async def write_property(self, attr, value, index=None, priority=None):
+            written.append((value, priority))
+            await super().write_property(attr, value, index, priority)
+
+    target = CountingValue(
+        objectIdentifier="analog-value,1",
+        objectName="av",
+        presentValue=1.0,
+    )
+    return target, written
+
+
+def referencing_schedule(**kwargs: Any) -> ScheduleObject:
+    return schedule_object(
+        listOfObjectPropertyReferences=[
+            DeviceObjectPropertyReference(
+                objectIdentifier="analog-value,1",
+                propertyIdentifier="present-value",
+            )
+        ],
+        priorityForWriting=8,
+        **kwargs,
+    )
+
+
+async def test_entering_effective_period_writes_unchanged_value(clocked_test):
+    """Upon entering its effective period the schedule writes its value to
+    the references, also when Present_Value doesn't change (Clause 12.24.4)."""
+    target, written = counting_target()
+    sched = referencing_schedule(scheduleDefault=Real(5.0))
+    sched.presentValue = Real(5.0)
+    sched.effectivePeriod = DateRange(
+        startDate=Date("2026-03-03"), endDate=Date("2026-03-04")
+    )
+    sched._app = StubApplication(sched, target)
+    sched._app.device_object = ClockedDevice(clocked_test, "2026-03-01T12:00:00")
+
+    sched.interpret_schedule()
+    await clocked_test(35 * 3600)
+    assert written == []
+
+    # the third of March starts
+    await clocked_test(2 * 3600)
+    assert sched.presentValue.get_value() == 5.0
+    assert written == [(5.0, 8)]
+    assert target.priorityArray[7].real == 5.0
+
+    # the next day it is still in effect with the same value, no write
+    await clocked_test(24 * 3600)
+    assert written == [(5.0, 8)]
+
+    sched._interpret_schedule_handle.cancel()
+
+
+async def test_first_interpretation_writes_unchanged_value(clocked_test):
+    """A schedule that is in effect when it is first interpreted writes its
+    value, even the one it was created with."""
+    target, written = counting_target()
+    sched = referencing_schedule(scheduleDefault=Real(0.0))
+    sched._app = StubApplication(sched, target)
+    sched._app.device_object = ClockedDevice(clocked_test, "2026-03-01T12:00:00")
+
+    sched.interpret_schedule()
+    await clocked_test(0)
+    assert written == [(0.0, 8)]
+    assert target.presentValue == 0.0
+
+    # interpreted again while in effect, nothing changed, no write
+    sched.interpret_schedule()
+    await clocked_test(0)
+    assert written == [(0.0, 8)]
+
+    # deleted and added again, it enters its effective period again
+    sched._pre_delete()
+    sched.interpret_schedule()
+    await clocked_test(0)
+    assert written == [(0.0, 8), (0.0, 8)]
+
+    sched._interpret_schedule_handle.cancel()
+
+
+async def test_effective_period_written_into_effect(clocked_test):
+    """Writing an Effective_Period that includes today enters it."""
+    target, written = counting_target()
+    sched = referencing_schedule(scheduleDefault=Real(5.0))
+    sched.presentValue = Real(5.0)
+    sched.effectivePeriod = DateRange(
+        startDate=Date("2026-04-01"), endDate=Date("2026-04-30")
+    )
+    sched._app = StubApplication(sched, target)
+    sched._app.device_object = ClockedDevice(clocked_test, "2026-03-01T12:00:00")
+
+    sched.interpret_schedule()
+    await clocked_test(0)
+    assert written == []
+
+    sched.effectivePeriod = DateRange(
+        startDate=Date("2026-03-01"), endDate=Date("2026-03-31")
+    )
+    await clocked_test(0)
+    assert written == [(5.0, 8)]
+
+    # leaving and entering again writes again
+    sched.effectivePeriod = DateRange(
+        startDate=Date("2026-04-01"), endDate=Date("2026-04-30")
+    )
+    sched.effectivePeriod = DateRange(
+        startDate=Date("2026-03-01"), endDate=Date("2026-03-31")
+    )
+    await clocked_test(0)
+    assert written == [(5.0, 8), (5.0, 8)]
+
+    sched._interpret_schedule_handle.cancel()
+
+
+async def test_entering_with_a_new_value_writes_once(clocked_test):
+    """Entering with a different value writes it once, through the change
+    of Present_Value."""
+    target, written = counting_target()
+    sched = referencing_schedule(scheduleDefault=Real(7.0))
+    sched._app = StubApplication(sched, target)
+    sched._app.device_object = ClockedDevice(clocked_test, "2026-03-01T12:00:00")
+
+    sched.interpret_schedule()
+    await clocked_test(0)
+    assert sched.presentValue.get_value() == 7.0
+    assert written == [(7.0, 8)]
+
+    sched._interpret_schedule_handle.cancel()

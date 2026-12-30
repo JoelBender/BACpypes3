@@ -317,6 +317,7 @@ def _initial_present_value(kwargs: dict) -> Optional[Atomic]:
 class ScheduleObject(_Object, _ScheduleObject):
     _interpret_schedule_handle: Optional[asyncio.Handle]
     _write_tasks: "set[asyncio.Future]"
+    _in_effective_period: Optional[bool]
 
     def __init__(self, **kwargs):
         if _debug:
@@ -360,6 +361,10 @@ class ScheduleObject(_Object, _ScheduleObject):
         # and the objects it writes to are there, see _post_init()
         self._interpret_schedule_handle = None
 
+        # if the schedule was in its effective period when it was last
+        # interpreted, None when it hasn't been yet
+        self._in_effective_period = None
+
     async def _post_init(self):
         if _debug:
             ScheduleObject._debug("_post_init")
@@ -384,6 +389,9 @@ class ScheduleObject(_Object, _ScheduleObject):
         for write_task in list(self._write_tasks):
             write_task.cancel()
         self._write_tasks.clear()
+
+        # added again, it enters its effective period again
+        self._in_effective_period = None
 
     def check_reliability(self, old_value=None, new_value=None):
         """
@@ -526,6 +534,17 @@ class ScheduleObject(_Object, _ScheduleObject):
         if _debug:
             ScheduleObject._debug("present_value_changed %s %s", old_value, new_value)
 
+        self._write_references(new_value)
+
+    def _write_references(self, value) -> None:
+        """
+        Write the value to the members of the List_Of_Object_Property_References
+        property in this device.  An error writing to one of them doesn't stop
+        the writes to the others.
+        """
+        if _debug:
+            ScheduleObject._debug("_write_references %r", value)
+
         # if this hasn't been added to an application, there's nothing to do
         if not self._app:
             if _debug:
@@ -540,7 +559,7 @@ class ScheduleObject(_Object, _ScheduleObject):
             return
 
         # primitive values just set the value part
-        atomic_value = new_value.get_value()
+        atomic_value = value.get_value()
         if _debug:
             ScheduleObject._debug("    - atomic_value: %r", atomic_value)
 
@@ -650,6 +669,7 @@ class ScheduleObject(_Object, _ScheduleObject):
         if eval_result is None:
             if _debug:
                 ScheduleObject._debug("    - outside effectivePeriod")
+            self._in_effective_period = False
 
             # leave the present value alone and check again tomorrow
             next_transition = (24, 0, 0, 0)
@@ -662,8 +682,19 @@ class ScheduleObject(_Object, _ScheduleObject):
                     next_transition,
                 )
 
-            # set the present value
-            self.presentValue = current_value
+            # upon entering its effective period the value is written to the
+            # references even when it is the one it already has, Clause
+            # 12.24.4, and the first interpretation is entering it
+            entering = not self._in_effective_period
+            self._in_effective_period = True
+
+            if entering and (current_value == self.presentValue):
+                if _debug:
+                    ScheduleObject._debug("    - entering, value unchanged")
+                self._write_references(self.presentValue)
+            else:
+                # set the present value, a change is written to the references
+                self.presentValue = current_value
 
         # compute the time of the next transition
         transition_time = datetime_to_time(
