@@ -46,6 +46,7 @@ from .npdu import (
     RoutingTableEntry,
     InitializeRoutingTable,
     InitializeRoutingTableAck,
+    RejectMessageToNetwork,
 )
 from .basetypes import NetworkNumberQuality, RouterEntryStatus
 
@@ -495,23 +496,24 @@ class NetworkAdapter(Client[PDU], DebugContents):
         npdu = NPDU.decode(pdu)
 
         # if this is a network layer message, find the subclass and let it
-        # decode the message
+        # decode the message.  An unknown message type, like a proprietary one
+        # from another vendor, stays an NPDU, a router still relays it and
+        # answers it when it is sent to the router (Clause 6.6.3.5).
         if npdu.npduNetMessage is not None:
-            try:
-                npdu_class = npdu_types[npdu.npduNetMessage]
-            except KeyError:
+            npdu_class = npdu_types.get(npdu.npduNetMessage)
+            if npdu_class is None:
                 if _debug:
-                    NetworkAdapter._debug("unrecognized NPDU type: %r", npdu)
-                return
-            if _debug:
-                NetworkAdapter._debug("    - npdu_class: %r", npdu_class)
+                    NetworkAdapter._debug("    - unrecognized NPDU type: %r", npdu)
+            else:
+                if _debug:
+                    NetworkAdapter._debug("    - npdu_class: %r", npdu_class)
 
-            # ask the class to decode the rest of the PDU
-            xpdu = npdu_class.decode(npdu)
-            NPCI.update(xpdu, npdu)
+                # ask the class to decode the rest of the PDU
+                xpdu = npdu_class.decode(npdu)
+                NPCI.update(xpdu, npdu)
 
-            # swap in the new one
-            npdu = xpdu
+                # swap in the new one
+                npdu = xpdu
         if _debug:
             NetworkAdapter._debug("    - npdu: %r", npdu)
 
@@ -1048,14 +1050,14 @@ class NetworkServiceAccessPoint(ServiceAccessPoint, Server[PDU], DebugContents):
             if _debug:
                 NetworkServiceAccessPoint._debug("    - network layer message")
 
-            if processLocally:
-                if npdu.npduNetMessage not in npdu_types:
-                    if _debug:
-                        NetworkServiceAccessPoint._debug(
-                            "    - unknown npdu type: %r", npdu.npduNetMessage
-                        )
-                    return
+            if processLocally and (npdu.npduNetMessage not in npdu_types):
+                if _debug:
+                    NetworkServiceAccessPoint._debug(
+                        "    - unknown npdu type: %r", npdu.npduNetMessage
+                    )
+                await self._reject_unknown_message(adapter, npdu)
 
+            elif processLocally:
                 if _debug:
                     NetworkServiceAccessPoint._debug("    - processing NPDU locally")
 
@@ -1195,6 +1197,47 @@ class NetworkServiceAccessPoint(ServiceAccessPoint, Server[PDU], DebugContents):
 
         if _debug:
             NetworkServiceAccessPoint._debug("    - bad DADR: %r", npdu.npduDADR)
+
+    async def _reject_unknown_message(
+        self, adapter: NetworkAdapter, npdu: NPDU
+    ) -> None:
+        """
+        A router answers a network layer message of an unknown type that is
+        sent to it, not broadcast, with a Reject-Message-To-Network with
+        reason 3 (Clause 6.6.3.5, Clause 6.4.4).  The DNET is a local matter,
+        it is the network the message was sent to.  Other devices and
+        broadcasts are not answered.
+        """
+        if len(self.adapters) == 1:
+            if _debug:
+                NetworkServiceAccessPoint._debug("    - not a router")
+            return
+
+        destination = npdu.pduDestination
+        if (destination is None) or (destination.addrType != Address.localStationAddr):
+            if _debug:
+                NetworkServiceAccessPoint._debug("    - not sent to the router")
+            return
+        if npdu.npduDADR and (npdu.npduDADR.addrType != Address.remoteStationAddr):
+            if _debug:
+                NetworkServiceAccessPoint._debug("    - broadcast")
+            return
+
+        if npdu.npduDADR:
+            dnet = npdu.npduDADR.addrNet
+        else:
+            dnet = adapter.adapterNet
+        reject = RejectMessageToNetwork(3, dnet or 0)
+
+        # back to the node that sent it, through the router it came from
+        reject.pduDestination = npdu.pduSource
+        if npdu.npduSADR and (npdu.npduSADR.addrType != Address.nullAddr):
+            reject.npduDADR = npdu.npduSADR
+            reject.npduHopCount = 255
+        if _debug:
+            NetworkServiceAccessPoint._debug("    - reject: %r", reject)
+
+        await adapter.process_npdu(reject)
 
     async def sap_indication(self, adapter: NetworkAdapter, npdu: NPDU) -> None:  # type: ignore[override]
         if _debug:
