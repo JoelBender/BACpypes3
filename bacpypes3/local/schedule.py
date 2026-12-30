@@ -318,6 +318,8 @@ class ScheduleObject(_Object, _ScheduleObject):
     _interpret_schedule_handle: Optional[asyncio.Handle]
     _write_tasks: "set[asyncio.Future]"
     _in_effective_period: Optional[bool]
+    _scheduled_action: Optional[tuple]
+    _last_scheduled_action: Optional[tuple]
 
     def __init__(self, **kwargs):
         if _debug:
@@ -365,6 +367,12 @@ class ScheduleObject(_Object, _ScheduleObject):
         # interpreted, None when it hasn't been yet
         self._in_effective_period = None
 
+        # the time-value pair or Schedule_Default that eval() found in effect,
+        # and the one in effect when the schedule was last interpreted, for
+        # Write_Every_Scheduled_Action
+        self._scheduled_action = None
+        self._last_scheduled_action = None
+
     async def _post_init(self):
         if _debug:
             ScheduleObject._debug("_post_init")
@@ -392,6 +400,7 @@ class ScheduleObject(_Object, _ScheduleObject):
 
         # added again, it enters its effective period again
         self._in_effective_period = None
+        self._last_scheduled_action = None
 
     def check_reliability(self, old_value=None, new_value=None):
         """
@@ -536,6 +545,17 @@ class ScheduleObject(_Object, _ScheduleObject):
 
         self._write_references(new_value)
 
+    def _is_present_value(self, value) -> bool:
+        """
+        Return True when the value is the one Present_Value has.  A
+        time-value pair's value is cast to the datatype of Present_Value first,
+        like setting it does, so it can be compared.
+        """
+        element = self._elements["presentValue"]
+        if value.__class__ != element:
+            value = element(element.cast(value))
+        return bool(value == self.presentValue)
+
     def _write_references(self, value) -> None:
         """
         Write the value to the members of the List_Of_Object_Property_References
@@ -670,6 +690,7 @@ class ScheduleObject(_Object, _ScheduleObject):
             if _debug:
                 ScheduleObject._debug("    - outside effectivePeriod")
             self._in_effective_period = False
+            self._last_scheduled_action = None
 
             # leave the present value alone and check again tomorrow
             next_transition = (24, 0, 0, 0)
@@ -688,9 +709,20 @@ class ScheduleObject(_Object, _ScheduleObject):
             entering = not self._in_effective_period
             self._in_effective_period = True
 
-            if entering and (current_value == self.presentValue):
+            # with Write_Every_Scheduled_Action a time-value pair or the
+            # Schedule_Default coming into effect is written even when the
+            # value doesn't change, Clause 12.24.25
+            new_action = self._scheduled_action != self._last_scheduled_action
+            self._last_scheduled_action = self._scheduled_action
+            write_every = bool(self.writeEveryScheduledAction) and new_action
+
+            if (entering or write_every) and self._is_present_value(current_value):
                 if _debug:
-                    ScheduleObject._debug("    - entering, value unchanged")
+                    ScheduleObject._debug(
+                        "    - value unchanged, entering %r, new action %r",
+                        entering,
+                        new_action,
+                    )
                 self._write_references(self.presentValue)
             else:
                 # set the present value, a change is written to the references
@@ -719,6 +751,11 @@ class ScheduleObject(_Object, _ScheduleObject):
         if _debug:
             ScheduleObject._debug("eval %r %r", edate, etime)
 
+        # what is in effect is kept in _scheduled_action, the special event
+        # and the time of its time-value pair, the time of the weekly
+        # time-value pair, or the Schedule_Default from the start of the day
+        self._scheduled_action = None
+
         # verify the date falls in the effective period, when there is one
         effective_period = self.effectivePeriod
         if (effective_period is not None) and not match_date_range(
@@ -735,7 +772,7 @@ class ScheduleObject(_Object, _ScheduleObject):
 
         # check the exception schedule values
         if self.exceptionSchedule:
-            for special_event in self.exceptionSchedule:
+            for event_index, special_event in enumerate(self.exceptionSchedule):
                 if _debug:
                     ScheduleObject._debug("    - special_event: %r", special_event)
 
@@ -791,6 +828,7 @@ class ScheduleObject(_Object, _ScheduleObject):
 
                 event_value = None
                 event_transition = None
+                event_time = None
 
                 # look for all of the possible times
                 for time_value in special_event.listOfTimeValues:
@@ -815,12 +853,18 @@ class ScheduleObject(_Object, _ScheduleObject):
                                 )
                             event_value = time_value_value
                             event_transition = next_day
+                            event_time = tval
                     else:
                         event_transition = tval
                         break
 
                 event_results.append(
-                    (special_event.eventPriority, event_value, event_transition)
+                    (
+                        special_event.eventPriority,
+                        event_value,
+                        event_transition,
+                        ("exception", event_index, edate, event_time),
+                    )
                 )
 
         # assume the next transition will be at the start of the next day
@@ -829,16 +873,18 @@ class ScheduleObject(_Object, _ScheduleObject):
         # check if any of the special events came up with something, for events
         # with the same priority the one that comes first in the array wins
         event_results.sort(key=lambda event_result: event_result[0])
-        for _, priority_value, next_transition in event_results:
+        for _, priority_value, next_transition, action in event_results:
             if next_transition is not None:
                 earliest_transition = min(earliest_transition, next_transition)
             if priority_value is not None:
                 if _debug:
                     ScheduleObject._debug("    - priority_value: %r", priority_value)
+                self._scheduled_action = action
                 return priority_value, earliest_transition
 
         # start out with the default
         daily_value = self.scheduleDefault
+        daily_action = ("default", edate)
 
         # check the daily schedule
         if self.weeklySchedule and 1 <= edate[3] <= 7:
@@ -867,9 +913,11 @@ class ScheduleObject(_Object, _ScheduleObject):
                         if _debug:
                             ScheduleObject._debug("    - new value @ %r", tval)
                         daily_value = time_value_value
+                    daily_action = ("weekly", edate, tval)
                 else:
                     earliest_transition = min(earliest_transition, tval)
                     break
 
         # return what was matched, if anything
+        self._scheduled_action = daily_action
         return daily_value, earliest_transition
