@@ -377,9 +377,6 @@ class EventAlgorithm(Algorithm, DebugContents):
                     # transition to fault
                     self.state_transition(EventState.fault)
 
-                elif self.fault_algorithm.pCurrentReliability == evaluated_reliability:
-                    if _debug:
-                        EventAlgorithm._debug("    - no reliability change")
                 else:
                     if _debug:
                         EventAlgorithm._debug(
