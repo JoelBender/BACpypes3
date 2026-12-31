@@ -393,6 +393,49 @@ async def test_monitor():
     ]
 
 
+async def test_waiting_exception():
+    """A program that handles an exception from what it waits for, such as a
+    timeout, is RUNNING again."""
+    p = Program()
+
+    async def run():
+        try:
+            await p.waiting(asyncio.wait_for(asyncio.Event().wait(), 0.01))
+        except asyncio.TimeoutError:
+            p._calls.append(str(p.programState))
+        await asyncio.Event().wait()
+
+    p._run_fn = run
+    await request(p, "run")
+    await asyncio.sleep(0.05)
+    assert p._calls == ["load", "setup", "running"]
+    assert p.programState == ProgramState.running
+
+    # it can be restarted
+    p._calls.clear()
+    await request(p, "restart")
+    await asyncio.sleep(0.05)
+    assert p._calls == ["setup", "running"]
+
+
+async def test_waiting_halted():
+    """An exception after the program halted itself doesn't change the state."""
+    p = Program()
+
+    async def fail():
+        p.halt(description="gave up")
+        raise ValueError()
+
+    async def run():
+        await p.waiting(fail())
+
+    p._run_fn = run
+    await request(p, "run")
+    await settle()
+    assert p.programState == ProgramState.halted
+    assert p.descriptionOfHalt == "gave up"
+
+
 async def test_pre_delete():
     p = await running()
     task = p._program_task
