@@ -409,7 +409,8 @@ def bitstring_decode(graph: Graph, value, class_):
     """
     Decode a bit string from the form ``bitstring_encode()`` produces.  In
     the list form every member names a bit that is set, a named bit URI, a
-    bit name literal, or an integer position, and these can be mixed.
+    bit name literal, or an integer position, and these can be mixed.  An
+    unknown bit name or a negative position raises ``ValueError``.
     """
     if _bitstring_as_bits:
         assert isinstance(value, Literal) and (value.datatype == BACNET.bitString)
@@ -428,15 +429,27 @@ def bitstring_decode(graph: Graph, value, class_):
 
             if isinstance(node_value, Literal) and isinstance(node_value.value, int):
                 # an unnamed bit, Literal is a str so check this first
-                bits_set.add(node_value.value)
+                bit_number = node_value.value
             elif isinstance(node_value, int):
-                bits_set.add(node_value)
-            elif isinstance(node_value, URIRef):
-                bits_set.add(class_._bitstring_names[_member_name(node_value, class_)])
-            elif isinstance(node_value, str):
-                bits_set.add(class_._bitstring_names[str(node_value)])
+                bit_number = node_value
+            elif isinstance(node_value, (URIRef, str)):
+                if isinstance(node_value, URIRef):
+                    bit_name = _member_name(node_value, class_)
+                else:
+                    bit_name = str(node_value)
+                if bit_name not in class_._bitstring_names:
+                    raise ValueError(
+                        f"{class_.__name__}: unknown bit name {bit_name!r}"
+                    )
+                bit_number = class_._bitstring_names[bit_name]
             else:
                 raise TypeError(f"named bit: {node_value!r}")
+
+            if bit_number < 0:
+                raise ValueError(
+                    f"{class_.__name__}: negative bit position {bit_number}"
+                )
+            bits_set.add(bit_number)
 
             list_node = graph.value(subject=list_node, predicate=RDF.rest)
 

@@ -228,7 +228,8 @@ page.
   `ValueError: StatusFlags: unknown bit name 'bogus'` instead of the error
   from parsing it as an integer, and a negative bit position raises a
   `ValueError`. Before, a negative position set the wrong bit or raised
-  an `IndexError`.
+  an `IndexError`. Decoding a bit string from RDF does the same, before an
+  unknown name raised a `KeyError` and a negative position was dropped.
 
 ## 0.2.2 (2026-12-19)
 

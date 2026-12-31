@@ -58,3 +58,26 @@ def test_bitstring_mixed_round_trip(value, members):
 
     assert list(graph.items(head)) == members
     assert atomic_decode(graph, head, StatusFlags) == value
+
+
+@pytest.mark.parametrize(
+    "members, message",
+    [
+        ((BACNET["StatusFlags.bogus"],), "StatusFlags: unknown bit name 'bogus'"),
+        (
+            (BACNET["StatusFlags.in-alarm"], Literal("bogus")),
+            "StatusFlags: unknown bit name 'bogus'",
+        ),
+        ((Literal(-1), Literal(2)), "StatusFlags: negative bit position -1"),
+        (
+            (BACNET["Reliability.overrange"],),
+            "is not a value of StatusFlags",
+        ),
+    ],
+)
+def test_bitstring_bad_bit(members, message):
+    graph = Graph()
+    head = status_flags_list(graph, *members)
+
+    with pytest.raises(ValueError, match=message):
+        atomic_decode(graph, head, StatusFlags)
