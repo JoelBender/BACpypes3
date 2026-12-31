@@ -10,6 +10,7 @@ Getting Started
     udpcommunications.rst
     addresses.rst
     objectidentifiers.rst
+    bitstrings.rst
     running.rst
     debugging.rst
     analysis.rst

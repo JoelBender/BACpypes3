@@ -1577,7 +1577,13 @@ class CharacterString(Atomic, str):
 @bacpypes_debugging
 class BitStringMetaclass(ElementMetaclass):
     """
-    Amazing documentation here.
+    Builds the bit name map of a BitString subclass.  Each public integer
+    class attribute names a bit, the attribute name is turned into its ASN.1
+    form (``inAlarm`` becomes ``in-alarm``) and ``_asn1_overrides`` supplies
+    names that cannot be derived that way.  The highest named bit sets
+    ``_bitstring_length``, the shortest a value of the class can be.
+
+    Calling the class passes the argument through ``cast()`` first.
     """
 
     _debug: Callable[..., None]
@@ -1676,7 +1682,25 @@ class BitStringMetaclass(ElementMetaclass):
 @bacpypes_debugging
 class BitString(Atomic, list, metaclass=BitStringMetaclass):
     """
-    Amazing documentation here.
+    A BACnet bit string, stored as a list of 0's and 1's where index 0 is
+    the first bit.  A subclass names its bits with integer class attributes:
+
+    .. code-block:: python
+
+        class StatusFlags(BitString):
+            inAlarm = 0
+            fault = 1
+            overridden = 2
+            outOfService = 3
+
+    Bits can be read and written by position or by name, ``flags[1]`` and
+    ``flags["fault"]`` are the same bit.  ``str()`` lists the names (or
+    positions, for unnamed bits) of the bits that are set, separated by
+    semicolons, like ``in-alarm;fault``.
+
+    See ``cast()`` for the values the constructor accepts, and watch out
+    for a list of only 0's and 1's, which is always taken as the bits
+    themselves.
     """
 
     _debug: Callable[..., None]
@@ -1685,6 +1709,28 @@ class BitString(Atomic, list, metaclass=BitStringMetaclass):
 
     @classmethod
     def cast(cls: type, arg: _Any) -> _Any:
+        """
+        Turn the constructor argument into a list of 0's and 1's.  The
+        argument is one of:
+
+        * a list of only 0's and 1's, which are the bits themselves:
+          ``StatusFlags([0, 1])`` sets bit 1, ``fault``
+        * a list of the bits that are set, as names, integer positions, or
+          positions as strings: ``StatusFlags(["in-alarm", 2])`` and
+          ``StatusFlags(["0", "2"])`` set bits 0 and 2
+        * a string of names or positions separated by semicolons:
+          ``StatusFlags("in-alarm;2")``, and ``""`` for no bits set
+
+        The first two overlap.  A list made entirely of the integers 0 and 1
+        is always the bits themselves, so ``StatusFlags([1])`` is
+        ``in-alarm`` (bit 0) but ``StatusFlags([2])`` is ``overridden``.  To
+        give positions 0 and 1, use names, strings like ``["0", "1"]``, or
+        the string ``"0;1"``.  Once any element is something other than the
+        integer 0 or 1, every integer in the list is a position.
+
+        The result is padded with 0's to the length of the named bits.  An
+        unknown name or a negative position raises ``ValueError``.
+        """
         if _debug:
             BitString._debug("BitString.cast %r", arg)
         assert issubclass(cls, BitString)
@@ -1698,7 +1744,9 @@ class BitString(Atomic, list, metaclass=BitStringMetaclass):
             else:
                 arg_list = arg.split(";")
         else:
-            raise TypeError()
+            raise TypeError(
+                f"{cls.__name__}: list or string expected, got {type(arg).__name__}"
+            )
         if _debug:
             BitString._debug("    - arg_list: %r", arg_list)
 
@@ -1712,7 +1760,16 @@ class BitString(Atomic, list, metaclass=BitStringMetaclass):
                 elif isinstance(bit_name, int):
                     bit_value = bit_name
                 else:
-                    bit_value = int(bit_name, base=0)
+                    try:
+                        bit_value = int(bit_name, base=0)
+                    except (TypeError, ValueError):
+                        raise ValueError(
+                            f"{cls.__name__}: unknown bit name {bit_name!r}"
+                        ) from None
+                if bit_value < 0:
+                    raise ValueError(
+                        f"{cls.__name__}: negative bit position {bit_value}"
+                    )
                 bits.append(bit_value)
 
             bit_list = [0] * (max(bits) + 1)

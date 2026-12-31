@@ -133,3 +133,61 @@ class TestBitString(unittest.TestCase):
         bit_string_endec([1] * 2, "06c0")
         bit_string_endec([0] * 10, "060000")
         bit_string_endec([1] * 10, "06ffc0")
+
+
+class SampleStatusFlags(BitString):
+    inAlarm = 0
+    fault = 1
+    overridden = 2
+    outOfService = 3
+
+
+@pytest.mark.parametrize(
+    "arg, bits",
+    [
+        # a list of only 0's and 1's is the bits themselves
+        ([1], [1, 0, 0, 0]),
+        ([0, 1], [0, 1, 0, 0]),
+        ([1, 0, 1, 0], [1, 0, 1, 0]),
+        # otherwise integers are positions
+        ([2], [0, 0, 1, 0]),
+        ([0, 3], [1, 0, 0, 1]),
+        # names and positions mixed, an integer 0 or 1 is then a position
+        (["in-alarm", 2], [1, 0, 1, 0]),
+        (["in-alarm", 1], [1, 1, 0, 0]),
+        (["in-alarm", 0], [1, 0, 0, 0]),
+        (["fault", 0, 1], [1, 1, 0, 0]),
+        # positions as strings
+        (["in-alarm", "2"], [1, 0, 1, 0]),
+        (["0", "1"], [1, 1, 0, 0]),
+        ("in-alarm;2", [1, 0, 1, 0]),
+        ("0;1", [1, 1, 0, 0]),
+        # a position past the named bits makes the value longer
+        (["in-alarm", 5], [1, 0, 0, 0, 0, 1]),
+        ([5], [0, 0, 0, 0, 0, 1]),
+    ],
+)
+def test_bit_string_mixed_names_and_positions(arg, bits):
+    assert list(SampleStatusFlags(arg)) == bits
+
+
+@pytest.mark.parametrize(
+    "arg, message",
+    [
+        (["bogus"], "SampleStatusFlags: unknown bit name 'bogus'"),
+        (["bogus", 1], "SampleStatusFlags: unknown bit name 'bogus'"),
+        ("in-alarm;bogus", "SampleStatusFlags: unknown bit name 'bogus'"),
+        (["in-alarm", 1.5], "SampleStatusFlags: unknown bit name 1.5"),
+        (["in-alarm", -1], "SampleStatusFlags: negative bit position -1"),
+        (["in-alarm", "-1"], "SampleStatusFlags: negative bit position -1"),
+    ],
+)
+def test_bit_string_bad_bit(arg, message):
+    with pytest.raises(ValueError) as exc_info:
+        SampleStatusFlags(arg)
+    assert str(exc_info.value) == message
+
+
+def test_bit_string_type_error():
+    with pytest.raises(TypeError, match="SampleStatusFlags: list or string expected"):
+        SampleStatusFlags(1)

@@ -183,6 +183,19 @@ def characterstring_decode(value, class_):
 
 
 def bitstring_encode(value):
+    """
+    Encode a bit string.  The default form (``_bitstring_as_list``) is a list
+    of the bits that are set, not the bits themselves: a named bit is its
+    name and an unnamed bit is its integer position, so the Python value
+    ``StatusFlags([1, 0, 1, 0])`` is ``["in-alarm", "overridden"]``.
+    ``_bitstring_as_bits`` gives a string of 0's and 1's like ``"1010"`` and
+    ``_bitstring_as_str`` gives the names joined with semicolons like
+    ``"in-alarm;overridden"``.
+
+    The list form does not keep the length of the value, trailing 0's are
+    lost.  Decoding pads to the length of the named bits, so this only
+    matters for bits past the last named one, such as a plain BitString.
+    """
     if _bitstring_as_bits:
         return "".join(str(bit) for bit in value)
 
@@ -208,6 +221,13 @@ def bitstring_encode(value):
 
 
 def bitstring_decode(value, class_):
+    """
+    Decode a bit string from the form ``bitstring_encode()`` produces.  In
+    the list form every element names a bit that is set, a name of the class
+    or an integer position, and the two can be mixed: ``["in-alarm", 2]``
+    and ``[0, 2]`` are both bits 0 and 2.  Integer positions are positions
+    even when they are only 0's and 1's, ``[1]`` is bit 1.
+    """
     if _bitstring_as_bits:
         assert isinstance(value, str)
         bit_string = [int(c) for c in str(value) if c in ("0", "1")]

@@ -89,6 +89,13 @@ page.
   state properties, is rejected with `writeAccessDenied`.
   `samples/program-object.py` has a program that counts up in an Analog
   Value object.
+- A Bit Strings page in Getting Started explains the two ways a bit string
+  is written: in Python a list of the bits, in JSON and RDF a list of the
+  names or positions of the bits that are set. It covers the overlap where
+  a list of only 0's and 1's is always taken as the bits, mixing named and
+  unnamed bits, and the length the JSON and RDF lists don't keep. The
+  `BitString` class, `BitString.cast()` and the JSON and RDF bit string
+  encoders and decoders have docstrings.
 
 ### Fixes
 
@@ -217,6 +224,12 @@ page.
   in effect writes the pair's value even when Present_Value already has it.
   Before, only an unchanged Schedule_Default was written that way, the
   pair's value wasn't recognized as the same.
+- A bit string given an unknown bit name raises
+  `ValueError: StatusFlags: unknown bit name 'bogus'` instead of the error
+  from parsing it as an integer, and a negative bit position raises a
+  `ValueError`. Before, a negative position set the wrong bit or raised
+  an `IndexError`. Decoding a bit string from RDF does the same, before an
+  unknown name raised a `KeyError` and a negative position was dropped.
 
 ## 0.2.2 (2026-12-19)
 
