@@ -348,6 +348,19 @@ def _member_name(value: URIRef, class_: type) -> str:
 
 
 def bitstring_encode(graph: Graph, value):
+    """
+    Encode a bit string.  The default form (``_bitstring_as_list``) is an RDF
+    list of the bits that are set, not the bits themselves: a named bit is a
+    URI like ``bacnet:StatusFlags.in-alarm`` and an unnamed bit is an integer
+    literal of its position.  No bits set is ``rdf:nil``.
+    ``_bitstring_as_bits`` gives a ``bacnet:bitString`` literal of 0's and
+    1's like ``"1010"`` and ``_bitstring_as_str`` gives the names joined with
+    semicolons like ``"in-alarm;overridden"``.
+
+    The list form does not keep the length of the value, trailing 0's are
+    lost.  Decoding pads to the length of the named bits, so this only
+    matters for bits past the last named one, such as a plain BitString.
+    """
     if _bitstring_as_bits:
         bit_string = "".join(str(bit) for bit in value)
         return Literal(bit_string, datatype=BACNET.bitString)
@@ -393,6 +406,11 @@ def bitstring_encode(graph: Graph, value):
 
 
 def bitstring_decode(graph: Graph, value, class_):
+    """
+    Decode a bit string from the form ``bitstring_encode()`` produces.  In
+    the list form every member names a bit that is set, a named bit URI, a
+    bit name literal, or an integer position, and these can be mixed.
+    """
     if _bitstring_as_bits:
         assert isinstance(value, Literal) and (value.datatype == BACNET.bitString)
         bit_string = [int(c) for c in str(value) if c in ("0", "1")]

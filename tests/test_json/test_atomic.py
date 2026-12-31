@@ -121,3 +121,35 @@ def test_empty_enumerated_subclass_does_not_use_generic_symbol_lookup():
 def test_generic_enumerated_rejects_ambiguous_symbolic_value(value):
     with pytest.raises(ValueError, match="ambiguous"):
         atomic_decode(value, Enumerated)
+
+
+class SampleStatusFlags(BitString):
+    inAlarm = 0
+    fault = 1
+    overridden = 2
+    outOfService = 3
+
+
+@pytest.mark.parametrize(
+    "literal, bits, expected_json",
+    [
+        (["in-alarm", 2], [1, 0, 1, 0], ["in-alarm", "overridden"]),
+        (["in-alarm", 1], [1, 1, 0, 0], ["in-alarm", "fault"]),
+        (["in-alarm", 0], [1, 0, 0, 0], ["in-alarm"]),
+        (["fault", 0, 1], [1, 1, 0, 0], ["in-alarm", "fault"]),
+        (["in-alarm", "2"], [1, 0, 1, 0], ["in-alarm", "overridden"]),
+        (["in-alarm", 5], [1, 0, 0, 0, 0, 1], ["in-alarm", 5]),
+        ([5, "out-of-service"], [0, 0, 0, 1, 0, 1], ["out-of-service", 5]),
+    ],
+)
+def test_bitstring_mixed_named_and_unnamed_bits(literal, bits, expected_json):
+    decoded = atomic_decode(literal, SampleStatusFlags)
+
+    assert type(decoded) is SampleStatusFlags
+    assert list(decoded) == bits
+    assert atomic_encode(decoded) == expected_json
+
+
+def test_bitstring_unknown_bit_name():
+    with pytest.raises(ValueError, match="unknown bit name 'bogus'"):
+        atomic_decode(["in-alarm", "bogus"], SampleStatusFlags)
