@@ -190,6 +190,10 @@ class EventAlgorithm(Algorithm, DebugContents):
     _transition_state: Optional[EventState]
     _transition_timeout_handle: Optional[asyncio.Handle]
 
+    # the object that provides the value of eventAlgorithmInhibit and the
+    # name of its property, when there is an eventAlgorithmInhibitRef
+    _inhibit_reference: Optional[Tuple[Object, str]] = None
+
     def __init__(
         self,
         monitoring_object: Optional[EventEnrollmentObject],
@@ -236,11 +240,25 @@ class EventAlgorithm(Algorithm, DebugContents):
         # continue with binding
         super().bind(**kwargs)
 
+        # the algorithm of an event enrollment object is created when all of
+        # the objects have been added to the application, the one of an object
+        # with intrinsic reporting is created with the object and has to wait
+        if config_object._app:
+            self.post_init()
+
+    def post_init(self) -> None:
+        """
+        Follow the eventAlgorithmInhibitRef, if there is one.
+        """
+        super().post_init()
+
+        config_object = self.monitoring_object or self.monitored_object
+
         # check for event algorithm inhibit reference
         eair: Optional[ObjectPropertyReference] = getattr(
             config_object, "eventAlgorithmInhibitRef", None
         )
-        if eair:
+        if eair and (self._inhibit_reference is None):
             # follow the binding to make sure there's something there
             if self.pEventAlgorithmInhibit is None:
                 raise RuntimeError(
@@ -256,19 +274,22 @@ class EventAlgorithm(Algorithm, DebugContents):
                     f"eventAlgorithmInhibitRef object not found: {eair.objectIdentifier}"
                 )
 
-            # cascade changes to the config object
-            def cascade_algorithm_inhibit(old_value, new_value):
-                if _debug:
-                    EventAlgorithm._debug(
-                        "cascade_algorithm_inhibit %r %r", old_value, new_value
-                    )
+            # cascade changes to the config object, starting with the current
+            # value, the monitor functions are found by attribute name
+            attr = eair.propertyIdentifier.attr
+            self._inhibit_reference = (eair_object, attr)
+            eair_object._property_monitors[attr].append(self._cascade_inhibit)
+            self._cascade_inhibit(None, getattr(eair_object, attr))
 
-                setattr(config_object, "eventAlgorithmInhibit", new_value)
+    def _cascade_inhibit(self, old_value: _Any, new_value: _Any) -> None:
+        """
+        The property that eventAlgorithmInhibitRef refers to has a new value.
+        """
+        if _debug:
+            EventAlgorithm._debug("_cascade_inhibit %r %r", old_value, new_value)
 
-            # add the property value monitor function
-            eair_object._property_monitors[eair.propertyIdentifier].append(
-                cascade_algorithm_inhibit
-            )
+        config_object = self.monitoring_object or self.monitored_object
+        config_object.eventAlgorithmInhibit = bool(new_value)
 
     def _execute(self):
         if _debug:
@@ -471,6 +492,11 @@ class EventAlgorithm(Algorithm, DebugContents):
         if _debug:
             EventAlgorithm._debug("stop")
         super().stop()
+
+        if self._inhibit_reference:
+            eair_object, attr = self._inhibit_reference
+            eair_object._property_monitors[attr].remove(self._cascade_inhibit)
+            self._inhibit_reference = None
 
         if self._transition_timeout_handle:
             self.state_transition_cancel()

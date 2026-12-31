@@ -247,6 +247,15 @@ class Algorithm:
         if _debug:
             Algorithm._debug("init")
 
+    def post_init(self) -> None:
+        """
+        This is called by the `_post_init()` of the object, after all of the
+        objects are added to the application, so that references to other
+        objects can be followed.
+        """
+        if _debug:
+            Algorithm._debug("post_init")
+
     def stop(self):
         """
         Stop the algorithm when its object is deleted or the application is
@@ -450,6 +459,11 @@ class Object(_Object):
                     "    - notification class object: %r",
                     self._notification_class_object.objectIdentifier,
                 )
+
+        # follow the references of the intrinsic algorithms
+        for algorithm in (self._fault_algorithm, self._event_algorithm):
+            if algorithm is not None:
+                algorithm.post_init()
 
     def _pre_delete(self) -> None:
         """
