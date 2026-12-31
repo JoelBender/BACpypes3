@@ -2567,9 +2567,14 @@ class EventEnrollmentObject(Object, _EventEnrollmentObject):
     _debug: Callable[..., None]
     _event_algorithm: EventAlgorithm
     _fault_algorithm: FaultAlgorithm
-    _monitored_object: Object
+    _monitored_object: Optional[Object] = None
 
     __reliability: Reliability = Reliability("no-fault-detected")
+
+    # what the fault algorithm detected, and the reliability that the property
+    # monitors know about
+    _fault_reliability: Reliability = Reliability("no-fault-detected")
+    _known_reliability: Reliability = Reliability("no-fault-detected")
 
     def __init__(self, **kwargs):
         if _debug:
@@ -2598,6 +2603,12 @@ class EventEnrollmentObject(Object, _EventEnrollmentObject):
         self._monitored_object: Object = self._app.get_object_id(dopr.objectIdentifier)
         if not self._monitored_object:
             raise RuntimeError("object not found")
+
+        # a fault of the monitored object is a fault of this object
+        if "reliability" in self._monitored_object._elements:
+            self._monitored_object._property_monitors["reliability"].append(
+                self._monitored_reliability_change
+            )
 
         # the type of fault algorithm is based on the faultType property
         fault_type: FaultType = self.faultType
@@ -2635,10 +2646,40 @@ class EventEnrollmentObject(Object, _EventEnrollmentObject):
                 self._event_algorithm,
             )
 
+        # the monitored object might be in a fault state already
+        self._check_reliability()
+
+    def _monitored_reliability_change(self, old_value: _Any, new_value: _Any) -> None:
+        """The reliability of the monitored object changed."""
+        self._check_reliability()
+
+    def _fault_reliability_change(self, value: Reliability) -> None:
+        """The fault algorithm has a new result."""
+        self._fault_reliability = value
+        self._check_reliability()
+
+    def _check_reliability(self) -> None:
+        """
+        Tell the property monitors when the reliability of this object is
+        different because of the monitored object or the fault algorithm.
+        """
+        old_value, new_value = self._known_reliability, self.reliability
+        if new_value == old_value:
+            return
+
+        self._known_reliability = new_value
+        for fn in list(self._property_monitors["reliability"]):
+            fn(old_value, new_value)
+
     def _pre_delete(self) -> None:
         if _debug:
             EventEnrollmentObject._debug("_pre_delete")
         super()._pre_delete()
+
+        if self._monitored_object is not None:
+            monitors = self._monitored_object._property_monitors["reliability"]
+            if self._monitored_reliability_change in monitors:
+                monitors.remove(self._monitored_reliability_change)
 
         # stop the fault detection, if there is one
         if self._fault_algorithm is not None:
@@ -2656,10 +2697,14 @@ class EventEnrollmentObject(Object, _EventEnrollmentObject):
 
         evaluated_reliability = self.__reliability
         if self.__reliability == Reliability.noFaultDetected:
-            if self._monitored_object.reliability != Reliability.noFaultDetected:
+            # not every object has a reliability
+            monitored_reliability = getattr(self._monitored_object, "reliability", None)
+            if (monitored_reliability is not None) and (
+                monitored_reliability != Reliability.noFaultDetected
+            ):
                 evaluated_reliability = Reliability("monitored-object-fault")
-            elif self._fault_algorithm:
-                evaluated_reliability = self._fault_algorithm.evaluated_reliability
+            else:
+                evaluated_reliability = self._fault_reliability
 
         return evaluated_reliability
 
@@ -2678,3 +2723,4 @@ class EventEnrollmentObject(Object, _EventEnrollmentObject):
             value = Reliability.cast(value)
 
         self.__reliability = value
+        self._known_reliability = self.reliability

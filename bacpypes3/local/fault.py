@@ -150,6 +150,13 @@ class FaultAlgorithm(Algorithm, DebugContents):
                 FaultAlgorithm._debug("    - update reliability")
             self.monitored_object.reliability = self.evaluated_reliability
 
+        # for algorithmic fault detection it is part of the reliability of the
+        # event enrollment object
+        if self.monitoring_object and (self.evaluated_reliability is not None):
+            self.monitoring_object._fault_reliability_change(
+                self.evaluated_reliability
+            )
+
         # turn property change notifications back on
         self._execute_enabled = True
 
