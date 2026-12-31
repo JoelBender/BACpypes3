@@ -336,6 +336,18 @@ class EventAlgorithm(Algorithm, DebugContents):
                 )
             evaluated_reliability = current_reliability
 
+        elif (
+            self._transition_timeout_handle
+            and (current_reliability is not None)
+            and (EventState.fault in (self._current_state, self._transition_state))
+        ):
+            # a transition to or from FAULT is waiting for the time delay, don't
+            # let the event algorithm replace or cancel it when something else
+            # changes in the meantime
+            if _debug:
+                EventAlgorithm._debug("    - fault transition pending")
+            evaluated_reliability = current_reliability
+
         if _debug:
             EventAlgorithm._debug(
                 "    - evaluated_reliability: %r",
@@ -353,9 +365,9 @@ class EventAlgorithm(Algorithm, DebugContents):
                 if _debug:
                     EventAlgorithm._debug("    - no fault detected")
 
-                if self._current_state == EventState.normal:
+                if self._current_state != EventState.fault:
                     if _debug:
-                        EventAlgorithm._debug("    - already normal")
+                        EventAlgorithm._debug("    - not in fault")
                 else:
                     if _debug:
                         EventAlgorithm._debug("    - state change from fault to normal")
