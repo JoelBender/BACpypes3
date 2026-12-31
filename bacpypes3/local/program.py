@@ -104,11 +104,18 @@ class ProgramObject(_Object, _ProgramObject):
 
     async def waiting(self, awaitable: Awaitable[T]) -> T:
         """Await something with Program_State WAITING, then go back to
-        RUNNING.  Called from run()."""
+        RUNNING, also when it raises an exception that run() might handle,
+        for example a timeout.  Called from run()."""
         if _debug:
             ProgramObject._debug("waiting %r", awaitable)
         self._program_set_state(ProgramState.waiting)
-        result = await awaitable
+        try:
+            result = await awaitable
+        except Exception:
+            # whoever halted the program has already set the new state
+            if self._program_executing:
+                self._program_set_state(ProgramState.running)
+            raise
         self._program_set_state(ProgramState.running)
         return result
 
