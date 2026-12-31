@@ -367,28 +367,32 @@ class Parameter:
                 Parameter._debug("    - execute disabled")
             return
 
-        # if the algorithm is scheduled to run, don't bother checking for more
+        # see if something changed
+        change_found = old_value != new_value
+        if _debug:
+            Parameter._debug("    - change_found: %r", change_found)
+        if not change_found:
+            return
+
+        # keep track of the change even if the algorithm is already scheduled
+        # to run, it can depend on which parameters changed.  If this is not
+        # the first change of the parameter then keep the original value.
+        what_changed = self.algorithm._what_changed
+        if self.parameter_name in what_changed:
+            old_value = what_changed[self.parameter_name][0]
+        what_changed[self.parameter_name] = (old_value, new_value)
+
         if self.algorithm._execute_handle:
             if _debug:
                 Parameter._debug("    - already scheduled")
             return
 
-        # see if something changed
-        change_found = old_value != new_value
-        if _debug:
-            Parameter._debug("    - change_found: %r", change_found)
-
-        # handy for debugging
-        if change_found:
-            self.algorithm._what_changed[self.parameter_name] = (old_value, new_value)
-
         # schedule it
-        if change_found and not self.algorithm._execute_handle:
-            self.algorithm._execute_handle = asyncio.get_event_loop().call_soon(
-                self.algorithm._execute
-            )
-            if _debug:
-                Parameter._debug("    - scheduled: %r", self.algorithm._execute_handle)
+        self.algorithm._execute_handle = asyncio.get_event_loop().call_soon(
+            self.algorithm._execute
+        )
+        if _debug:
+            Parameter._debug("    - scheduled: %r", self.algorithm._execute_handle)
 
 
 @bacpypes_debugging
