@@ -101,6 +101,10 @@ page.
 
 - The JSON decoder reads unnamed bit positions 0 and 1 correctly when
   they are the only bits set in a bit string.
+- The JSON decoder reads a Real or Double written without a decimal point,
+  like `72` for `72.0`, the way JavaScript writes a whole number. Before,
+  it raised an `AssertionError`
+  ([#281](https://github.com/JoelBender/BACpypes3/pull/281)).
 - `from_json()` passes the property values to the class when it creates an
   object, so a local Schedule, which needs a present value when it is
   created, can be built. It also reads an application tagged Any or
