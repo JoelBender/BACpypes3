@@ -6,6 +6,8 @@ page.
 
 ## Unreleased
 
+## 0.3.0 (2026-12-31)
+
 ### Behavior changes
 
 - **Python 3.10 or later is required.** Python 3.8 and 3.9 are past their
