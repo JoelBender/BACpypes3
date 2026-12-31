@@ -124,8 +124,9 @@ def real_encode(value):
 
 
 def real_decode(value, class_):
-    assert isinstance(value, float)
-    return class_(value)
+    # a whole number doesn't need a decimal point in JSON
+    assert isinstance(value, (float, int)) and not isinstance(value, bool)
+    return class_(float(value))
 
 
 def double_encode(value):
@@ -133,8 +134,8 @@ def double_encode(value):
 
 
 def double_decode(value, class_):
-    assert isinstance(value, float)
-    return class_(value)
+    assert isinstance(value, (float, int)) and not isinstance(value, bool)
+    return class_(float(value))
 
 
 def octetstring_encode(value):

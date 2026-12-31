@@ -1,5 +1,7 @@
 """Tests for JSON encoding and decoding of BACnet atomic values."""
 
+import json
+
 from copy import deepcopy
 
 import pytest
@@ -94,6 +96,24 @@ def test_atomic_json_roundtrip(value, expected_json):
 
     assert decoded == value
     assert type(decoded) is type(value)
+
+
+@pytest.mark.parametrize("cls", [Real, Double])
+@pytest.mark.parametrize("json_text, value", [("72", 72.0), ("-1", -1.0), ("0", 0.0)])
+def test_real_without_decimal_point(cls, json_text, value):
+    """JavaScript writes 72.0 as 72, and it is natural in a configuration."""
+    decoded = atomic_decode(json.loads(json_text), cls)
+    assert isinstance(decoded, cls)
+    assert decoded == value
+    assert (
+        decoded.encode().tagList[0].tag_data == cls(value).encode().tagList[0].tag_data
+    )
+
+
+@pytest.mark.parametrize("value", [True, "72", None])
+def test_real_not_a_number(value):
+    with pytest.raises(AssertionError):
+        atomic_decode(value, Real)
 
 
 def test_generic_enumerated_reconstructs_unique_symbolic_value():
