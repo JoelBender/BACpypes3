@@ -218,6 +218,10 @@ def bitstring_decode(value, class_):
 
     if _bitstring_as_list:
         assert isinstance(value, list)
+        # JSON lists name the set bits.  BitString treats a list of integer
+        # zeros and ones as raw bits, so pass positions as strings.
+        if all(type(bit) is int for bit in value):
+            value = [str(bit) for bit in value]
         return class_(value)
 
     raise NotImplementedError("bitstring_decode")
