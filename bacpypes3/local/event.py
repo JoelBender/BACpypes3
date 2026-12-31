@@ -1096,21 +1096,18 @@ class ChangeOfStateEventAlgorithm(EventAlgorithm):
                 pTimeDelayNormal=None,
             )
         else:
-            # intrinsic reporting
+            # intrinsic reporting, the alarm values are writable so refer to
+            # the property rather than keeping a copy of its value
             if isinstance(monitored_object, (BinaryInputObject, BinaryValueObject)):
-                list_of_values = ListOf(BinaryPV)(
-                    [
-                        monitored_object.alarmValue,
-                    ]
-                )
+                alarm_values_property = "alarmValue"
             else:
-                list_of_values = monitored_object.alarmValues
+                alarm_values_property = "alarmValues"
 
             self.bind(
                 pCurrentState=(monitored_object, "eventState"),
                 pMonitoredValue=(monitored_object, "presentValue"),
                 pStatusFlags=(monitored_object, "statusFlags"),
-                pAlarmValues=list_of_values,
+                pAlarmValues=(monitored_object, alarm_values_property),
                 pTimeDelay=(monitored_object, "timeDelay"),
                 pTimeDelayNormal=(monitored_object, "timeDelayNormal"),
             )
@@ -1127,13 +1124,18 @@ class ChangeOfStateEventAlgorithm(EventAlgorithm):
         # extract some parameter values
         monitored_value: Atomic = self.pMonitoredValue
 
+        # the Alarm_Value of a binary object is just one value
+        alarm_values = self.pAlarmValues
+        if not isinstance(alarm_values, list):
+            alarm_values = [alarm_values]
+
         """
         (a) If pCurrentState is NORMAL, and pMonitoredValue is equal to any of
         the values contained in pAlarmValues for pTimeDelay, then indicate a
         transition to the OFFNORMAL event state.
         """
         if (self._current_state == EventState.normal) and (
-            monitored_value in self.pAlarmValues
+            monitored_value in alarm_values
         ):
             if _debug:
                 ChangeOfStateEventAlgorithm._debug("    - (a)")
@@ -1146,7 +1148,7 @@ class ChangeOfStateEventAlgorithm(EventAlgorithm):
         indicate a transition to the NORMAL event state.
         """
         if (self._current_state == EventState.offnormal) and (
-            monitored_value not in self.pAlarmValues
+            monitored_value not in alarm_values
         ):
             if _debug:
                 ChangeOfStateEventAlgorithm._debug("    - (b)")
