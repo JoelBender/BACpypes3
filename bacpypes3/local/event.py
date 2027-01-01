@@ -348,20 +348,23 @@ class EventAlgorithm(Algorithm, DebugContents):
             offnormal states. As such, when Reliability has a value other than
             NO_FAULT_DETECTED, the event-state-detection process will determine
             the object's event state to be FAULT.
+
+            Time_Delay and Time_Delay_Normal are parameters of the event
+            algorithm, so they don't delay the transitions to and from FAULT.
             """
             if evaluated_reliability == Reliability.noFaultDetected:
                 if _debug:
                     EventAlgorithm._debug("    - no fault detected")
 
-                if self._current_state == EventState.normal:
+                if self._current_state != EventState.fault:
                     if _debug:
-                        EventAlgorithm._debug("    - already normal")
+                        EventAlgorithm._debug("    - not in fault")
                 else:
                     if _debug:
                         EventAlgorithm._debug("    - state change from fault to normal")
 
                     # transition to normal
-                    self.state_transition(EventState.normal)
+                    self.state_transition(EventState.normal, True)
                     return
 
             else:
@@ -375,7 +378,7 @@ class EventAlgorithm(Algorithm, DebugContents):
                         )
 
                     # transition to fault
-                    self.state_transition(EventState.fault)
+                    self.state_transition(EventState.fault, True)
 
                 elif self.fault_algorithm.pCurrentReliability == evaluated_reliability:
                     if _debug:
@@ -387,7 +390,7 @@ class EventAlgorithm(Algorithm, DebugContents):
                         )
 
                     # still fault, but for a different reason
-                    self.state_transition(EventState.fault)
+                    self.state_transition(EventState.fault, True)
                 return
 
         else:
