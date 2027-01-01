@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 """
-A pending transition to or from FAULT survives other changes.
+Time_Delay and Time_Delay_Normal don't delay the transitions to and from FAULT.
 """
 
 import asyncio
@@ -74,65 +74,74 @@ def analog_input(**kwargs: Any) -> AnalogInputObjectIR:
     return AnalogInputObjectIR(**params)
 
 
-async def test_value_changes_during_time_delay() -> None:
+async def test_fault_is_not_delayed() -> None:
+    app = make_app()
+    ai = analog_input(timeDelay=60, timeDelayNormal=60)
+    app.add_object(ai)
+    await settle()
+    transitions = capture(ai)
+
+    ai.reliability = Reliability.communicationFailure
+    await settle()
+    assert ai.eventState == EventState.fault
+
+    # other changes don't matter in the meantime
+    ai.presentValue = 52.0
+    await settle()
+    assert ai.eventState == EventState.fault
+
+    ai.reliability = Reliability.noFaultDetected
+    await settle()
+    assert ai.eventState == EventState.normal
+    assert transitions == [
+        (EventState.normal, EventState.fault),
+        (EventState.fault, EventState.normal),
+    ]
+
+    app.close()
+
+
+async def test_event_algorithm_is_delayed_after_fault() -> None:
+    """The time delay of a high value starts again when the fault is gone."""
     app = make_app()
     ai = analog_input(timeDelay=1)
     app.add_object(ai)
     await settle()
     transitions = capture(ai)
 
-    # to FAULT, meanwhile the value goes over the high limit
-    ai.reliability = Reliability.communicationFailure
-    await settle()
     ai.presentValue = 120.0
+    await settle()
+    ai.reliability = Reliability.communicationFailure
     await asyncio.sleep(1.2)
     assert ai.eventState == EventState.fault
-    assert transitions == [(EventState.normal, EventState.fault)]
 
-    # back to NORMAL, meanwhile the value changes
-    transitions.clear()
     ai.reliability = Reliability.noFaultDetected
     await settle()
-    ai.presentValue = 50.0
-    await asyncio.sleep(1.2)
     assert ai.eventState == EventState.normal
-    assert transitions == [(EventState.fault, EventState.normal)]
-
-    app.close()
-
-
-async def test_fault_goes_away_during_time_delay_offnormal() -> None:
-    """An object that is still over the high limit stays in HIGH_LIMIT."""
-    app = make_app()
-    ai = analog_input(timeDelay=1, presentValue=120.0, eventState=EventState.highLimit)
-    app.add_object(ai)
-    await settle()
-    transitions = capture(ai)
-
-    ai.reliability = Reliability.communicationFailure
-    await settle()
-    ai.reliability = Reliability.noFaultDetected
     await asyncio.sleep(1.2)
     assert ai.eventState == EventState.highLimit
-    assert transitions == []
+    assert transitions == [
+        (EventState.normal, EventState.fault),
+        (EventState.fault, EventState.normal),
+        (EventState.normal, EventState.highLimit),
+    ]
 
     app.close()
 
 
-async def test_fault_goes_away_during_time_delay() -> None:
+async def test_fault_that_is_gone_at_once() -> None:
+    """An object that is still over the high limit stays in HIGH_LIMIT."""
     app = make_app()
-    ai = analog_input(timeDelay=1)
+    ai = analog_input(presentValue=120.0, eventState=EventState.highLimit)
     app.add_object(ai)
     await settle()
     transitions = capture(ai)
 
+    # both changes come before the algorithm runs
     ai.reliability = Reliability.communicationFailure
-    await settle()
     ai.reliability = Reliability.noFaultDetected
     await settle()
-    ai.presentValue = 51.0
-    await asyncio.sleep(1.2)
-    assert ai.eventState == EventState.normal
+    assert ai.eventState == EventState.highLimit
     assert transitions == []
 
     app.close()

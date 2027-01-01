@@ -336,18 +336,6 @@ class EventAlgorithm(Algorithm, DebugContents):
                 )
             evaluated_reliability = current_reliability
 
-        elif (
-            self._transition_timeout_handle
-            and (current_reliability is not None)
-            and (EventState.fault in (self._current_state, self._transition_state))
-        ):
-            # a transition to or from FAULT is waiting for the time delay, don't
-            # let the event algorithm replace or cancel it when something else
-            # changes in the meantime
-            if _debug:
-                EventAlgorithm._debug("    - fault transition pending")
-            evaluated_reliability = current_reliability
-
         if _debug:
             EventAlgorithm._debug(
                 "    - evaluated_reliability: %r",
@@ -360,6 +348,9 @@ class EventAlgorithm(Algorithm, DebugContents):
             offnormal states. As such, when Reliability has a value other than
             NO_FAULT_DETECTED, the event-state-detection process will determine
             the object's event state to be FAULT.
+
+            Time_Delay and Time_Delay_Normal are parameters of the event
+            algorithm, so they don't delay the transitions to and from FAULT.
             """
             if evaluated_reliability == Reliability.noFaultDetected:
                 if _debug:
@@ -373,7 +364,7 @@ class EventAlgorithm(Algorithm, DebugContents):
                         EventAlgorithm._debug("    - state change from fault to normal")
 
                     # transition to normal
-                    self.state_transition(EventState.normal)
+                    self.state_transition(EventState.normal, True)
                     return
 
             else:
@@ -387,7 +378,7 @@ class EventAlgorithm(Algorithm, DebugContents):
                         )
 
                     # transition to fault
-                    self.state_transition(EventState.fault)
+                    self.state_transition(EventState.fault, True)
 
                 elif self.fault_algorithm.pCurrentReliability == evaluated_reliability:
                     if _debug:
@@ -399,7 +390,7 @@ class EventAlgorithm(Algorithm, DebugContents):
                         )
 
                     # still fault, but for a different reason
-                    self.state_transition(EventState.fault)
+                    self.state_transition(EventState.fault, True)
                 return
 
         else:
